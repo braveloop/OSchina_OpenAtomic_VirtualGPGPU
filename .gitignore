@@ -1,0 +1,76 @@
+# Workspace/editor state
+/.vscode/
+/.codex/
+/.agents/
+/.venv*/
+**/.vscode/
+**/.cache/
+**/__pycache__/
+*.py[cod]
+
+# Reproduction documents and runtime evidence
+/docs/
+/logs/
+
+# Large model assets
+/model-assets/qwen2-0.5b-fp32.bin
+/model-assets/sincos.bin
+/linux-gpgpu-reference/weights/
+
+# Build directories
+/camp-rvosgpgpu/build/
+/camp-rvosgpgpu/GNUmakefile
+/quard-star/output/
+/quard-star/opensbi-1.2/build/
+/quard-star/os/gpu-kernel-build/
+/quard-star/os/user/bin/
+/linux-gpgpu-reference/build/
+
+# timeros/OpenSBI project-local build products.  Do not globally ignore *.bin:
+# QEMU's pc-bios and imported test trees contain required source assets.
+/quard-star/os/*.o
+/quard-star/os/*.elf
+/quard-star/os/*.bin
+/quard-star/os/*.map
+/quard-star/os/*.out
+/quard-star/os/user/*.map
+/quard-star/lowlevelboot/*.o
+/quard-star/lowlevelboot/*.elf
+/quard-star/lowlevelboot/*.bin
+
+# Native intermediate products outside imported firmware/source fixtures
+*.o
+*.a
+*.so
+*.so.*
+*.lo
+*.out
+*.dts.tmp
+*.map
+*.dump
+*.lst
+*.d
+*.gcda
+*.gcno
+
+# Build-system state
+build/
+build-*/
+.ninja_*
+build.ninja
+compile_commands.json
+meson-logs/
+meson-private/
+meson-info/
+CMakeCache.txt
+CMakeFiles/
+
+# Logs, traces and temporary files
+*.log
+*.trace
+*.pid
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store

@@ -1,0 +1,1670 @@
+/*
+ * QTest testcase for GPGPU device
+ *
+ * Copyright (c) 2024-2025
+ *
+ * This work is licensed under the terms of the GNU GPL, version 2 or later.
+ * See the COPYING file in the top-level directory.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/module.h"
+#include "libqtest.h"
+#include "libqos/qgraph.h"
+#include "libqos/pci.h"
+#include "../../../shared/gpgpu_abi.h"
+
+/*
+ * GPGPU 设备寄存器定义 (从 hw/gpgpu/gpgpu.h 复制)
+ * 为了测试独立性，这里重新定义需要的常量
+ */
+
+/* The historical copied constants remain as documentation only. */
+#if 0
+/* PCI 配置 */
+#define GPGPU_VENDOR_ID         0x1234
+#define GPGPU_DEVICE_ID         0x1337
+
+/* 设备信息寄存器 (BAR0) */
+#define GPGPU_REG_DEV_ID            0x0000
+#define GPGPU_REG_DEV_VERSION       0x0004
+#define GPGPU_REG_DEV_CAPS          0x0008
+#define GPGPU_REG_VRAM_SIZE_LO      0x000C
+#define GPGPU_REG_VRAM_SIZE_HI      0x0010
+
+/* 全局控制寄存器 */
+#define GPGPU_REG_GLOBAL_CTRL       0x0100
+#define GPGPU_REG_GLOBAL_STATUS     0x0104
+#define GPGPU_REG_ERROR_STATUS      0x0108
+
+/* 中断寄存器 */
+#define GPGPU_REG_IRQ_ENABLE        0x0200
+#define GPGPU_REG_IRQ_STATUS        0x0204
+#define GPGPU_REG_IRQ_ACK           0x0208
+
+/* 内核分发寄存器 */
+#define GPGPU_REG_GRID_DIM_X        0x0310
+#define GPGPU_REG_GRID_DIM_Y        0x0314
+#define GPGPU_REG_GRID_DIM_Z        0x0318
+#define GPGPU_REG_BLOCK_DIM_X       0x031C
+#define GPGPU_REG_BLOCK_DIM_Y       0x0320
+#define GPGPU_REG_BLOCK_DIM_Z       0x0324
+
+/* DMA 寄存器 */
+#define GPGPU_REG_DMA_SRC_LO        0x0400
+#define GPGPU_REG_DMA_SRC_HI        0x0404
+#define GPGPU_REG_DMA_DST_LO        0x0408
+#define GPGPU_REG_DMA_DST_HI        0x040C
+#define GPGPU_REG_DMA_SIZE          0x0410
+#define GPGPU_REG_DMA_CTRL          0x0414
+#define GPGPU_REG_DMA_STATUS        0x0418
+
+/* SIMT 上下文寄存器 (CTRL 设备) */
+#define GPGPU_REG_THREAD_ID_X       0x1000
+#define GPGPU_REG_THREAD_ID_Y       0x1004
+#define GPGPU_REG_THREAD_ID_Z       0x1008
+#define GPGPU_REG_BLOCK_ID_X        0x1010
+#define GPGPU_REG_BLOCK_ID_Y        0x1014
+#define GPGPU_REG_BLOCK_ID_Z        0x1018
+#define GPGPU_REG_WARP_ID           0x1020
+#define GPGPU_REG_LANE_ID           0x1024
+
+/* 同步寄存器 */
+#define GPGPU_REG_BARRIER           0x2000
+#define GPGPU_REG_THREAD_MASK       0x2004
+
+/* 内核地址寄存器 */
+#define GPGPU_REG_KERNEL_ADDR_LO    0x0300
+#define GPGPU_REG_KERNEL_ADDR_HI    0x0304
+#define GPGPU_REG_DISPATCH          0x0330
+
+/* 寄存器位定义 */
+#define GPGPU_CTRL_ENABLE           (1 << 0)
+#define GPGPU_CTRL_RESET            (1 << 1)
+#define GPGPU_STATUS_READY          (1 << 0)
+#define GPGPU_DMA_START             (1 << 0)
+#define GPGPU_DMA_DIR_TO_VRAM       (0 << 1)
+#define GPGPU_DMA_DIR_FROM_VRAM     (1 << 1)
+#define GPGPU_DMA_COMPLETE          (1 << 1)
+
+/* 设备标识值 */
+#define GPGPU_DEV_ID_VALUE          0x47505055  /* "GPPU" */
+#define GPGPU_DEV_VERSION_VALUE     0x00010000  /* v1.0.0 */
+
+/* 默认配置 */
+#define GPGPU_DEFAULT_VRAM_SIZE     (64ULL * 1024 * 1024)
+#endif
+
+#define GPGPU_DEFAULT_VRAM_SIZE     (64ULL * 1024 * 1024)
+
+typedef struct QGPGPU {
+    QOSGraphObject obj;
+    QPCIDevice dev;
+    QPCIBar bar0;   /* 控制寄存器 */
+    QPCIBar bar2;   /* VRAM */
+} QGPGPU;
+
+static void *gpgpu_get_driver(void *obj, const char *interface)
+{
+    QGPGPU *gpgpu = obj;
+
+    if (!g_strcmp0(interface, "pci-device")) {
+        return &gpgpu->dev;
+    }
+
+    fprintf(stderr, "%s not present in gpgpu\n", interface);
+    g_assert_not_reached();
+}
+
+static void *gpgpu_create(void *pci_bus, QGuestAllocator *alloc, void *addr)
+{
+    QGPGPU *gpgpu = g_new0(QGPGPU, 1);
+    QPCIBus *bus = pci_bus;
+
+    qpci_device_init(&gpgpu->dev, bus, addr);
+    gpgpu->obj.get_driver = gpgpu_get_driver;
+
+    return &gpgpu->obj;
+}
+
+/*
+ * 测试 1: 设备识别测试
+ * 验证设备 ID 和版本号寄存器返回正确的值
+ */
+static void gpgpu_test_device_id(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t dev_id, version;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 读取设备 ID */
+    dev_id = qpci_io_readl(pdev, bar0, GPGPU_REG_DEV_ID);
+    g_assert_cmphex(dev_id, ==, GPGPU_DEV_ID_VALUE);
+
+    /* 读取版本号 */
+    version = qpci_io_readl(pdev, bar0, GPGPU_REG_DEV_VERSION);
+    g_assert_cmphex(version, ==, GPGPU_DEV_VERSION_VALUE);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 2: VRAM 大小寄存器测试
+ * 验证显存大小寄存器返回配置的值
+ */
+static void gpgpu_test_vram_size(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t vram_lo, vram_hi;
+    uint64_t vram_size;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 读取 VRAM 大小 */
+    vram_lo = qpci_io_readl(pdev, bar0, GPGPU_REG_VRAM_SIZE_LO);
+    vram_hi = qpci_io_readl(pdev, bar0, GPGPU_REG_VRAM_SIZE_HI);
+    vram_size = ((uint64_t)vram_hi << 32) | vram_lo;
+
+    g_assert_cmpuint(vram_size, ==, GPGPU_DEFAULT_VRAM_SIZE);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 3: 全局控制寄存器测试
+ * 验证设备使能和状态寄存器工作正常
+ */
+static void gpgpu_test_global_ctrl(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t ctrl, status;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 读取初始状态 */
+    status = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmpuint(status & GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+
+    /* 测试写入控制寄存器 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    ctrl = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_CTRL);
+    g_assert_cmpuint(ctrl & GPGPU_CTRL_ENABLE, ==, GPGPU_CTRL_ENABLE);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 4: Grid/Block 维度寄存器测试
+ * 验证 kernel dispatch 配置寄存器可读写
+ */
+static void gpgpu_test_dispatch_regs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 写入 Grid 维度 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 64);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+
+    /* 验证读回 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GRID_DIM_X);
+    g_assert_cmpuint(val, ==, 64);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GRID_DIM_Y);
+    g_assert_cmpuint(val, ==, 32);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GRID_DIM_Z);
+    g_assert_cmpuint(val, ==, 1);
+
+    /* 写入 Block 维度 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, 256);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+
+    /* 验证读回 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_BLOCK_DIM_X);
+    g_assert_cmpuint(val, ==, 256);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 5: VRAM 读写测试
+ * 验证显存区域 (BAR2) 可正确读写
+ */
+static void gpgpu_test_vram_access(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar2;
+    uint32_t test_pattern = 0xDEADBEEF;
+    uint32_t read_val;
+
+    qpci_device_enable(pdev);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+
+    /* 写入测试数据 */
+    qpci_io_writel(pdev, bar2, 0x0, test_pattern);
+    qpci_io_writel(pdev, bar2, 0x100, 0x12345678);
+    qpci_io_writel(pdev, bar2, 0x1000, 0xCAFEBABE);
+
+    /* 验证读回 */
+    read_val = qpci_io_readl(pdev, bar2, 0x0);
+    g_assert_cmphex(read_val, ==, test_pattern);
+
+    read_val = qpci_io_readl(pdev, bar2, 0x100);
+    g_assert_cmphex(read_val, ==, 0x12345678);
+
+    read_val = qpci_io_readl(pdev, bar2, 0x1000);
+    g_assert_cmphex(read_val, ==, 0xCAFEBABE);
+
+    qpci_iounmap(pdev, bar2);
+}
+
+/*
+ * 测试 6: DMA 寄存器测试
+ * 验证 DMA 控制寄存器可正确配置
+ */
+static void gpgpu_test_dma_regs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 配置 DMA 源地址 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_LO, 0x1000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_HI, 0x0);
+
+    /* 配置 DMA 目标地址 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_LO, 0x2000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_HI, 0x0);
+
+    /* 配置传输大小 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SIZE, 4096);
+
+    /* 验证读回 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_DMA_SRC_LO);
+    g_assert_cmphex(val, ==, 0x1000);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_DMA_DST_LO);
+    g_assert_cmphex(val, ==, 0x2000);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_DMA_SIZE);
+    g_assert_cmpuint(val, ==, 4096);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 7: 中断寄存器测试
+ * 验证中断使能和状态寄存器可正确操作
+ */
+static void gpgpu_test_irq_regs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 写入中断使能 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ENABLE, 0x7);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_ENABLE);
+    g_assert_cmphex(val, ==, 0x7);
+
+    /* 读取中断状态 (应该为 0) */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS);
+    g_assert_cmphex(val, ==, 0x0);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 8: SIMT 线程 ID 寄存器测试 (CTRL 设备)
+ * 验证 thread_id 寄存器可正确读写
+ */
+static void gpgpu_test_thread_id_regs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 初始值应为 0 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_ID_X);
+    g_assert_cmpuint(val, ==, 0);
+
+    /* 写入 thread_id.x */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_ID_X, 15);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_ID_X);
+    g_assert_cmpuint(val, ==, 15);
+
+    /* 写入 thread_id.y */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_ID_Y, 7);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_ID_Y);
+    g_assert_cmpuint(val, ==, 7);
+
+    /* 写入 thread_id.z */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_ID_Z, 3);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_ID_Z);
+    g_assert_cmpuint(val, ==, 3);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 9: SIMT Block ID 寄存器测试 (CTRL 设备)
+ * 验证 block_id 寄存器可正确读写
+ */
+static void gpgpu_test_block_id_regs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 写入 block_id.x */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_ID_X, 63);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_BLOCK_ID_X);
+    g_assert_cmpuint(val, ==, 63);
+
+    /* 写入 block_id.y */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_ID_Y, 31);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_BLOCK_ID_Y);
+    g_assert_cmpuint(val, ==, 31);
+
+    /* 写入 block_id.z */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_ID_Z, 1);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_BLOCK_ID_Z);
+    g_assert_cmpuint(val, ==, 1);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 10: SIMT Warp/Lane ID 寄存器测试 (CTRL 设备)
+ * 验证 warp_id 和 lane_id 寄存器可正确读写
+ */
+static void gpgpu_test_warp_lane_regs(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 写入 warp_id */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_ID, 3);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_WARP_ID);
+    g_assert_cmpuint(val, ==, 3);
+
+    /* 写入 lane_id (0-31 范围) */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_LANE_ID, 17);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_LANE_ID);
+    g_assert_cmpuint(val, ==, 17);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 11: SIMT 线程掩码寄存器测试 (CTRL 设备)
+ * 验证 thread_mask 寄存器可正确读写
+ */
+static void gpgpu_test_thread_mask_reg(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 初始掩码应为 0 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_MASK);
+    g_assert_cmphex(val, ==, 0x0);
+
+    /* 写入掩码: 所有 32 个线程活跃 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_MASK, 0xFFFFFFFF);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_MASK);
+    g_assert_cmphex(val, ==, 0xFFFFFFFF);
+
+    /* 写入掩码: 只有前 16 个线程活跃 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_MASK, 0x0000FFFF);
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_MASK);
+    g_assert_cmphex(val, ==, 0x0000FFFF);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 12: SIMT 上下文复位测试 (CTRL 设备)
+ * 验证软复位会清除 SIMT 上下文
+ */
+static void gpgpu_test_simt_reset(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t val;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+
+    /* 设置一些 SIMT 上下文 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_ID_X, 123);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_ID_X, 456);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_ID, 7);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_THREAD_MASK, 0xDEADBEEF);
+
+    /* 触发软复位 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+
+    /* 验证 SIMT 上下文被清除 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_ID_X);
+    g_assert_cmpuint(val, ==, 0);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_BLOCK_ID_X);
+    g_assert_cmpuint(val, ==, 0);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_WARP_ID);
+    g_assert_cmpuint(val, ==, 0);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_THREAD_MASK);
+    g_assert_cmphex(val, ==, 0x0);
+
+    qpci_iounmap(pdev, bar0);
+}
+
+/*
+ * 测试 13: 简单内核执行测试
+ * 验证 RISC-V 指令解释器能正确执行简单的 kernel
+ *
+ * Kernel 功能: C[thread_id] = thread_id
+ * 每个线程将自己的 thread_id 写入输出数组
+ */
+
+/*
+ * 简单的 RISC-V 内核代码 (RV32I)
+ *
+ * 地址布局:
+ *   0x0000: kernel 代码
+ *   0x1000: 输出数组 C
+ *
+ * 通过 mhartid CSR 获取线程 ID:
+ *   mhartid 位域: [block(19)|warp(8)|tid(5)]
+ *
+ * 伪代码:
+ *   t1 = csrr(mhartid)    // 读取 mhartid
+ *   t1 = t1 & 0x1F        // 提取 thread_id (lane within warp)
+ *   t2 = t1 << 2          // byte offset
+ *   t3 = 0x1000           // 输出地址基址
+ *   t3 = t3 + t2          // &C[thread_id]
+ *   store(t3, t1)         // C[thread_id] = thread_id
+ *   ebreak                // 停止
+ */
+static const uint32_t simple_kernel[] = {
+    0xF1402373,  /* csrrs x6, mhartid, x0  ; t1 = mhartid */
+    0x01F37313,  /* andi  x6, x6, 0x1F     ; t1 = thread_id (lane) */
+    0x00231393,  /* slli  x7, x6, 2        ; t2 = thread_id * 4 */
+    0x00001E37,  /* lui   x28, 1           ; t3 = 0x1000 */
+    0x007E0E33,  /* add   x28, x28, x7     ; t3 = &C[thread_id] */
+    0x006E2023,  /* sw    x6, 0(x28)       ; C[thread_id] = thread_id */
+    0x00100073,  /* ebreak                 ; stop */
+};
+
+static void gpgpu_test_disabled_dispatch(void *obj, void *data,
+                                          QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t value;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS);
+    g_assert_cmphex(value & GPGPU_ERR_DISABLED, ==, GPGPU_ERR_DISABLED);
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS);
+    g_assert_cmphex(value & GPGPU_IRQ_ERROR, ==, GPGPU_IRQ_ERROR);
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(value & GPGPU_STATUS_BUSY, ==, 0);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_ERROR_STATUS, GPGPU_ERR_DISABLED);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ACK, GPGPU_IRQ_ERROR);
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(value & GPGPU_STATUS_ERROR, ==, 0);
+    qpci_iounmap(pdev, bar0);
+}
+
+static void gpgpu_test_invalid_geometry(void *obj, void *data,
+                                         QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0;
+    uint32_t value;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS);
+    g_assert_cmphex(value & GPGPU_ERR_INVALID_CMD, ==,
+                    GPGPU_ERR_INVALID_CMD);
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(value & GPGPU_STATUS_BUSY, ==, 0);
+    qpci_iounmap(pdev, bar0);
+}
+
+static void ring_write_command(QPCIDevice *pdev, QPCIBar bar2,
+                               uint64_t base, uint32_t index,
+                               uint64_t seqno, uint32_t version)
+{
+    uint64_t offset = base + (uint64_t)index * GPGPU_CMD_SIZE;
+
+    qpci_io_writel(pdev, bar2, offset + 0, version);
+    qpci_io_writel(pdev, bar2, offset + 4, GPGPU_CMD_DISPATCH);
+    qpci_io_writel(pdev, bar2, offset + 8, seqno);
+    qpci_io_writel(pdev, bar2, offset + 12, seqno >> 32);
+    qpci_io_writel(pdev, bar2, offset + 16, 0);
+    qpci_io_writel(pdev, bar2, offset + 20, 0);
+    qpci_io_writel(pdev, bar2, offset + 24, 0);
+    qpci_io_writel(pdev, bar2, offset + 28, 0);
+    qpci_io_writel(pdev, bar2, offset + 32, 1);
+    qpci_io_writel(pdev, bar2, offset + 36, 1);
+    qpci_io_writel(pdev, bar2, offset + 40, 1);
+    qpci_io_writel(pdev, bar2, offset + 44, 1);
+    qpci_io_writel(pdev, bar2, offset + 48, 1);
+    qpci_io_writel(pdev, bar2, offset + 52, 1);
+    qpci_io_writel(pdev, bar2, offset + 56, 0);
+    qpci_io_writel(pdev, bar2, offset + 60, 0);
+}
+
+static uint64_t perf_read(QPCIDevice *pdev, QPCIBar bar0,
+                          uint32_t low_register)
+{
+    uint32_t high_before;
+    uint32_t low;
+    uint32_t high_after;
+
+    do {
+        high_before = qpci_io_readl(pdev, bar0, low_register + 4);
+        low = qpci_io_readl(pdev, bar0, low_register);
+        high_after = qpci_io_readl(pdev, bar0, low_register + 4);
+    } while (high_before != high_after);
+    return ((uint64_t)high_after << 32) | low;
+}
+
+static void gpgpu_test_command_ring(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2, bar4;
+    const uint64_t ring_base = 0x8000;
+    uint32_t value;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+    bar4 = qpci_iomap(pdev, 4, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, simple_kernel[i]);
+    }
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ENABLE,
+                   GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_ERROR);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, ring_base);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL, GPGPU_RING_ENABLE);
+
+    ring_write_command(pdev, bar2, ring_base, 0, 1, GPGPU_CMD_VERSION);
+    ring_write_command(pdev, bar2, ring_base, 1, 2, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 2);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 2);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 2);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 2);
+
+    ring_write_command(pdev, bar2, ring_base, 2, 3, GPGPU_CMD_VERSION);
+    ring_write_command(pdev, bar2, ring_base, 3, 4, GPGPU_CMD_VERSION);
+    ring_write_command(pdev, bar2, ring_base, 0, 5, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 5);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 5);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 5);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 5);
+
+    ring_write_command(pdev, bar2, ring_base, 1, 6,
+                       GPGPU_CMD_VERSION + 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 6);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 6);
+    value = qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS);
+    g_assert_cmphex(value & (GPGPU_ERR_BAD_ABI | GPGPU_ERR_RING_FAULT), ==,
+                    GPGPU_ERR_BAD_ABI | GPGPU_ERR_RING_FAULT);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_FAULT_SEQ_LO), ==, 6);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 5);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_COMMANDS_LO),
+                     ==, 5);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_RV32_LO), ==, 5);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 3);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_ERRORS_LO), ==, 1);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+    qpci_iounmap(pdev, bar4);
+}
+
+static void gpgpu_test_async_command_ring(void *obj, void *data,
+                                          QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2, bar4;
+    const uint64_t ring_base = 0x8800;
+    uint32_t status;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+    bar4 = qpci_iomap(pdev, 4, NULL);
+    for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, simple_kernel[i]);
+    }
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, ring_base);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL,
+                   GPGPU_RING_ENABLE | GPGPU_RING_ASYNC);
+
+    ring_write_command(pdev, bar2, ring_base, 0, 1,
+                       GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 1);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+
+    /* Doorbell publication must return before descriptor execution. */
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 0);
+    status = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(status & GPGPU_STATUS_BUSY, ==, GPGPU_STATUS_BUSY);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 0);
+
+    qtest_clock_step(pdev->bus->qts, 20000000);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 1);
+    status = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(status & (GPGPU_STATUS_READY | GPGPU_STATUS_BUSY), ==,
+                    GPGPU_STATUS_READY);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+    qpci_iounmap(pdev, bar4);
+}
+
+static void gpgpu_test_dma_copy(void *obj, void *data,
+                                QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    uint32_t source[1024];
+    uint32_t destination[1024] = { 0 };
+    uint64_t source_pa = guest_alloc(alloc, sizeof(source));
+    uint64_t destination_pa = guest_alloc(alloc, sizeof(destination));
+    const uint32_t vram_offset = 0x10000;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    for (size_t index = 0; index < G_N_ELEMENTS(source); index++) {
+        source[index] = 0x5a5a0000U ^ index;
+    }
+    qtest_memwrite(pdev->bus->qts, source_pa, source, sizeof(source));
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_LO, source_pa);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_HI, source_pa >> 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_LO, vram_offset);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SIZE, sizeof(source));
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_CTRL,
+                   GPGPU_DMA_START | GPGPU_DMA_IRQ_ENABLE |
+                   GPGPU_DMA_DIR_TO_VRAM);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_DMA_STATUS), ==,
+                    GPGPU_DMA_COMPLETE);
+    for (size_t index = 0; index < G_N_ELEMENTS(source); index++) {
+        g_assert_cmphex(qpci_io_readl(pdev, bar2,
+                                     vram_offset + index * 4), ==,
+                        source[index]);
+    }
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_LO, vram_offset);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_LO, destination_pa);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_HI,
+                   destination_pa >> 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_CTRL,
+                   GPGPU_DMA_START | GPGPU_DMA_DIR_FROM_VRAM);
+    qtest_memread(pdev->bus->qts, destination_pa, destination,
+                  sizeof(destination));
+    g_assert_cmpmem(source, sizeof(source), destination,
+                    sizeof(destination));
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SRC_LO, source_pa);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_DST_LO,
+                   GPGPU_DEFAULT_VRAM_SIZE - 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_SIZE, 8);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DMA_CTRL, GPGPU_DMA_START);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_DMA_STATUS), ==,
+                    GPGPU_DMA_ERROR);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_DMA_TO_VRAM_LO), ==,
+                     sizeof(source));
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_DMA_FROM_VRAM_LO), ==,
+                     sizeof(destination));
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_ERRORS_LO), ==, 1);
+
+    guest_free(alloc, source_pa);
+    guest_free(alloc, destination_pa);
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+static void gpgpu_test_hang_reset(void *obj, void *data,
+                                  QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2, bar4;
+    const uint64_t ring_base = 0x9000;
+    uint32_t generation;
+    uint32_t status;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+    bar4 = qpci_iomap(pdev, 4, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, simple_kernel[i]);
+    }
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, ring_base);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL, GPGPU_RING_ENABLE);
+    generation = qpci_io_readl(pdev, bar0,
+                               GPGPU_REG_RESET_GENERATION);
+
+    ring_write_command(pdev, bar2, ring_base, 0, 1,
+                       GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_FAULT_INJECT,
+                   GPGPU_FAULT_HANG_NEXT);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 1);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+    status = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(status & GPGPU_STATUS_BUSY, ==, GPGPU_STATUS_BUSY);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_FAULT_SEQ_LO), ==, 1);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_RESET_GENERATION), ==,
+                     generation + 1);
+    status = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmphex(status & (GPGPU_STATUS_READY | GPGPU_STATUS_BUSY), ==,
+                    GPGPU_STATUS_READY);
+
+    /* Reset drops the queue and, without preload resources, clears VRAM. */
+    for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, simple_kernel[i]);
+    }
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, ring_base);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL, GPGPU_RING_ENABLE);
+    ring_write_command(pdev, bar2, ring_base, 0, 2,
+                       GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 1);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 2);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_COMMANDS_LO),
+                     ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_RV32_LO), ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 2);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+    qpci_iounmap(pdev, bar4);
+}
+
+static uint32_t test_f32_bits(float value)
+{
+    union {
+        float value;
+        uint32_t bits;
+    } converted = { .value = value };
+    return converted.bits;
+}
+
+static float test_bits_f32(uint32_t bits)
+{
+    union {
+        uint32_t bits;
+        float value;
+    } converted = { .bits = bits };
+    return converted.value;
+}
+
+static void fast_test_write(QPCIDevice *pdev, QPCIBar bar2,
+                            uint64_t offset, const void *source,
+                            size_t bytes)
+{
+    const uint32_t *words = source;
+
+    g_assert_cmpuint(bytes & 3, ==, 0);
+    for (size_t index = 0; index < bytes / 4; index++) {
+        qpci_io_writel(pdev, bar2, offset + index * 4, words[index]);
+    }
+}
+
+static void fast_test_dispatch(QPCIDevice *pdev, QPCIBar bar0,
+                               uint32_t args_offset, uint32_t id,
+                               uint32_t grid_x)
+{
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_LO, args_offset);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, grid_x);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_SHARED_MEM_SIZE,
+                   GPGPU_FAST_KERNEL_MAGIC | id);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+}
+
+static void gpgpu_test_fast_fusion(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    const uint32_t args_offset = 0xa000;
+    const uint32_t input_offset = 0xb000;
+    const uint32_t qw_offset = 0xb100;
+    const uint32_t qb_offset = 0xb200;
+    const uint32_t qo_offset = 0xb300;
+    const uint32_t kw_offset = 0xb400;
+    const uint32_t kb_offset = 0xb500;
+    const uint32_t ko_offset = 0xb600;
+    const uint32_t vw_offset = 0xb700;
+    const uint32_t vb_offset = 0xb800;
+    const uint32_t vo_offset = 0xb900;
+    uint32_t input[] = { test_f32_bits(1.0f), test_f32_bits(2.0f) };
+    uint32_t qw[] = { test_f32_bits(1.0f), test_f32_bits(2.0f),
+                      test_f32_bits(3.0f), test_f32_bits(4.0f) };
+    uint32_t qb[] = { test_f32_bits(0.5f), test_f32_bits(-0.5f) };
+    uint32_t kw[] = { test_f32_bits(5.0f), test_f32_bits(6.0f) };
+    uint32_t kb[] = { test_f32_bits(1.0f) };
+    uint32_t vw[] = { test_f32_bits(7.0f), test_f32_bits(8.0f) };
+    uint32_t vb[] = { test_f32_bits(2.0f) };
+    GPGPUQKVArgs qkv = {
+        .input = input_offset,
+        .q_weight = qw_offset, .q_bias = qb_offset, .q_output = qo_offset,
+        .k_weight = kw_offset, .k_bias = kb_offset, .k_output = ko_offset,
+        .v_weight = vw_offset, .v_bias = vb_offset, .v_output = vo_offset,
+        .inner_size = 2, .q_columns = 2, .kv_columns = 1,
+    };
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    fast_test_write(pdev, bar2, input_offset, input, sizeof(input));
+    fast_test_write(pdev, bar2, qw_offset, qw, sizeof(qw));
+    fast_test_write(pdev, bar2, qb_offset, qb, sizeof(qb));
+    fast_test_write(pdev, bar2, kw_offset, kw, sizeof(kw));
+    fast_test_write(pdev, bar2, kb_offset, kb, sizeof(kb));
+    fast_test_write(pdev, bar2, vw_offset, vw, sizeof(vw));
+    fast_test_write(pdev, bar2, vb_offset, vb, sizeof(vb));
+    fast_test_write(pdev, bar2, args_offset, &qkv, sizeof(qkv));
+    fast_test_dispatch(pdev, bar0, args_offset, GPGPU_FAST_QKV_PROJ, 1);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2, qo_offset)),
+                      ==, 7.5f);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2,
+                                                  qo_offset + 4)),
+                      ==, 9.5f);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2, ko_offset)),
+                      ==, 18.0f);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2, vo_offset)),
+                      ==, 25.0f);
+
+    const uint32_t q_offset = 0xc000;
+    const uint32_t key_offset = 0xc100;
+    const uint32_t value_offset = 0xc200;
+    const uint32_t scores_offset = 0xc300;
+    const uint32_t output_offset = 0xc400;
+    uint32_t q[] = { test_f32_bits(1.0f), test_f32_bits(0.0f) };
+    uint32_t key[] = { test_f32_bits(1.0f), test_f32_bits(0.0f),
+                       test_f32_bits(0.0f), test_f32_bits(1.0f) };
+    uint32_t value[] = { test_f32_bits(2.0f), test_f32_bits(4.0f),
+                         test_f32_bits(6.0f), test_f32_bits(8.0f) };
+    GPGPUAttentionArgs attention = {
+        .q = q_offset, .key_cache = key_offset,
+        .value_cache = value_offset, .scores = scores_offset,
+        .output = output_offset, .current_position = 1,
+        .max_sequence = 2, .head_dimension = 2, .q_per_kv = 1,
+        .scale_bits = test_f32_bits(1.0f),
+    };
+    fast_test_write(pdev, bar2, q_offset, q, sizeof(q));
+    fast_test_write(pdev, bar2, key_offset, key, sizeof(key));
+    fast_test_write(pdev, bar2, value_offset, value, sizeof(value));
+    fast_test_write(pdev, bar2, args_offset, &attention,
+                    sizeof(attention));
+    fast_test_dispatch(pdev, bar0, args_offset,
+                       GPGPU_FAST_ATTN_DECODE, 1);
+    g_assert_cmpfloat_with_epsilon(
+        test_bits_f32(qpci_io_readl(pdev, bar2, output_offset)),
+        3.0757656f, 0.00001f);
+    g_assert_cmpfloat_with_epsilon(
+        test_bits_f32(qpci_io_readl(pdev, bar2, output_offset + 4)),
+        5.0757656f, 0.00001f);
+
+    const uint32_t key_input_offset = 0xd000;
+    const uint32_t value_input_offset = 0xd100;
+    const uint32_t key_cache_offset = 0xd200;
+    const uint32_t value_cache_offset = 0xd300;
+    uint32_t key_input[] = {
+        test_f32_bits(1.0f), test_f32_bits(2.0f),
+        test_f32_bits(3.0f), test_f32_bits(4.0f),
+    };
+    uint32_t value_input[] = {
+        test_f32_bits(5.0f), test_f32_bits(6.0f),
+        test_f32_bits(7.0f), test_f32_bits(8.0f),
+    };
+    uint32_t empty_cache[12];
+    for (size_t i = 0; i < G_N_ELEMENTS(empty_cache); i++) {
+        empty_cache[i] = 0xdeadbeef;
+    }
+    GPGPUKVAppendArgs append = {
+        .key_input = key_input_offset,
+        .value_input = value_input_offset,
+        .key_cache = key_cache_offset,
+        .value_cache = value_cache_offset,
+        .current_position = 1,
+        .max_sequence = 3,
+        .kv_heads = 2,
+        .head_dimension = 2,
+    };
+    fast_test_write(pdev, bar2, key_input_offset,
+                    key_input, sizeof(key_input));
+    fast_test_write(pdev, bar2, value_input_offset,
+                    value_input, sizeof(value_input));
+    fast_test_write(pdev, bar2, key_cache_offset,
+                    empty_cache, sizeof(empty_cache));
+    fast_test_write(pdev, bar2, value_cache_offset,
+                    empty_cache, sizeof(empty_cache));
+    fast_test_write(pdev, bar2, args_offset, &append, sizeof(append));
+    fast_test_dispatch(pdev, bar0, args_offset,
+                       GPGPU_FAST_KV_APPEND, 1);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, key_cache_offset),
+                    ==, 0xdeadbeef);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, key_cache_offset + 8),
+                    ==, key_input[0]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, key_cache_offset + 12),
+                    ==, key_input[1]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, key_cache_offset + 32),
+                    ==, key_input[2]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, key_cache_offset + 36),
+                    ==, key_input[3]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, value_cache_offset + 8),
+                    ==, value_input[0]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, value_cache_offset + 12),
+                    ==, value_input[1]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, value_cache_offset + 32),
+                    ==, value_input[2]);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, value_cache_offset + 36),
+                    ==, value_input[3]);
+
+    const uint32_t mlp_input_offset = 0xe000;
+    const uint32_t gate_weight_offset = 0xe100;
+    const uint32_t up_weight_offset = 0xe200;
+    const uint32_t mlp_output_offset = 0xe300;
+    uint32_t mlp_input[] = {
+        test_f32_bits(1.0f), test_f32_bits(2.0f),
+    };
+    uint32_t gate_weight[] = {
+        test_f32_bits(1.0f), test_f32_bits(2.0f),
+        test_f32_bits(3.0f), test_f32_bits(4.0f),
+    };
+    uint32_t up_weight[] = {
+        test_f32_bits(5.0f), test_f32_bits(6.0f),
+        test_f32_bits(7.0f), test_f32_bits(8.0f),
+    };
+    GPGPUGatedMLPArgs mlp = {
+        .input = mlp_input_offset,
+        .gate_weight = gate_weight_offset,
+        .up_weight = up_weight_offset,
+        .output = mlp_output_offset,
+        .rows = 1,
+        .inner_size = 2,
+        .columns = 2,
+    };
+    fast_test_write(pdev, bar2, mlp_input_offset,
+                    mlp_input, sizeof(mlp_input));
+    fast_test_write(pdev, bar2, gate_weight_offset,
+                    gate_weight, sizeof(gate_weight));
+    fast_test_write(pdev, bar2, up_weight_offset,
+                    up_weight, sizeof(up_weight));
+    fast_test_write(pdev, bar2, args_offset, &mlp, sizeof(mlp));
+    fast_test_dispatch(pdev, bar0, args_offset,
+                       GPGPU_FAST_GATED_MLP, 1);
+    g_assert_cmpfloat_with_epsilon(
+        test_bits_f32(qpci_io_readl(pdev, bar2, mlp_output_offset)),
+        132.87883f, 0.0001f);
+    g_assert_cmpfloat_with_epsilon(
+        test_bits_f32(qpci_io_readl(pdev, bar2, mlp_output_offset + 4)),
+        219.99002f, 0.0001f);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_COMMANDS_LO),
+                     ==, 4);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_FAST_LO), ==, 4);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_MLP_FUSED_LO),
+                     ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_VRAM_SAVED_LO),
+                     ==, 32);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS),
+                    ==, 0);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+static void gpgpu_test_perf_counters(void *obj, void *data,
+                                     QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar4;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar4 = qpci_iomap(pdev, 4, NULL);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_ERRORS_LO), ==, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 0);
+
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_ERRORS_LO), ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 1);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_ERRORS_LO), ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 1);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_ERRORS_LO), ==, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 0);
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar4);
+}
+
+static void gpgpu_test_kernel_exec(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    uint32_t val;
+    uint32_t num_threads = 8;  /* 测试 8 个线程 */
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+
+    /* 1. 使能设备 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    /* 2. 上传内核代码到 VRAM (地址 0x0000) */
+    for (size_t i = 0; i < sizeof(simple_kernel) / sizeof(simple_kernel[0]); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, simple_kernel[i]);
+    }
+
+    /* 3. 清零输出区域 (地址 0x1000) */
+    for (uint32_t i = 0; i < num_threads; i++) {
+        qpci_io_writel(pdev, bar2, 0x1000 + i * 4, 0xDEADBEEF);
+    }
+
+    /* 4. 配置内核参数 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, num_threads);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+
+    /* 5. 触发内核执行 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    /* 6. 检查执行完成 (设备不再忙) */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmpuint(val & GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+
+    /* 7. 验证输出结果: C[i] 应该等于 i */
+    for (uint32_t i = 0; i < num_threads; i++) {
+        val = qpci_io_readl(pdev, bar2, 0x1000 + i * 4); 
+        g_assert_cmpuint(val, ==, i);
+    }
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+/*
+ * 测试 14: 浮点内核执行测试
+ * 验证 RV32F 浮点指令能正确执行
+ *
+ * Kernel 功能: output[tid] = (int)(tid * 2.0 + 1.0)
+ * 期望结果: 0→1, 1→3, 2→5, 3→7, ...
+ */
+static const uint32_t fp_kernel[] = {
+    0xF1402373,  /* csrrs  x6, mhartid, x0    ; x6 = mhartid */
+    0x01F37313,  /* andi   x6, x6, 0x1F       ; x6 = tid */
+    0xD00300D3,  /* fcvt.s.w f1, x6            ; f1 = (float)tid */
+    0x00200493,  /* addi   x9, x0, 2           ; x9 = 2 */
+    0xD0048153,  /* fcvt.s.w f2, x9            ; f2 = 2.0 */
+    0x00100493,  /* addi   x9, x0, 1           ; x9 = 1 */
+    0xD00481D3,  /* fcvt.s.w f3, x9            ; f3 = 1.0 */
+    0x10208253,  /* fmul.s f4, f1, f2          ; f4 = tid * 2.0 */
+    0x003202D3,  /* fadd.s f5, f4, f3          ; f5 = tid * 2.0 + 1.0 */
+    0xC00293D3,  /* fcvt.w.s x7, f5, RTZ       ; x7 = (int)result */
+    0x00231413,  /* slli   x8, x6, 2           ; x8 = tid * 4 */
+    0x00001E37,  /* lui    x28, 1              ; x28 = 0x1000 */
+    0x008E0E33,  /* add    x28, x28, x8        ; x28 = &output[tid] */
+    0x007E2023,  /* sw     x7, 0(x28)          ; output[tid] = result */
+    0x00100073,  /* ebreak                     ; stop */
+};
+
+static void gpgpu_test_fp_kernel_exec(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    uint32_t val;
+    uint32_t num_threads = 8;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+
+    /* 1. 使能设备 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    /* 2. 上传内核代码到 VRAM (地址 0x0000) */
+    for (size_t i = 0; i < sizeof(fp_kernel) / sizeof(fp_kernel[0]); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, fp_kernel[i]);
+    }
+
+    /* 3. 清零输出区域 (地址 0x1000) */
+    for (uint32_t i = 0; i < num_threads; i++) {
+        qpci_io_writel(pdev, bar2, 0x1000 + i * 4, 0xDEADBEEF);
+    }
+
+    /* 4. 配置内核参数 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, num_threads);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+
+    /* 5. 触发内核执行 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    /* 6. 检查执行完成 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmpuint(val & GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+
+    /* 7. 验证输出结果: output[i] == 2*i + 1 */
+    for (uint32_t i = 0; i < num_threads; i++) {
+        val = qpci_io_readl(pdev, bar2, 0x1000 + i * 4);
+        g_assert_cmpuint(val, ==, 2 * i + 1);
+    }
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+/*
+ * 测试 15: 低精度浮点转换指令测试
+ * 验证 BF16 和 FP8-E4M3 往返转换精度
+ *
+ * Kernel: 对每个线程:
+ *   BF16 round-trip:  42 → f32 → bf16 → f32 → int  (期望 42)
+ *   E4M3 round-trip:   2 → f32 → e4m3 → f32 → int  (期望 2)
+ *   output[tid*2]   = bf16 结果
+ *   output[tid*2+1] = e4m3 结果
+ */
+static const uint32_t lp_convert_kernel[] = {
+    0xF1402373,  /* csrrs  x6, mhartid, x0    ; x6 = mhartid           */
+    0x01F37313,  /* andi   x6, x6, 0x1F       ; x6 = tid               */
+
+    /* BF16 round-trip: 42 → f32 → bf16 → f32 → int */
+    0x02A00493,  /* addi   x9, x0, 42         ; x9 = 42                */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 42.0             */
+    0x44108153,  /* fcvt.bf16.s f2, f1         ; f2[15:0] = bf16(42.0) */
+    0x440101D3,  /* fcvt.s.bf16 f3, f2         ; f3 = f32(bf16)        */
+    0xC0019553,  /* fcvt.w.s x10, f3, rtz      ; x10 = (int)f3 = 42   */
+
+    /* E4M3 round-trip: 2 → f32 → e4m3 → f32 → int */
+    0x00200493,  /* addi   x9, x0, 2          ; x9 = 2                 */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 2.0              */
+    0x48108153,  /* fcvt.e4m3.s f2, f1         ; f2[7:0] = e4m3(2.0)  */
+    0x480101D3,  /* fcvt.s.e4m3 f3, f2         ; f3 = f32(e4m3(2.0))  */
+    0xC00195D3,  /* fcvt.w.s x11, f3, rtz      ; x11 = (int)f3 = 2    */
+
+    /* Store: output[tid*2]=x10, output[tid*2+1]=x11 */
+    0x00331413,  /* slli   x8, x6, 3          ; x8 = tid * 8           */
+    0x00001E37,  /* lui    x28, 1             ; x28 = 0x1000            */
+    0x008E0E33,  /* add    x28, x28, x8       ; x28 = &output[tid*2]   */
+    0x00AE2023,  /* sw     x10, 0(x28)        ; output[tid*2] = 42     */
+    0x00BE2223,  /* sw     x11, 4(x28)        ; output[tid*2+1] = 2    */
+    0x00100073,  /* ebreak                    ; stop                    */
+};
+
+static void gpgpu_test_lp_convert(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    uint32_t val;
+    uint32_t num_threads = 4;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+
+    /* 1. 使能设备 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    /* 2. 上传内核代码到 VRAM */
+    for (size_t i = 0; i < sizeof(lp_convert_kernel) /
+                            sizeof(lp_convert_kernel[0]); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, lp_convert_kernel[i]);
+    }
+
+    /* 3. 清零输出区域 (tid*2 个 uint32, 即 num_threads*2) */
+    for (uint32_t i = 0; i < num_threads * 2; i++) {
+        qpci_io_writel(pdev, bar2, 0x1000 + i * 4, 0xDEADBEEF);
+    }
+
+    /* 4. 配置内核参数 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, num_threads);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+
+    /* 5. 触发内核执行 */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    /* 6. 检查执行完成 */
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmpuint(val & GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+
+    /* 7. 验证输出结果 */
+    for (uint32_t i = 0; i < num_threads; i++) {
+        /* BF16 round-trip: 42 → bf16 → f32 → 42 */
+        val = qpci_io_readl(pdev, bar2, 0x1000 + i * 8);
+        g_assert_cmpuint(val, ==, 42);
+
+        /* E4M3 round-trip: 2 → e4m3 → f32 → 2 */
+        val = qpci_io_readl(pdev, bar2, 0x1000 + i * 8 + 4);
+        g_assert_cmpuint(val, ==, 2);
+    }
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+/*
+ * 测试 16: E5M2/E2M1 格式覆盖 + 负数测试
+ * 验证 E5M2 / E2M1 往返转换，以及 BF16/E4M3 负数转换
+ *
+ * output[0] = e5m2  round-trip(4)   → 4
+ * output[1] = e2m1  round-trip(2)   → 2
+ * output[2] = bf16  round-trip(-3)  → -3
+ * output[3] = e4m3  round-trip(-2)  → -2
+ */
+static const uint32_t lp_convert_e5m2_e2m1_kernel[] = {
+    0xF1402373,  /* csrrs  x6, mhartid, x0    ; x6 = mhartid           */
+    0x01F37313,  /* andi   x6, x6, 0x1F       ; x6 = tid               */
+
+    /* E5M2 round-trip: 4 → f32 → e5m2 → f32 → int */
+    0x00400493,  /* addi   x9, x0, 4          ; x9 = 4                  */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 4.0              */
+    0x48308153,  /* fcvt.e5m2.s f2, f1         ; f2 = e5m2(4.0)        */
+    0x482101D3,  /* fcvt.s.e5m2 f3, f2         ; f3 = f32(e5m2)        */
+    0xC0019553,  /* fcvt.w.s x10, f3, rtz      ; x10 = 4               */
+
+    /* E2M1 round-trip: 2 → f32 → e2m1 → f32 → int */
+    0x00200493,  /* addi   x9, x0, 2          ; x9 = 2                  */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 2.0              */
+    0x4C108153,  /* fcvt.e2m1.s f2, f1         ; f2 = e2m1(2.0)        */
+    0x4C0101D3,  /* fcvt.s.e2m1 f3, f2         ; f3 = f32(e2m1)        */
+    0xC00195D3,  /* fcvt.w.s x11, f3, rtz      ; x11 = 2               */
+
+    /* BF16 round-trip: -3 → f32 → bf16 → f32 → int */
+    0xFFD00493,  /* addi   x9, x0, -3         ; x9 = -3                 */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = -3.0             */
+    0x44108153,  /* fcvt.bf16.s f2, f1         ; f2 = bf16(-3.0)        */
+    0x440101D3,  /* fcvt.s.bf16 f3, f2         ; f3 = f32(bf16)         */
+    0xC0019653,  /* fcvt.w.s x12, f3, rtz      ; x12 = -3              */
+
+    /* E4M3 round-trip: -2 → f32 → e4m3 → f32 → int */
+    0xFFE00493,  /* addi   x9, x0, -2         ; x9 = -2                 */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = -2.0             */
+    0x48108153,  /* fcvt.e4m3.s f2, f1         ; f2 = e4m3(-2.0)       */
+    0x480101D3,  /* fcvt.s.e4m3 f3, f2         ; f3 = f32(e4m3)        */
+    0xC00196D3,  /* fcvt.w.s x13, f3, rtz      ; x13 = -2              */
+
+    /* Store 4 results: tid * 16 offset */
+    0x00431413,  /* slli   x8, x6, 4          ; x8 = tid * 16           */
+    0x00001E37,  /* lui    x28, 1             ; x28 = 0x1000             */
+    0x008E0E33,  /* add    x28, x28, x8       ; x28 = base + offset     */
+    0x00AE2023,  /* sw     x10, 0(x28)        ; output[0] = 4           */
+    0x00BE2223,  /* sw     x11, 4(x28)        ; output[1] = 2           */
+    0x00CE2423,  /* sw     x12, 8(x28)        ; output[2] = -3          */
+    0x00DE2623,  /* sw     x13, 12(x28)       ; output[3] = -2          */
+    0x00100073,  /* ebreak                    ; stop                     */
+};
+
+static void gpgpu_test_lp_convert_e5m2_e2m1(void *obj, void *data,
+                                              QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    uint32_t val;
+    uint32_t num_threads = 1;
+    int32_t expected[] = { 4, 2, -3, -2 };
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    for (size_t i = 0; i < sizeof(lp_convert_e5m2_e2m1_kernel) /
+                            sizeof(lp_convert_e5m2_e2m1_kernel[0]); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, lp_convert_e5m2_e2m1_kernel[i]);
+    }
+
+    for (uint32_t i = 0; i < 4; i++) {
+        qpci_io_writel(pdev, bar2, 0x1000 + i * 4, 0xDEADBEEF);
+    }
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, num_threads);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmpuint(val & GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+
+    for (int i = 0; i < 4; i++) {
+        val = qpci_io_readl(pdev, bar2, 0x1000 + i * 4);
+        g_assert_cmpint((int32_t)val, ==, expected[i]);
+    }
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+/*
+ * 测试 17: 零值、溢出饱和、Inf 饱和测试
+ * 验证零值正确转换、超出格式范围的值被饱和到最大值、Inf 也被饱和
+ *
+ * output[0] = e4m3 round-trip(0)    → 0
+ * output[1] = e2m1 round-trip(0)    → 0
+ * output[2] = e2m1 round-trip(100)  → 6   (E2M1 max, saturated)
+ * output[3] = e4m3 round-trip(1000) → 448 (E4M3 max, saturated)
+ * output[4] = e4m3(+Inf)           → 448 (Inf → E4M3 max, saturated)
+ */
+static const uint32_t lp_convert_saturate_kernel[] = {
+    0xF1402373,  /* csrrs  x6, mhartid, x0    ; x6 = mhartid           */
+    0x01F37313,  /* andi   x6, x6, 0x1F       ; x6 = tid               */
+
+    /* E4M3 round-trip: 0 → f32 → e4m3 → f32 → int */
+    0x00000493,  /* addi   x9, x0, 0          ; x9 = 0                  */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 0.0              */
+    0x48108153,  /* fcvt.e4m3.s f2, f1         ; f2 = e4m3(0.0)        */
+    0x480101D3,  /* fcvt.s.e4m3 f3, f2         ; f3 = f32(e4m3)        */
+    0xC0019553,  /* fcvt.w.s x10, f3, rtz      ; x10 = 0               */
+
+    /* E2M1 round-trip: 0 → f32 → e2m1 → f32 → int */
+    0x00000493,  /* addi   x9, x0, 0          ; x9 = 0                  */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 0.0              */
+    0x4C108153,  /* fcvt.e2m1.s f2, f1         ; f2 = e2m1(0.0)        */
+    0x4C0101D3,  /* fcvt.s.e2m1 f3, f2         ; f3 = f32(e2m1)        */
+    0xC00195D3,  /* fcvt.w.s x11, f3, rtz      ; x11 = 0               */
+
+    /* E2M1 round-trip: 100 → saturate → 6 */
+    0x06400493,  /* addi   x9, x0, 100        ; x9 = 100                */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 100.0            */
+    0x4C108153,  /* fcvt.e2m1.s f2, f1         ; f2 = e2m1(100.0) sat  */
+    0x4C0101D3,  /* fcvt.s.e2m1 f3, f2         ; f3 = 6.0              */
+    0xC0019653,  /* fcvt.w.s x12, f3, rtz      ; x12 = 6               */
+
+    /* E4M3 round-trip: 1000 → saturate → 448 */
+    0x3E800493,  /* addi   x9, x0, 1000       ; x9 = 1000              */
+    0xD00480D3,  /* fcvt.s.w  f1, x9           ; f1 = 1000.0           */
+    0x48108153,  /* fcvt.e4m3.s f2, f1         ; f2 = e4m3(1000) sat   */
+    0x480101D3,  /* fcvt.s.e4m3 f3, f2         ; f3 = 448.0            */
+    0xC00196D3,  /* fcvt.w.s x13, f3, rtz      ; x13 = 448             */
+
+    /* E4M3 of +Inf → saturate → 448 */
+    0x7F8004B7,  /* lui    x9, 0x7F800        ; x9 = 0x7F800000 (+Inf) */
+    0xF00480D3,  /* fmv.w.x f1, x9            ; f1 = +Inf              */
+    0x48108153,  /* fcvt.e4m3.s f2, f1         ; f2 = e4m3(Inf) sat    */
+    0x480101D3,  /* fcvt.s.e4m3 f3, f2         ; f3 = 448.0            */
+    0xC0019753,  /* fcvt.w.s x14, f3, rtz      ; x14 = 448             */
+
+    /* Store 5 results: tid * 20 offset (tid=0 → base=0x1000) */
+    0x00001E37,  /* lui    x28, 1             ; x28 = 0x1000             */
+    0x00AE2023,  /* sw     x10, 0(x28)        ; output[0] = 0           */
+    0x00BE2223,  /* sw     x11, 4(x28)        ; output[1] = 0           */
+    0x00CE2423,  /* sw     x12, 8(x28)        ; output[2] = 6           */
+    0x00DE2623,  /* sw     x13, 12(x28)       ; output[3] = 448         */
+    0x00EE2823,  /* sw     x14, 16(x28)       ; output[4] = 448         */
+    0x00100073,  /* ebreak                    ; stop                     */
+};
+
+static void gpgpu_test_lp_convert_saturate(void *obj, void *data,
+                                            QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar2;
+    uint32_t val;
+    uint32_t num_threads = 1;
+    int32_t expected[] = { 0, 0, 6, 448, 448 };
+    int num_results = 5;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar2 = qpci_iomap(pdev, 2, NULL);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    for (size_t i = 0; i < sizeof(lp_convert_saturate_kernel) /
+                            sizeof(lp_convert_saturate_kernel[0]); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, lp_convert_saturate_kernel[i]);
+    }
+
+    for (int i = 0; i < num_results; i++) {
+        qpci_io_writel(pdev, bar2, 0x1000 + i * 4, 0xDEADBEEF);
+    }
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0x0000);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, num_threads);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+
+    val = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
+    g_assert_cmpuint(val & GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+
+    for (int i = 0; i < num_results; i++) {
+        val = qpci_io_readl(pdev, bar2, 0x1000 + i * 4);
+        g_assert_cmpint((int32_t)val, ==, expected[i]);
+    }
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
+static void gpgpu_register_nodes(void)
+{
+    QOSGraphEdgeOptions opts = {
+        .extra_device_opts = "addr=04.0",
+    };
+
+    add_qpci_address(&opts, &(QPCIAddress) {
+        .devfn = QPCI_DEVFN(4, 0),
+        .vendor_id = GPGPU_VENDOR_ID,
+        .device_id = GPGPU_DEVICE_ID,
+    });
+
+    /* 创建驱动节点 */
+    qos_node_create_driver("gpgpu", gpgpu_create);
+    qos_node_consumes("gpgpu", "pci-bus", &opts);
+    qos_node_produces("gpgpu", "pci-device");
+
+    /* 注册测试用例 */
+    qos_add_test("device-id", "gpgpu", gpgpu_test_device_id, NULL);
+    qos_add_test("vram-size", "gpgpu", gpgpu_test_vram_size, NULL);
+    qos_add_test("global-ctrl", "gpgpu", gpgpu_test_global_ctrl, NULL);
+    qos_add_test("dispatch-regs", "gpgpu", gpgpu_test_dispatch_regs, NULL);
+    qos_add_test("vram-access", "gpgpu", gpgpu_test_vram_access, NULL);
+    qos_add_test("dma-regs", "gpgpu", gpgpu_test_dma_regs, NULL);
+    qos_add_test("irq-regs", "gpgpu", gpgpu_test_irq_regs, NULL);
+
+    /* CTRL 设备测试 (SIMT 上下文) */
+    qos_add_test("simt-thread-id", "gpgpu", gpgpu_test_thread_id_regs, NULL);
+    qos_add_test("simt-block-id", "gpgpu", gpgpu_test_block_id_regs, NULL);
+    qos_add_test("simt-warp-lane", "gpgpu", gpgpu_test_warp_lane_regs, NULL);
+    qos_add_test("simt-thread-mask", "gpgpu", gpgpu_test_thread_mask_reg, NULL);
+    qos_add_test("simt-reset", "gpgpu", gpgpu_test_simt_reset, NULL);
+
+    /* 内核执行测试 */
+    qos_add_test("kernel-exec", "gpgpu", gpgpu_test_kernel_exec, NULL);
+    qos_add_test("fp-kernel-exec", "gpgpu", gpgpu_test_fp_kernel_exec, NULL);
+    qos_add_test("lp-convert", "gpgpu", gpgpu_test_lp_convert, NULL);
+    qos_add_test("lp-convert-e5m2-e2m1", "gpgpu",
+                 gpgpu_test_lp_convert_e5m2_e2m1, NULL);
+    qos_add_test("lp-convert-saturate", "gpgpu",
+                 gpgpu_test_lp_convert_saturate, NULL);
+    qos_add_test("kmd-disabled-dispatch", "gpgpu",
+                 gpgpu_test_disabled_dispatch, NULL);
+    qos_add_test("kmd-invalid-geometry", "gpgpu",
+                 gpgpu_test_invalid_geometry, NULL);
+    qos_add_test("kmd-command-ring", "gpgpu",
+                 gpgpu_test_command_ring, NULL);
+    qos_add_test("kmd-async-command-ring", "gpgpu",
+                 gpgpu_test_async_command_ring, NULL);
+    qos_add_test("kmd-dma-copy", "gpgpu",
+                 gpgpu_test_dma_copy, NULL);
+    qos_add_test("kmd-hang-reset", "gpgpu",
+                 gpgpu_test_hang_reset, NULL);
+    qos_add_test("kmd-fast-fusion", "gpgpu",
+                 gpgpu_test_fast_fusion, NULL);
+    qos_add_test("kmd-perf-counters", "gpgpu",
+                 gpgpu_test_perf_counters, NULL);
+}
+
+libqos_init(gpgpu_register_nodes);

@@ -1,0 +1,262 @@
+/*
+ * timeros <-> QEMU GPGPU wire ABI.
+ *
+ * Keep this header freestanding: it is consumed by both the device model and
+ * timeros.  No QEMU or timeros private types belong here.
+ */
+#ifndef SHARED_GPGPU_ABI_H
+#define SHARED_GPGPU_ABI_H
+
+#define GPGPU_ABI_VERSION           2U
+
+#define GPGPU_VENDOR_ID             0x1234
+#define GPGPU_DEVICE_ID             0x1337
+
+#define GPGPU_REG_DEV_ID            0x0000
+#define GPGPU_REG_DEV_VERSION       0x0004
+#define GPGPU_REG_DEV_CAPS          0x0008
+#define GPGPU_REG_VRAM_SIZE_LO      0x000c
+#define GPGPU_REG_VRAM_SIZE_HI      0x0010
+#define GPGPU_REG_PRELOAD_BASE_LO   0x0014
+#define GPGPU_REG_PRELOAD_BASE_HI   0x0018
+#define GPGPU_REG_PRELOAD_SIZE_LO   0x001c
+#define GPGPU_REG_PRELOAD_SIZE_HI   0x0020
+#define GPGPU_REG_SINCOS_BASE_LO    0x0024
+#define GPGPU_REG_SINCOS_SIZE_LO    0x0028
+
+#define GPGPU_REG_GLOBAL_CTRL       0x0100
+#define GPGPU_REG_GLOBAL_STATUS     0x0104
+#define GPGPU_REG_ERROR_STATUS      0x0108
+
+#define GPGPU_REG_IRQ_ENABLE        0x0200
+#define GPGPU_REG_IRQ_STATUS        0x0204
+#define GPGPU_REG_IRQ_ACK           0x0208
+
+#define GPGPU_REG_KERNEL_ADDR_LO    0x0300
+#define GPGPU_REG_KERNEL_ADDR_HI    0x0304
+#define GPGPU_REG_KERNEL_ARGS_LO    0x0308
+#define GPGPU_REG_KERNEL_ARGS_HI    0x030c
+#define GPGPU_REG_GRID_DIM_X        0x0310
+#define GPGPU_REG_GRID_DIM_Y        0x0314
+#define GPGPU_REG_GRID_DIM_Z        0x0318
+#define GPGPU_REG_BLOCK_DIM_X       0x031c
+#define GPGPU_REG_BLOCK_DIM_Y       0x0320
+#define GPGPU_REG_BLOCK_DIM_Z       0x0324
+#define GPGPU_REG_SHARED_MEM_SIZE   0x0328
+#define GPGPU_REG_DISPATCH          0x0330
+
+#define GPGPU_REG_DMA_SRC_LO        0x0400
+#define GPGPU_REG_DMA_SRC_HI        0x0404
+#define GPGPU_REG_DMA_DST_LO        0x0408
+#define GPGPU_REG_DMA_DST_HI        0x040c
+#define GPGPU_REG_DMA_SIZE          0x0410
+#define GPGPU_REG_DMA_CTRL          0x0414
+#define GPGPU_REG_DMA_STATUS        0x0418
+
+/* VRAM command ring control. Head/tail are monotonically increasing u32. */
+#define GPGPU_REG_RING_BASE_LO      0x0500
+#define GPGPU_REG_RING_BASE_HI      0x0504
+#define GPGPU_REG_RING_SIZE         0x0508
+#define GPGPU_REG_RING_HEAD         0x050c
+#define GPGPU_REG_RING_TAIL         0x0510
+#define GPGPU_REG_COMPLETED_SEQ_LO  0x0514
+#define GPGPU_REG_COMPLETED_SEQ_HI  0x0518
+#define GPGPU_REG_FAULT_SEQ_LO      0x051c
+#define GPGPU_REG_FAULT_SEQ_HI      0x0520
+#define GPGPU_REG_RING_CTRL         0x0524
+#define GPGPU_REG_RESET_GENERATION  0x0528
+#define GPGPU_REG_FAULT_INJECT      0x052c
+
+/* Monotonic observability counters.  Engine reset preserves them; software
+ * clears the complete bank explicitly through PERF_CTRL. */
+#define GPGPU_REG_PERF_CTRL             0x0600
+#define GPGPU_REG_PERF_COMMANDS_LO      0x0604
+#define GPGPU_REG_PERF_COMMANDS_HI      0x0608
+#define GPGPU_REG_PERF_FAST_LO          0x060c
+#define GPGPU_REG_PERF_FAST_HI          0x0610
+#define GPGPU_REG_PERF_RV32_LO          0x0614
+#define GPGPU_REG_PERF_RV32_HI          0x0618
+#define GPGPU_REG_PERF_DMA_TO_VRAM_LO   0x061c
+#define GPGPU_REG_PERF_DMA_TO_VRAM_HI   0x0620
+#define GPGPU_REG_PERF_DMA_FROM_VRAM_LO 0x0624
+#define GPGPU_REG_PERF_DMA_FROM_VRAM_HI 0x0628
+#define GPGPU_REG_PERF_DOORBELLS_LO     0x062c
+#define GPGPU_REG_PERF_DOORBELLS_HI     0x0630
+#define GPGPU_REG_PERF_ERRORS_LO        0x0634
+#define GPGPU_REG_PERF_ERRORS_HI        0x0638
+#define GPGPU_REG_PERF_EXEC_NS_LO       0x063c
+#define GPGPU_REG_PERF_EXEC_NS_HI       0x0640
+#define GPGPU_REG_PERF_MLP_FUSED_LO     0x0644
+#define GPGPU_REG_PERF_MLP_FUSED_HI     0x0648
+#define GPGPU_REG_PERF_VRAM_SAVED_LO    0x064c
+#define GPGPU_REG_PERF_VRAM_SAVED_HI    0x0650
+
+#define GPGPU_REG_THREAD_ID_X       0x1000
+#define GPGPU_REG_THREAD_ID_Y       0x1004
+#define GPGPU_REG_THREAD_ID_Z       0x1008
+#define GPGPU_REG_BLOCK_ID_X        0x1010
+#define GPGPU_REG_BLOCK_ID_Y        0x1014
+#define GPGPU_REG_BLOCK_ID_Z        0x1018
+#define GPGPU_REG_WARP_ID           0x1020
+#define GPGPU_REG_LANE_ID           0x1024
+#define GPGPU_REG_BARRIER           0x2000
+#define GPGPU_REG_THREAD_MASK       0x2004
+
+#define GPGPU_DOORBELL_SUBMIT       0x0000
+
+#define GPGPU_CTRL_ENABLE           (1U << 0)
+#define GPGPU_CTRL_RESET            (1U << 1)
+#define GPGPU_STATUS_READY          (1U << 0)
+#define GPGPU_STATUS_BUSY           (1U << 1)
+#define GPGPU_STATUS_ERROR          (1U << 2)
+
+#define GPGPU_ERR_INVALID_CMD       (1U << 0)
+#define GPGPU_ERR_VRAM_FAULT        (1U << 1)
+#define GPGPU_ERR_KERNEL_FAULT      (1U << 2)
+#define GPGPU_ERR_DMA_FAULT         (1U << 3)
+#define GPGPU_ERR_DISABLED          (1U << 4)
+#define GPGPU_ERR_BUSY              (1U << 5)
+#define GPGPU_ERR_BAD_ABI           (1U << 6)
+#define GPGPU_ERR_RING_FAULT        (1U << 7)
+#define GPGPU_ERR_ENGINE_HANG       (1U << 8)
+
+#define GPGPU_IRQ_KERNEL_DONE       (1U << 0)
+#define GPGPU_IRQ_DMA_DONE          (1U << 1)
+#define GPGPU_IRQ_ERROR             (1U << 2)
+
+#define GPGPU_DMA_START             (1U << 0)
+#define GPGPU_DMA_DIR_TO_VRAM       (0U << 1)
+#define GPGPU_DMA_DIR_FROM_VRAM     (1U << 1)
+#define GPGPU_DMA_IRQ_ENABLE        (1U << 2)
+#define GPGPU_DMA_BUSY              (1U << 0)
+#define GPGPU_DMA_COMPLETE          (1U << 1)
+#define GPGPU_DMA_ERROR             (1U << 2)
+#define GPGPU_DMA_MAX_BYTES         (16U * 1024U * 1024U)
+
+#define GPGPU_RING_ENABLE           (1U << 0)
+#define GPGPU_RING_ASYNC            (1U << 1)
+#define GPGPU_RING_MIN_ENTRIES      2U
+#define GPGPU_RING_MAX_ENTRIES      1024U
+#define GPGPU_FAULT_HANG_NEXT       (1U << 0)
+#define GPGPU_PERF_RESET            (1U << 0)
+#define GPGPU_CMD_VERSION           1U
+#define GPGPU_CMD_DISPATCH          1U
+#define GPGPU_CMD_SIZE              64U
+#define GPGPU_MAX_THREADS_PER_BLOCK 1024U
+#define GPGPU_MAX_GRID_BLOCKS       (1024U * 1024U)
+#define GPGPU_MAX_SHARED_MEM        (64U * 1024U)
+
+#define GPGPU_FAST_KERNEL_MASK      0xffff0000U
+#define GPGPU_FAST_KERNEL_MAGIC     0x47500000U
+#define GPGPU_FAST_RMSNORM          1U
+#define GPGPU_FAST_GEMM             2U
+#define GPGPU_FAST_BROADCAST_ADD    3U
+#define GPGPU_FAST_SILU             4U
+#define GPGPU_FAST_VMUL             5U
+#define GPGPU_FAST_ROPE             6U
+#define GPGPU_FAST_EMBEDDING        7U
+#define GPGPU_FAST_ARGMAX           8U
+#define GPGPU_FAST_QKT_DECODE       9U
+#define GPGPU_FAST_SOFTMAX_DECODE   10U
+#define GPGPU_FAST_PV_DECODE        11U
+#define GPGPU_FAST_MEMCPY           12U
+#define GPGPU_FAST_SWIGLU           13U
+#define GPGPU_FAST_GEMM_BIAS        14U
+#define GPGPU_FAST_QKV_PROJ         15U
+#define GPGPU_FAST_ATTN_DECODE      16U
+#define GPGPU_FAST_KV_APPEND        17U
+#define GPGPU_FAST_GATED_MLP        18U
+
+#define GPGPU_DEV_ID_VALUE          0x47505055U
+#define GPGPU_DEV_VERSION_VALUE     0x00010000U
+
+typedef struct GPGPUCommand {
+    uint32_t version;
+    uint32_t opcode;
+    uint64_t seqno;
+    uint64_t kernel_addr;
+    uint64_t kernel_args;
+    uint32_t grid_dim[3];
+    uint32_t block_dim[3];
+    uint32_t shared_mem_size;
+    uint32_t flags;
+} GPGPUCommand;
+
+typedef struct GPGPUQKVArgs {
+    uint32_t input;
+    uint32_t q_weight;
+    uint32_t q_bias;
+    uint32_t q_output;
+    uint32_t k_weight;
+    uint32_t k_bias;
+    uint32_t k_output;
+    uint32_t v_weight;
+    uint32_t v_bias;
+    uint32_t v_output;
+    uint32_t inner_size;
+    uint32_t q_columns;
+    uint32_t kv_columns;
+    uint32_t reserved[3];
+} GPGPUQKVArgs;
+
+typedef struct GPGPUAttentionArgs {
+    uint32_t q;
+    uint32_t key_cache;
+    uint32_t value_cache;
+    uint32_t scores;
+    uint32_t output;
+    uint32_t current_position;
+    uint32_t max_sequence;
+    uint32_t head_dimension;
+    uint32_t q_per_kv;
+    uint32_t scale_bits;
+    uint32_t reserved[6];
+} GPGPUAttentionArgs;
+
+typedef struct GPGPUKVAppendArgs {
+    uint32_t key_input;
+    uint32_t value_input;
+    uint32_t key_cache;
+    uint32_t value_cache;
+    uint32_t current_position;
+    uint32_t max_sequence;
+    uint32_t kv_heads;
+    uint32_t head_dimension;
+    uint32_t reserved[8];
+} GPGPUKVAppendArgs;
+
+typedef struct GPGPUGatedMLPArgs {
+    uint32_t input;
+    uint32_t gate_weight;
+    uint32_t up_weight;
+    uint32_t output;
+    uint32_t rows;
+    uint32_t inner_size;
+    uint32_t columns;
+    uint32_t reserved[9];
+} GPGPUGatedMLPArgs;
+
+_Static_assert(sizeof(GPGPUCommand) == GPGPU_CMD_SIZE,
+               "GPGPUCommand wire size changed");
+_Static_assert(__builtin_offsetof(GPGPUCommand, seqno) == 8,
+               "GPGPUCommand seqno offset changed");
+_Static_assert(__builtin_offsetof(GPGPUCommand, grid_dim) == 32,
+               "GPGPUCommand grid offset changed");
+_Static_assert(sizeof(GPGPUQKVArgs) == 64,
+               "GPGPUQKVArgs wire size changed");
+_Static_assert(__builtin_offsetof(GPGPUQKVArgs, inner_size) == 40,
+               "GPGPUQKVArgs dimension offset changed");
+_Static_assert(sizeof(GPGPUAttentionArgs) == 64,
+               "GPGPUAttentionArgs wire size changed");
+_Static_assert(__builtin_offsetof(GPGPUAttentionArgs, scale_bits) == 36,
+               "GPGPUAttentionArgs scale offset changed");
+_Static_assert(sizeof(GPGPUKVAppendArgs) == 64,
+               "GPGPUKVAppendArgs wire size changed");
+_Static_assert(__builtin_offsetof(GPGPUKVAppendArgs, current_position) == 16,
+               "GPGPUKVAppendArgs position offset changed");
+_Static_assert(sizeof(GPGPUGatedMLPArgs) == 64,
+               "GPGPUGatedMLPArgs wire size changed");
+_Static_assert(__builtin_offsetof(GPGPUGatedMLPArgs, rows) == 16,
+               "GPGPUGatedMLPArgs dimension offset changed");
+
+#endif

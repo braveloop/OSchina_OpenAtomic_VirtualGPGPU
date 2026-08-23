@@ -1,0 +1,4 @@
+set disassemble-next-line on
+b trap_return
+target remote : 1234
+c

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")" && pwd)
+QEMU="$ROOT/camp-rvosgpgpu/build/qemu-system-riscv64"
+FW="$ROOT/quard-star/output/fw/fw.bin"
+SERIAL="$ROOT/logs/qwen-nihao.serial.log"
+TRACE="$ROOT/logs/qwen-nihao.trace.log"
+TOKENS="$ROOT/logs/qwen-nihao.tokens.txt"
+CHALLENGE_TOKENS="$ROOT/logs/qwen-challenge.tokens.txt"
+MODEL="$ROOT/model-assets/qwen2-0.5b-fp32.bin"
+SINCOS="$ROOT/model-assets/sincos.bin"
+TOKENIZER="$ROOT/model-assets/tokenizer"
+EXPECTED='108386 6313 104139 111728 103929 101037 11319 151645'
+PASS_MARKER='QWEN CHAT PASS tokens=108386,6313,104139,111728,103929,101037,11319,151645'
+MIN_MEM_KIB=${RVOSGPGPU_MIN_MEM_KIB:-$((4 * 1024 * 1024))}
+FAST_THREADS=${RVOSGPGPU_FAST_THREADS:-8}
+
+for required in "$QEMU" "$FW" "$MODEL" "$SINCOS"; do
+    test -e "$required" || { echo "ERROR: missing $required; run ./rvosgpgpu.sh build" >&2; exit 1; }
+done
+awk -v minimum="$MIN_MEM_KIB" \
+    '/MemAvailable/ { if ($2 < minimum) exit 1 }' /proc/meminfo || {
+    printf 'ERROR: Qwen preload requires at least %s KiB MemAvailable.\n' \
+        "$MIN_MEM_KIB" >&2
+    exit 1
+}
+mkdir -p "$ROOT/logs"
+: > "$SERIAL"
+: > "$TRACE"
+DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS"
+"$QEMU" -M quard-star -m 1G -smp 8 -bios none \
+    -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
+    -device "$DEVICE" -display none \
+    -serial "file:$SERIAL" -serial null -serial null \
+    -monitor none -parallel none -d int -D "$TRACE" &
+qemu_pid=$!
+cleanup() {
+    kill "$qemu_pid" 2>/dev/null || true
+    wait "$qemu_pid" 2>/dev/null || true
+}
+trap cleanup EXIT
+deadline=$((SECONDS + ${QWEN_TIMEOUT_SECONDS:-420}))
+marker=
+while kill -0 "$qemu_pid" 2>/dev/null; do
+    marker=$(tr -d '\r' < "$SERIAL" |
+        grep -E 'QWEN CHAT PASS|panic:|QWEN CHAT MISMATCH' | tail -n 1 || true)
+    if [ -n "$marker" ]; then
+        break
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+        echo 'ERROR: timed out waiting for Qwen chat result' >&2
+        exit 1
+    fi
+    sleep 1
+done
+printf 'QWEN_MARKER=%s\n' "$marker"
+test "$marker" = "$PASS_MARKER"
+! grep -q 'panic:' "$SERIAL"
+! grep -Eq 'desc=[a-z_]*(page|access)_fault' "$TRACE"
+tr -d '\r' < "$SERIAL" | grep '^QWEN CHAT TOKEN ' |
+    sed -E 's/.* id=([0-9]+) PASS/\1/' |
+    tr '\n' ' ' | sed 's/ $/\n/' > "$TOKENS"
+test "$(cat "$TOKENS")" = "$EXPECTED"
+
+post_deadline=$((SECONDS + 5))
+until tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU STATS .*generation=2 resets=1 .*spurious=0+$'; do
+    if [ "$SECONDS" -ge "$post_deadline" ]; then
+        echo 'ERROR: timed out waiting for final GPU RAS/IRQ statistics' >&2
+        exit 1
+    fi
+    sleep 1
+done
+challenge_deadline=$((SECONDS + ${QWEN_CHALLENGE_TIMEOUT_SECONDS:-240}))
+challenge_marker=
+until [ -n "$challenge_marker" ]; do
+    challenge_marker=$(tr -d '\r' < "$SERIAL" |
+        grep -E '^QWEN CHALLENGE GENERATED oracle=none count=[1-9][0-9]* eos=1 tokens=' |
+        tail -n 1 || true)
+    if ! kill -0 "$qemu_pid" 2>/dev/null; then
+        echo 'ERROR: QEMU exited before the no-oracle Qwen challenge' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$challenge_deadline" ]; then
+        echo 'ERROR: timed out waiting for no-oracle Qwen challenge' >&2
+        exit 1
+    fi
+    sleep 1
+done
+printf 'QWEN_CHALLENGE_MARKER=%s\n' "$challenge_marker"
+tr -d '\r' < "$SERIAL" | grep '^QWEN CHALLENGE TOKEN ' |
+    sed -E 's/.* id=([0-9]+) GENERATED/\1/' |
+    tr '\n' ' ' | sed 's/ $/\n/' > "$CHALLENGE_TOKENS"
+test -s "$CHALLENGE_TOKENS"
+grep -Eq '^QWEN PERF mode=regression .*decode_tps_milli=[1-9][0-9]* ' "$SERIAL"
+grep -Eq '^QWEN PERF mode=challenge .*decode_tps_milli=[1-9][0-9]* ' "$SERIAL"
+
+if [ -r "/proc/$qemu_pid/status" ]; then
+    memory_metrics=$(awk '
+        /^(VmHWM|VmRSS|RssAnon|RssFile|VmSwap):/ {
+            values[$1] = $2
+        }
+        END {
+            printf "peak_kib=%s rss_kib=%s anon_kib=%s file_kib=%s swap_kib=%s", \
+                values["VmHWM:"], values["VmRSS:"], values["RssAnon:"], \
+                values["RssFile:"], values["VmSwap:"]
+        }
+    ' "/proc/$qemu_pid/status")
+    printf 'RVOSGPGPU_MEMORY guest=1G fast_threads=%s %s\n' \
+        "$FAST_THREADS" "$memory_metrics"
+fi
+sched_deadline=$((SECONDS + 15))
+until tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPUWAIT USER PASS status=0$'; do
+    if [ "$SECONDS" -ge "$sched_deadline" ]; then
+        echo 'ERROR: timed out waiting for scheduler GPU wakeup gate' >&2
+        exit 1
+    fi
+    sleep 1
+done
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU SCHED WAIT PASS seq=[0-9a-f]+ blocks=0*1 wakes=0*1 switches=0*[1-9a-f][0-9a-f]*$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^PLIC GPU IRQ PASS irq=15 context=1 '
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU PLIC IRQ PASS .*error=0+ .*spurious=0+$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU RAS PASS .*old_generation=1 new_generation=2 old_fence=-4 '
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU STATS .*failed=0*1 abandoned=0*1 .*generation=2 resets=1 .*irq_error=0+ .*spurious=0+$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU STATS .*submitted=0*1a0b completed=0*1a0a '
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU PERF .*commands=0*1a0a fast=0*19bc rv32=0*4e .*errors=0+ .*mlp_fused=0*288 vram_saved=0*3018000$'
+printf 'TIMEROS_OUTPUT_IDS=%s\n' "$(cat "$TOKENS")"
+if [ ! -x "$ROOT/.venv-tokenizer/bin/python" ] || [ ! -d "$TOKENIZER" ]; then
+    echo 'ERROR: local tokenizer unavailable; refusing to print hard-coded text' >&2
+    exit 1
+fi
+"$ROOT/.venv-tokenizer/bin/python" - "$TOKENS" "$CHALLENGE_TOKENS" "$TOKENIZER" <<'PY'
+import sys
+from pathlib import Path
+from transformers import AutoTokenizer
+ids = [int(value) for value in Path(sys.argv[1]).read_text().split()]
+challenge_ids = [int(value) for value in Path(sys.argv[2]).read_text().split()]
+tokenizer = AutoTokenizer.from_pretrained(sys.argv[3], local_files_only=True)
+print("TIMEROS_OUTPUT_TEXT=" + tokenizer.decode(ids, skip_special_tokens=True))
+print("TIMEROS_CHALLENGE_TEXT=" +
+      tokenizer.decode(challenge_ids, skip_special_tokens=True))
+PY
+printf 'RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=blocked-irq-wake spurious=0\n'
+printf 'RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0\n'

@@ -1,0 +1,1019 @@
+/*
+ * QEMU Educational GPGPU Device
+ *
+ * Copyright (c) 2024-2025
+ *
+ * This work is licensed under the terms of the GNU GPL, version 2 or later.
+ * See the COPYING file in the top-level directory.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/units.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "qapi/error.h"
+#include "hw/pci/pci.h"
+#include "hw/pci/msi.h"
+#include "hw/pci/msix.h"
+#include "hw/core/qdev-properties.h"
+#include "migration/vmstate.h"
+
+#include "gpgpu.h"
+#include "gpgpu_core.h"
+#include <stdint.h>
+
+static void gpgpu_kernel_complete(void *opaque);
+static void gpgpu_ring_async_tick(void *opaque);
+
+/* Long enough for the guest to leave the submitting syscall and block, while
+ * remaining negligible compared with a complete model run. */
+#define GPGPU_RING_ASYNC_DELAY_NS 10000000
+
+
+static void gpgpu_update_intx(GPGPUState *s)
+{
+    if (s->irq_status & s->irq_enable) {
+        pci_irq_assert(PCI_DEVICE(s));
+    } else {
+        pci_irq_deassert(PCI_DEVICE(s));
+    }
+}
+
+static void gpgpu_raise_error(GPGPUState *s, uint32_t bits)
+{
+    s->perf.errors++;
+    s->error_status |= bits;
+    s->global_status |= GPGPU_STATUS_ERROR;
+    s->irq_status |= GPGPU_IRQ_ERROR;
+    gpgpu_update_intx(s);
+}
+
+static int gpgpu_execute_current(GPGPUState *s)
+{
+    bool is_fast = (s->kernel.shared_mem_size & GPGPU_FAST_KERNEL_MASK) ==
+                   GPGPU_FAST_KERNEL_MAGIC;
+    int64_t started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    int result = gpgpu_fast_exec_kernel(s);
+
+    if (result == 0) {
+        result = gpgpu_core_exec_kernel(s);
+    }
+    s->perf.commands++;
+    if (is_fast) {
+        s->perf.fast_commands++;
+    } else {
+        s->perf.rv32_commands++;
+    }
+    s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
+    return result;
+}
+
+static bool gpgpu_ring_config_valid(GPGPUState *s)
+{
+    uint64_t bytes = (uint64_t)s->ring.size * GPGPU_CMD_SIZE;
+
+    return (s->ring.ctrl & GPGPU_RING_ENABLE) &&
+           s->ring.size >= GPGPU_RING_MIN_ENTRIES &&
+           s->ring.size <= GPGPU_RING_MAX_ENTRIES &&
+           !(s->ring.size & (s->ring.size - 1)) &&
+           !(s->ring.base & (GPGPU_CMD_SIZE - 1)) &&
+           s->ring.base <= s->vram_size && bytes <= s->vram_size - s->ring.base;
+}
+
+static bool gpgpu_ring_preflight(GPGPUState *s)
+{
+    if (!gpgpu_ring_config_valid(s)) {
+        gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+        return false;
+    }
+    if (!(s->global_ctrl & GPGPU_CTRL_ENABLE)) {
+        gpgpu_raise_error(s, GPGPU_ERR_DISABLED);
+        return false;
+    }
+    if ((uint32_t)(s->ring.tail - s->ring.head) > s->ring.size) {
+        gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+        return false;
+    }
+    return true;
+}
+
+static bool gpgpu_ring_process_one(GPGPUState *s)
+{
+    uint64_t offset;
+    GPGPUCommand command;
+    int result;
+
+    if (s->ring.head == s->ring.tail) {
+        return false;
+    }
+
+    offset = s->ring.base +
+        ((s->ring.head & (s->ring.size - 1)) * GPGPU_CMD_SIZE);
+    memcpy(&command, s->vram_ptr + offset, sizeof(command));
+    command.version = le32_to_cpu(command.version);
+    command.opcode = le32_to_cpu(command.opcode);
+    command.seqno = le64_to_cpu(command.seqno);
+    command.kernel_addr = le64_to_cpu(command.kernel_addr);
+    command.kernel_args = le64_to_cpu(command.kernel_args);
+    for (unsigned i = 0; i < 3; i++) {
+        command.grid_dim[i] = le32_to_cpu(command.grid_dim[i]);
+        command.block_dim[i] = le32_to_cpu(command.block_dim[i]);
+    }
+    command.shared_mem_size = le32_to_cpu(command.shared_mem_size);
+    command.flags = le32_to_cpu(command.flags);
+
+    if (command.version != GPGPU_CMD_VERSION ||
+        command.opcode != GPGPU_CMD_DISPATCH || command.flags ||
+        !command.seqno || command.seqno <= s->ring.last_seq) {
+        s->ring.fault_seq = command.seqno;
+        s->ring.head++;
+        s->global_status &= ~GPGPU_STATUS_BUSY;
+        s->global_status |= GPGPU_STATUS_READY;
+        gpgpu_raise_error(s, GPGPU_ERR_BAD_ABI | GPGPU_ERR_RING_FAULT);
+        return false;
+    }
+
+    s->ring.last_seq = command.seqno;
+    s->kernel.kernel_addr = command.kernel_addr;
+    s->kernel.kernel_args = command.kernel_args;
+    memcpy(s->kernel.grid_dim, command.grid_dim,
+           sizeof(s->kernel.grid_dim));
+    memcpy(s->kernel.block_dim, command.block_dim,
+           sizeof(s->kernel.block_dim));
+    s->kernel.shared_mem_size = command.shared_mem_size;
+
+    if (!gpgpu_dispatch_validate(s)) {
+        s->ring.fault_seq = command.seqno;
+        s->ring.head++;
+        s->global_status &= ~GPGPU_STATUS_BUSY;
+        s->global_status |= GPGPU_STATUS_READY;
+        gpgpu_raise_error(s, GPGPU_ERR_INVALID_CMD);
+        return false;
+    }
+
+    if (s->fault_inject & GPGPU_FAULT_HANG_NEXT) {
+        s->fault_inject &= ~GPGPU_FAULT_HANG_NEXT;
+        s->global_status &= ~GPGPU_STATUS_READY;
+        s->global_status |= GPGPU_STATUS_BUSY;
+        s->ring.fault_seq = command.seqno;
+        return false;
+    }
+
+    s->global_status &= ~GPGPU_STATUS_READY;
+    s->global_status |= GPGPU_STATUS_BUSY;
+    s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
+    result = gpgpu_execute_current(s);
+    s->ring.head++;
+    if (result < 0) {
+        s->ring.fault_seq = command.seqno;
+        s->global_status &= ~GPGPU_STATUS_BUSY;
+        s->global_status |= GPGPU_STATUS_READY;
+        gpgpu_raise_error(s, GPGPU_ERR_KERNEL_FAULT);
+        return false;
+    }
+
+    s->ring.completed_seq = command.seqno;
+    s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
+    if (s->ring.head == s->ring.tail) {
+        s->global_status &= ~GPGPU_STATUS_BUSY;
+        s->global_status |= GPGPU_STATUS_READY;
+    }
+    gpgpu_update_intx(s);
+    return true;
+}
+
+static void gpgpu_ring_process(GPGPUState *s)
+{
+    if (!gpgpu_ring_preflight(s)) {
+        return;
+    }
+
+    while (s->ring.head != s->ring.tail) {
+        if (!gpgpu_ring_process_one(s)) {
+            break;
+        }
+    }
+}
+
+static void gpgpu_ring_async_schedule(GPGPUState *s)
+{
+    timer_mod_ns(s->ring_timer,
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                 GPGPU_RING_ASYNC_DELAY_NS);
+}
+
+static void gpgpu_ring_async_tick(void *opaque)
+{
+    GPGPUState *s = opaque;
+
+    if (!(s->ring.ctrl & GPGPU_RING_ASYNC) ||
+        !gpgpu_ring_preflight(s) || s->ring.head == s->ring.tail) {
+        s->global_status &= ~GPGPU_STATUS_BUSY;
+        s->global_status |= GPGPU_STATUS_READY;
+        return;
+    }
+    if (gpgpu_ring_process_one(s) && s->ring.head != s->ring.tail) {
+        gpgpu_ring_async_schedule(s);
+    }
+}
+
+static void gpgpu_dma_start(GPGPUState *s, uint32_t ctrl)
+{
+    const uint32_t chunk_size = 64 * KiB;
+    uint64_t guest_addr;
+    uint64_t vram_offset;
+    uint8_t *buffer;
+    uint32_t done = 0;
+    bool from_vram = ctrl & GPGPU_DMA_DIR_FROM_VRAM;
+    MemTxResult tx_result = MEMTX_OK;
+
+    if (!(s->global_ctrl & GPGPU_CTRL_ENABLE)) {
+        gpgpu_raise_error(s, GPGPU_ERR_DISABLED | GPGPU_ERR_DMA_FAULT);
+        return;
+    }
+    if ((s->dma.status & GPGPU_DMA_BUSY) || !s->dma.size ||
+        s->dma.size > GPGPU_DMA_MAX_BYTES) {
+        s->dma.status = GPGPU_DMA_ERROR;
+        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT);
+        return;
+    }
+
+    guest_addr = from_vram ? s->dma.dst_addr : s->dma.src_addr;
+    vram_offset = from_vram ? s->dma.src_addr : s->dma.dst_addr;
+    if (vram_offset > s->vram_size ||
+        s->dma.size > s->vram_size - vram_offset) {
+        s->dma.status = GPGPU_DMA_ERROR;
+        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT | GPGPU_ERR_VRAM_FAULT);
+        return;
+    }
+
+    buffer = g_malloc(MIN(s->dma.size, chunk_size));
+    s->dma.ctrl = ctrl;
+    s->dma.status = GPGPU_DMA_BUSY;
+    s->irq_status &= ~GPGPU_IRQ_DMA_DONE;
+    while (done < s->dma.size) {
+        uint32_t bytes = MIN(s->dma.size - done, chunk_size);
+
+        if (from_vram) {
+            memcpy(buffer, s->vram_ptr + vram_offset + done, bytes);
+            tx_result = pci_dma_write(PCI_DEVICE(s), guest_addr + done,
+                                      buffer, bytes);
+        } else {
+            tx_result = pci_dma_read(PCI_DEVICE(s), guest_addr + done,
+                                     buffer, bytes);
+            if (tx_result == MEMTX_OK) {
+                memcpy(s->vram_ptr + vram_offset + done, buffer, bytes);
+            }
+        }
+        if (tx_result != MEMTX_OK) {
+            break;
+        }
+        done += bytes;
+    }
+    g_free(buffer);
+
+    if (tx_result != MEMTX_OK) {
+        s->dma.status = GPGPU_DMA_ERROR;
+        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT);
+        return;
+    }
+    s->dma.status = GPGPU_DMA_COMPLETE;
+    if (from_vram) {
+        s->perf.dma_from_vram_bytes += s->dma.size;
+    } else {
+        s->perf.dma_to_vram_bytes += s->dma.size;
+    }
+    if (ctrl & GPGPU_DMA_IRQ_ENABLE) {
+        s->irq_status |= GPGPU_IRQ_DMA_DONE;
+        gpgpu_update_intx(s);
+    }
+}
+
+
+
+/* TODO: Implement MMIO control register read */
+static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
+{
+    GPGPUState *s = opaque;
+    switch (addr) 
+    {
+        case GPGPU_REG_DEV_ID:
+            return GPGPU_DEV_ID_VALUE;
+        case GPGPU_REG_DEV_VERSION:
+            return  GPGPU_DEV_VERSION_VALUE;
+        case GPGPU_REG_DEV_CAPS:
+            return GPGPU_ABI_VERSION;
+        case GPGPU_REG_VRAM_SIZE_LO:
+            return s->vram_size&0xFFFFFFFF;
+        case GPGPU_REG_VRAM_SIZE_HI:
+            return s->vram_size>>32;
+        case GPGPU_REG_PRELOAD_BASE_LO:
+            return s->preload_offset & 0xffffffff;
+        case GPGPU_REG_PRELOAD_BASE_HI:
+            return s->preload_offset >> 32;
+        case GPGPU_REG_PRELOAD_SIZE_LO:
+            return s->preload_size & 0xffffffff;
+        case GPGPU_REG_PRELOAD_SIZE_HI:
+            return s->preload_size >> 32;
+        case GPGPU_REG_SINCOS_BASE_LO:
+            return s->sincos_offset & 0xffffffff;
+        case GPGPU_REG_SINCOS_SIZE_LO:
+            return s->sincos_size & 0xffffffff;
+        case GPGPU_REG_GLOBAL_STATUS:
+            return s->global_status;
+        case GPGPU_REG_GLOBAL_CTRL:
+            return s->global_ctrl;
+        case GPGPU_REG_GRID_DIM_X:
+            return s->kernel.grid_dim[0];
+        case GPGPU_REG_GRID_DIM_Y:
+            return s->kernel.grid_dim[1];
+        case GPGPU_REG_GRID_DIM_Z:
+            return s->kernel.grid_dim[2];
+        case GPGPU_REG_BLOCK_DIM_X:
+            return s->kernel.block_dim[0];
+        case GPGPU_REG_BLOCK_DIM_Y:
+            return s->kernel.block_dim[1];
+        case GPGPU_REG_BLOCK_DIM_Z:
+            return s->kernel.block_dim[2];
+        case GPGPU_REG_DMA_SRC_LO:
+            return s->dma.src_addr&0xffffffff;
+        case GPGPU_REG_DMA_SRC_HI:
+            return (s->dma.src_addr>>32)&0xffffffff;
+        case GPGPU_REG_DMA_DST_LO:
+            return s->dma.dst_addr&0xffffffff;
+        case GPGPU_REG_DMA_DST_HI:
+            return (s->dma.dst_addr>>32)&0xffffffff;
+        case GPGPU_REG_DMA_SIZE:
+            return s->dma.size;
+        case GPGPU_REG_DMA_CTRL:
+            return s->dma.ctrl;
+        case GPGPU_REG_DMA_STATUS:
+            return s->dma.status;
+        case GPGPU_REG_KERNEL_ADDR_LO:
+            return s->kernel.kernel_addr & 0xffffffff;
+        case GPGPU_REG_KERNEL_ADDR_HI:
+            return s->kernel.kernel_addr >> 32;
+        case GPGPU_REG_KERNEL_ARGS_LO:
+            return s->kernel.kernel_args & 0xffffffff;
+        case GPGPU_REG_KERNEL_ARGS_HI:
+            return s->kernel.kernel_args >> 32;
+        case GPGPU_REG_SHARED_MEM_SIZE:
+            return s->kernel.shared_mem_size;
+        case GPGPU_REG_RING_BASE_LO:
+            return s->ring.base & 0xffffffff;
+        case GPGPU_REG_RING_BASE_HI:
+            return s->ring.base >> 32;
+        case GPGPU_REG_RING_SIZE:
+            return s->ring.size;
+        case GPGPU_REG_RING_HEAD:
+            return s->ring.head;
+        case GPGPU_REG_RING_TAIL:
+            return s->ring.tail;
+        case GPGPU_REG_COMPLETED_SEQ_LO:
+            return s->ring.completed_seq & 0xffffffff;
+        case GPGPU_REG_COMPLETED_SEQ_HI:
+            return s->ring.completed_seq >> 32;
+        case GPGPU_REG_FAULT_SEQ_LO:
+            return s->ring.fault_seq & 0xffffffff;
+        case GPGPU_REG_FAULT_SEQ_HI:
+            return s->ring.fault_seq >> 32;
+        case GPGPU_REG_RING_CTRL:
+            return s->ring.ctrl;
+        case GPGPU_REG_RESET_GENERATION:
+            return s->reset_generation;
+        case GPGPU_REG_FAULT_INJECT:
+            return s->fault_inject;
+        case GPGPU_REG_PERF_CTRL:
+            return 0;
+        case GPGPU_REG_PERF_COMMANDS_LO:
+            return s->perf.commands & 0xffffffff;
+        case GPGPU_REG_PERF_COMMANDS_HI:
+            return s->perf.commands >> 32;
+        case GPGPU_REG_PERF_FAST_LO:
+            return s->perf.fast_commands & 0xffffffff;
+        case GPGPU_REG_PERF_FAST_HI:
+            return s->perf.fast_commands >> 32;
+        case GPGPU_REG_PERF_RV32_LO:
+            return s->perf.rv32_commands & 0xffffffff;
+        case GPGPU_REG_PERF_RV32_HI:
+            return s->perf.rv32_commands >> 32;
+        case GPGPU_REG_PERF_DMA_TO_VRAM_LO:
+            return s->perf.dma_to_vram_bytes & 0xffffffff;
+        case GPGPU_REG_PERF_DMA_TO_VRAM_HI:
+            return s->perf.dma_to_vram_bytes >> 32;
+        case GPGPU_REG_PERF_DMA_FROM_VRAM_LO:
+            return s->perf.dma_from_vram_bytes & 0xffffffff;
+        case GPGPU_REG_PERF_DMA_FROM_VRAM_HI:
+            return s->perf.dma_from_vram_bytes >> 32;
+        case GPGPU_REG_PERF_DOORBELLS_LO:
+            return s->perf.doorbells & 0xffffffff;
+        case GPGPU_REG_PERF_DOORBELLS_HI:
+            return s->perf.doorbells >> 32;
+        case GPGPU_REG_PERF_ERRORS_LO:
+            return s->perf.errors & 0xffffffff;
+        case GPGPU_REG_PERF_ERRORS_HI:
+            return s->perf.errors >> 32;
+        case GPGPU_REG_PERF_EXEC_NS_LO:
+            return s->perf.exec_ns & 0xffffffff;
+        case GPGPU_REG_PERF_EXEC_NS_HI:
+            return s->perf.exec_ns >> 32;
+        case GPGPU_REG_PERF_MLP_FUSED_LO:
+            return s->perf.mlp_fused & 0xffffffff;
+        case GPGPU_REG_PERF_MLP_FUSED_HI:
+            return s->perf.mlp_fused >> 32;
+        case GPGPU_REG_PERF_VRAM_SAVED_LO:
+            return s->perf.vram_bytes_saved & 0xffffffff;
+        case GPGPU_REG_PERF_VRAM_SAVED_HI:
+            return s->perf.vram_bytes_saved >> 32;
+        case GPGPU_REG_IRQ_ENABLE:
+            return s->irq_enable;
+        case GPGPU_REG_IRQ_STATUS:
+            return s->irq_status;
+        case GPGPU_REG_THREAD_ID_X:
+            return s->simt.thread_id[0];
+        case GPGPU_REG_THREAD_ID_Y:
+            return s->simt.thread_id[1];
+        case GPGPU_REG_THREAD_ID_Z:
+            return s->simt.thread_id[2];
+        case GPGPU_REG_BLOCK_ID_X:
+            return s->simt.block_id[0];
+        case GPGPU_REG_BLOCK_ID_Y:
+            return s->simt.block_id[1];
+        case GPGPU_REG_BLOCK_ID_Z:
+            return s->simt.block_id[2];
+        case GPGPU_REG_WARP_ID:
+            return s->simt.warp_id;
+
+        case GPGPU_REG_LANE_ID:
+            return s->simt.lane_id;
+        case GPGPU_REG_THREAD_MASK:
+            return s->simt.thread_mask;
+        
+        case GPGPU_REG_ERROR_STATUS:
+            return s->error_status;
+        
+        default:
+            return 0;
+    }
+    (void)opaque;
+    (void)size;
+    return 0;
+}
+
+/* TODO: Implement MMIO control register write */
+static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    GPGPUState *s = opaque;
+    switch (addr) {
+        case GPGPU_REG_GLOBAL_CTRL:
+            if (val & GPGPU_CTRL_RESET) {
+                device_cold_reset(DEVICE(s));
+            } else {
+                s->global_ctrl = val & GPGPU_CTRL_ENABLE;
+            }
+            break;
+        case GPGPU_REG_GRID_DIM_X:
+            s->kernel.grid_dim[0] = val;
+            break;
+        case GPGPU_REG_GRID_DIM_Y:
+            s->kernel.grid_dim[1] = val;
+            break;
+        case GPGPU_REG_GRID_DIM_Z:
+            s->kernel.grid_dim[2] = val;
+            break;
+        case GPGPU_REG_BLOCK_DIM_X:
+            s->kernel.block_dim[0] = val;
+            break;
+        case GPGPU_REG_BLOCK_DIM_Y:
+            s->kernel.block_dim[1] = val;
+            break;
+        case GPGPU_REG_BLOCK_DIM_Z:
+            s->kernel.block_dim[2] = val;
+            break;
+        case GPGPU_REG_SHARED_MEM_SIZE:
+            s->kernel.shared_mem_size = val;
+            break;
+        case GPGPU_REG_DMA_SRC_LO:
+            s->dma.src_addr = val&0xffffffff;
+            break;
+        case GPGPU_REG_DMA_SRC_HI:
+            s->dma.src_addr = (s->dma.src_addr & 0xFFFFFFFF) | (val << 32);
+            break;
+        case GPGPU_REG_DMA_DST_LO:
+            s->dma.dst_addr = val&0xffffffff;
+            break;
+        case GPGPU_REG_DMA_DST_HI:
+            s->dma.dst_addr = (s->dma.dst_addr & 0xFFFFFFFF) | (val << 32);
+            break;
+        case GPGPU_REG_DMA_SIZE:
+            s->dma.size = val&0xffffffff;
+            break;
+        case GPGPU_REG_DMA_CTRL:
+            s->dma.ctrl = val & (GPGPU_DMA_DIR_FROM_VRAM |
+                                 GPGPU_DMA_IRQ_ENABLE);
+            if (val & GPGPU_DMA_START) {
+                gpgpu_dma_start(s, val & 0xffffffff);
+            }
+            break;
+        case GPGPU_REG_RING_BASE_LO:
+            s->ring.base = (s->ring.base & 0xffffffff00000000ULL) |
+                           (val & 0xffffffff);
+            break;
+        case GPGPU_REG_RING_BASE_HI:
+            s->ring.base = (s->ring.base & 0xffffffffULL) |
+                           ((val & 0xffffffff) << 32);
+            break;
+        case GPGPU_REG_RING_SIZE:
+            s->ring.size = val & 0xffffffff;
+            break;
+        case GPGPU_REG_RING_TAIL:
+            s->ring.tail = val & 0xffffffff;
+            break;
+        case GPGPU_REG_RING_CTRL:
+            s->ring.ctrl = val & (GPGPU_RING_ENABLE | GPGPU_RING_ASYNC);
+            if ((s->ring.ctrl & GPGPU_RING_ENABLE) &&
+                !gpgpu_ring_config_valid(s)) {
+                s->ring.ctrl = 0;
+                gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+            }
+            break;
+        case GPGPU_REG_FAULT_INJECT:
+            s->fault_inject = val & GPGPU_FAULT_HANG_NEXT;
+            break;
+        case GPGPU_REG_PERF_CTRL:
+            if (val & GPGPU_PERF_RESET) {
+                memset(&s->perf, 0, sizeof(s->perf));
+            }
+            break;
+        case GPGPU_REG_IRQ_ENABLE:
+            s->irq_enable = val&0xffffffff;
+            gpgpu_update_intx(s);
+            break;
+        case GPGPU_REG_IRQ_STATUS:
+            break;
+        case GPGPU_REG_IRQ_ACK:
+            s->irq_status &= ~(val & 0xffffffff);
+            gpgpu_update_intx(s);
+            break;
+        case GPGPU_REG_THREAD_ID_X:
+            s->simt.thread_id[0] = val&0xffffffff;
+            break;
+        case GPGPU_REG_THREAD_ID_Y:
+            s->simt.thread_id[1] = val&0xffffffff;
+            break;
+        case GPGPU_REG_THREAD_ID_Z:
+            s->simt.thread_id[2] = val&0xffffffff;
+            break;
+        case GPGPU_REG_BLOCK_ID_X:
+            s->simt.block_id[0] = val&0xffffffff;
+            break;
+        case GPGPU_REG_BLOCK_ID_Y:
+            s->simt.block_id[1] = val&0xffffffff;
+            break;
+        case GPGPU_REG_BLOCK_ID_Z:
+            s->simt.block_id[2] = val&0xffffffff;
+            break;
+        case GPGPU_REG_WARP_ID:
+            s->simt.warp_id = val&0xffffffff;
+            break;
+        case GPGPU_REG_LANE_ID:
+            s->simt.lane_id = val&0xffffffff;
+            break;
+        case GPGPU_REG_THREAD_MASK:
+            s->simt.thread_mask = val&0xffffffff;
+            break;
+        case GPGPU_REG_KERNEL_ADDR_LO:
+            s->kernel.kernel_addr = (s->kernel.kernel_addr & 0xFFFFFFFF00000000ULL) | val;
+            break;
+        case GPGPU_REG_KERNEL_ADDR_HI:
+            s->kernel.kernel_addr = (s->kernel.kernel_addr & 0xFFFFFFFF) | ((uint64_t)val << 32);
+            break;
+        case GPGPU_REG_KERNEL_ARGS_LO:                                                          // ← 加这个
+            s->kernel.kernel_args = (s->kernel.kernel_args & 0xFFFFFFFF00000000ULL) | val;
+            break;
+        case GPGPU_REG_KERNEL_ARGS_HI:                                                          // ← 加这个
+            s->kernel.kernel_args = (s->kernel.kernel_args & 0xFFFFFFFF) | ((uint64_t)val << 32);
+            break;
+        case GPGPU_REG_DISPATCH:
+            if (!(s->global_ctrl & GPGPU_CTRL_ENABLE)) {
+                gpgpu_raise_error(s, GPGPU_ERR_DISABLED);
+                break;
+            }
+            if (s->global_status & GPGPU_STATUS_BUSY) {
+                gpgpu_raise_error(s, GPGPU_ERR_BUSY);
+                break;
+            }
+            if (!gpgpu_dispatch_validate(s)) {
+                gpgpu_raise_error(s, 0);
+                break;
+            }
+            s->global_status &= ~GPGPU_STATUS_READY;
+            s->global_status |= GPGPU_STATUS_BUSY;
+            s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
+            gpgpu_update_intx(s);
+            int exec_result = gpgpu_execute_current(s);
+            s->kernel_failed = exec_result < 0;
+            if (exec_result < 0) {
+                gpgpu_raise_error(s, GPGPU_ERR_KERNEL_FAULT);
+            }
+            /* Both interpreters execute synchronously in this device model. */
+            gpgpu_kernel_complete(s);
+            break;
+        
+        case GPGPU_REG_ERROR_STATUS:
+            /* W1C: 只清除 host 写 1 的位,其他位保留 */
+            s->error_status &= ~val;
+            if (!s->error_status) {
+                s->global_status &= ~GPGPU_STATUS_ERROR;
+            }
+            break;
+        
+        default:
+
+            break;
+    }
+    
+    
+    (void)size;
+}
+
+static const MemoryRegionOps gpgpu_ctrl_ops = {
+    .read = gpgpu_ctrl_read,
+    .write = gpgpu_ctrl_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/* TODO: Implement VRAM read */
+static uint64_t gpgpu_vram_read(void *opaque, hwaddr addr, unsigned size)
+{
+    GPGPUState *s = opaque;
+    uint64_t val=0;
+    if (addr > s->vram_size || size > s->vram_size - addr) {
+        gpgpu_raise_error(s, GPGPU_ERR_VRAM_FAULT);
+        return 0;
+    }
+    memcpy(&val, s->vram_ptr + addr, size);
+    
+    
+    return val;
+}
+
+/* TODO: Implement VRAM write */
+static void gpgpu_vram_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    GPGPUState *s = opaque;
+    if (addr > s->vram_size || size > s->vram_size - addr) {
+        gpgpu_raise_error(s, GPGPU_ERR_VRAM_FAULT);
+        return;
+    }
+    memcpy(s->vram_ptr + addr, &val,size);
+
+}
+
+static const MemoryRegionOps gpgpu_vram_ops = {
+    .read = gpgpu_vram_read,
+    .write = gpgpu_vram_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+    },
+};
+
+static uint64_t gpgpu_doorbell_read(void *opaque, hwaddr addr, unsigned size)
+{
+    GPGPUState *s = opaque;
+
+    (void)size;
+    return addr == GPGPU_DOORBELL_SUBMIT ? s->ring.head : 0;
+}
+
+static void gpgpu_doorbell_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+    GPGPUState *s = opaque;
+
+    (void)size;
+    s->perf.doorbells++;
+    if (addr != GPGPU_DOORBELL_SUBMIT ||
+        (uint32_t)val != s->ring.tail) {
+        gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+        return;
+    }
+    if (s->ring.ctrl & GPGPU_RING_ASYNC) {
+        if (!gpgpu_ring_preflight(s) || s->ring.head == s->ring.tail) {
+            return;
+        }
+        if (!(s->global_status & GPGPU_STATUS_BUSY)) {
+            s->global_status &= ~GPGPU_STATUS_READY;
+            s->global_status |= GPGPU_STATUS_BUSY;
+            gpgpu_ring_async_schedule(s);
+        }
+    } else {
+        gpgpu_ring_process(s);
+    }
+}
+
+static const MemoryRegionOps gpgpu_doorbell_ops = {
+    .read = gpgpu_doorbell_read,
+    .write = gpgpu_doorbell_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl = {
+        .min_access_size = 4,
+        .max_access_size = 4,
+    },
+};
+
+/* TODO: Implement DMA completion handler */
+static void gpgpu_dma_complete(void *opaque)
+{
+    (void)opaque;
+}
+
+/* TODO: Implement kernel completion handler */
+static void gpgpu_kernel_complete(void *opaque)
+{
+    GPGPUState *s = opaque;
+    s->global_status &= ~GPGPU_STATUS_BUSY;
+    s->global_status |= GPGPU_STATUS_READY;
+    if (!s->kernel_failed) {
+        s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
+    }
+    s->kernel_failed = false;
+    s->fault_inject = 0;
+    gpgpu_update_intx(s);
+}
+
+static int gpgpu_load_blob(GPGPUState *s, const char *path,
+                           uint64_t offset, uint64_t *size, Error **errp)
+{
+    if (!path) {
+        *size = 0;
+        return 0;
+    }
+
+    FILE *file = fopen(path, "rb");
+    if (!file) {
+        error_setg_errno(errp, errno, "gpgpu: cannot open '%s'", path);
+        return -1;
+    }
+
+    int64_t file_size;
+    if (fseeko(file, 0, SEEK_END) != 0 ||
+        (file_size = ftello(file)) < 0 ||
+        fseeko(file, 0, SEEK_SET) != 0) {
+        error_setg_errno(errp, errno, "gpgpu: cannot size '%s'", path);
+        fclose(file);
+        return -1;
+    }
+    if (offset > s->vram_size ||
+        (uint64_t)file_size > s->vram_size - offset) {
+        error_setg(errp, "gpgpu: '%s' does not fit in VRAM", path);
+        fclose(file);
+        return -1;
+    }
+
+#ifdef CONFIG_POSIX
+    if (s->vram_is_mmap && !(offset & (qemu_real_host_page_size() - 1))) {
+        void *mapped = mmap(s->vram_ptr + offset, file_size,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_FIXED, fileno(file), 0);
+        if (mapped != MAP_FAILED) {
+            fclose(file);
+            *size = file_size;
+            return 0;
+        }
+    }
+#endif
+
+    size_t bytes_read = fread(s->vram_ptr + offset, 1, file_size, file);
+    fclose(file);
+    if (bytes_read != (size_t)file_size) {
+        error_setg(errp, "gpgpu: short read on '%s'", path);
+        return -1;
+    }
+
+    *size = file_size;
+    return 0;
+}
+
+static bool gpgpu_vram_alloc(GPGPUState *s)
+{
+#ifdef CONFIG_POSIX
+    if (s->preload_file || s->sincos_file) {
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        s->vram_ptr = mmap(NULL, s->vram_size, PROT_READ | PROT_WRITE,
+                           flags, -1, 0);
+        if (s->vram_ptr != MAP_FAILED) {
+            s->vram_is_mmap = true;
+            return true;
+        }
+        s->vram_ptr = NULL;
+    }
+#endif
+    s->vram_ptr = g_try_malloc0(s->vram_size);
+    return s->vram_ptr != NULL;
+}
+
+static void gpgpu_vram_free(GPGPUState *s)
+{
+    if (!s->vram_ptr) {
+        return;
+    }
+#ifdef CONFIG_POSIX
+    if (s->vram_is_mmap) {
+        munmap(s->vram_ptr, s->vram_size);
+    } else
+#endif
+    {
+        g_free(s->vram_ptr);
+    }
+    s->vram_ptr = NULL;
+    s->vram_is_mmap = false;
+}
+
+static void gpgpu_realize(PCIDevice *pdev, Error **errp)
+{
+    GPGPUState *s = GPGPU(pdev);
+    uint8_t *pci_conf = pdev->config;
+
+    pci_config_set_interrupt_pin(pci_conf, 1);
+
+    if (!gpgpu_vram_alloc(s)) {
+        error_setg(errp, "GPGPU: failed to allocate VRAM");
+        return;
+    }
+
+    if (gpgpu_load_blob(s, s->preload_file, s->preload_offset,
+                        &s->preload_size, errp) < 0 ||
+        gpgpu_load_blob(s, s->sincos_file, s->sincos_offset,
+                        &s->sincos_size, errp) < 0) {
+        gpgpu_vram_free(s);
+        return;
+    }
+    if (s->preload_size && s->sincos_size &&
+        s->preload_offset < s->sincos_offset + s->sincos_size &&
+        s->sincos_offset < s->preload_offset + s->preload_size) {
+        error_setg(errp, "gpgpu: preload and sincos ranges overlap");
+        gpgpu_vram_free(s);
+        return;
+    }
+
+    /* BAR 0: control registers */
+    memory_region_init_io(&s->ctrl_mmio, OBJECT(s), &gpgpu_ctrl_ops, s,
+                          "gpgpu-ctrl", GPGPU_CTRL_BAR_SIZE);
+    pci_register_bar(pdev, 0,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64,
+                     &s->ctrl_mmio);
+
+    /* BAR 2: VRAM */
+    memory_region_init_io(&s->vram, OBJECT(s), &gpgpu_vram_ops, s,
+                          "gpgpu-vram", s->vram_size);
+    pci_register_bar(pdev, 2,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64 |
+                     PCI_BASE_ADDRESS_MEM_PREFETCH,
+                     &s->vram);
+
+    /* BAR 4: doorbell registers */
+    memory_region_init_io(&s->doorbell_mmio, OBJECT(s), &gpgpu_doorbell_ops, s,
+                          "gpgpu-doorbell", GPGPU_DOORBELL_BAR_SIZE);
+    pci_register_bar(pdev, 4,
+                     PCI_BASE_ADDRESS_SPACE_MEMORY,
+                     &s->doorbell_mmio);
+
+    if (msix_init(pdev, GPGPU_MSIX_VECTORS,
+                  &s->ctrl_mmio, 0, 0xFE000,
+                  &s->ctrl_mmio, 0, 0xFF000,
+                  0, errp)) {
+        gpgpu_vram_free(s);
+        return;
+    }
+
+    msi_init(pdev, 0, 1, true, false, errp);
+
+    s->dma_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, gpgpu_dma_complete, s);
+    s->kernel_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
+                                   gpgpu_kernel_complete, s);
+    s->ring_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                 gpgpu_ring_async_tick, s);
+    gpgpu_fast_init(s);
+
+    s->global_status = GPGPU_STATUS_READY;
+}
+
+static void gpgpu_exit(PCIDevice *pdev)
+{
+    GPGPUState *s = GPGPU(pdev);
+
+    timer_free(s->dma_timer);
+    timer_free(s->kernel_timer);
+    timer_free(s->ring_timer);
+    gpgpu_fast_cleanup(s);
+    gpgpu_vram_free(s);
+    msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
+    msi_uninit(pdev);
+}
+
+static void gpgpu_reset(DeviceState *dev)
+{
+    GPGPUState *s = GPGPU(dev);
+
+    s->global_ctrl = 0;
+    s->global_status = GPGPU_STATUS_READY;
+    s->error_status = 0;
+    s->irq_enable = 0;
+    s->irq_status = 0;
+    memset(&s->kernel, 0, sizeof(s->kernel));
+    memset(&s->dma, 0, sizeof(s->dma));
+    memset(&s->ring, 0, sizeof(s->ring));
+    memset(&s->simt, 0, sizeof(s->simt));
+    s->kernel_failed = false;
+    s->reset_generation++;
+    timer_del(s->dma_timer);
+    timer_del(s->kernel_timer);
+    timer_del(s->ring_timer);
+    gpgpu_update_intx(s);
+    if (s->vram_ptr && !s->preload_file && !s->sincos_file) {
+        memset(s->vram_ptr, 0, s->vram_size);
+    }
+}
+
+static const Property gpgpu_properties[] = {
+    DEFINE_PROP_UINT32("num_cus", GPGPUState, num_cus,
+                       GPGPU_DEFAULT_NUM_CUS),
+    DEFINE_PROP_UINT32("warps_per_cu", GPGPUState, warps_per_cu,
+                       GPGPU_DEFAULT_WARPS_PER_CU),
+    DEFINE_PROP_UINT32("warp_size", GPGPUState, warp_size,
+                       GPGPU_DEFAULT_WARP_SIZE),
+    DEFINE_PROP_UINT64("vram_size", GPGPUState, vram_size,
+                       GPGPU_DEFAULT_VRAM_SIZE),
+    DEFINE_PROP_STRING("preload-file", GPGPUState, preload_file),
+    DEFINE_PROP_UINT64("preload-offset", GPGPUState, preload_offset, 0),
+    DEFINE_PROP_STRING("sincos-file", GPGPUState, sincos_file),
+    DEFINE_PROP_UINT64("sincos-offset", GPGPUState, sincos_offset, 0),
+    DEFINE_PROP_UINT32("fast_threads", GPGPUState, fast_threads, 4),
+};
+
+static const VMStateDescription vmstate_gpgpu = {
+    .name = "gpgpu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, GPGPUState),
+        VMSTATE_UINT32(global_ctrl, GPGPUState),
+        VMSTATE_UINT32(global_status, GPGPUState),
+        VMSTATE_UINT32(error_status, GPGPUState),
+        VMSTATE_UINT32(irq_enable, GPGPUState),
+        VMSTATE_UINT32(irq_status, GPGPUState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void gpgpu_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *pc = PCI_DEVICE_CLASS(klass);
+
+    pc->realize = gpgpu_realize;
+    pc->exit = gpgpu_exit;
+    pc->vendor_id = GPGPU_VENDOR_ID;
+    pc->device_id = GPGPU_DEVICE_ID;
+    pc->revision = GPGPU_REVISION;
+    pc->class_id = GPGPU_CLASS_CODE;
+
+    device_class_set_legacy_reset(dc, gpgpu_reset);
+    dc->desc = "Educational GPGPU Device";
+    dc->vmsd = &vmstate_gpgpu;
+    device_class_set_props(dc, gpgpu_properties);
+    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+}
+
+static const TypeInfo gpgpu_type_info = {
+    .name          = TYPE_GPGPU,
+    .parent        = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(GPGPUState),
+    .class_init    = gpgpu_class_init,
+    .interfaces    = (InterfaceInfo[]) {
+        { INTERFACE_PCIE_DEVICE },
+        { }
+    },
+};
+
+static void gpgpu_register_types(void)
+{
+    type_register_static(&gpgpu_type_info);
+}
+
+type_init(gpgpu_register_types)
