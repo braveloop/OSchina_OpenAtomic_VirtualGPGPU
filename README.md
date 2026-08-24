@@ -1,73 +1,277 @@
-# RVOS GPGPU delivery
+# QemuCamp RV64OS GPGPU
 
-This bundle contains the three source trees used by the RVOS GPGPU system:
+本项目在 QEMU `quard-star` RISC-V 64 位虚拟平台上，从设备模型、PCIe/MMIO
+协议、timeros 原生内核驱动、RV32 SIMT 算子到 Qwen2-0.5B 推理，构建了一条
+可编译、可测试、可观测的 GPGPU 全栈路径。
 
-- `camp-rvosgpgpu`: QEMU 10.2.50, quard-star machine and GPGPU device.
-- `linux-gpgpu-reference`: RV32 kernels, Linux reference Runtime and model tools.
-- `quard-star`: OpenSBI, timeros and the native Qwen2-0.5B Runtime.
+项目保留并继续发展自研的 **timeros**。Linux 目录只承担协议、算子和数值参考
+作用；最终交付路径是在 OpenSBI 启动的 timeros 中，由原生 KMD 驱动 GPGPU，
+完成模型加载和推理，不依赖 Linux 内核驱动。
 
-The default test asks Qwen2-0.5B-Instruct `你好` through the locked chat
-template. timeros must generate eight greedy tokens matching the FP32 PyTorch
-oracle. The expected decoded response is `你好！有什么可以帮助你的吗？`.
-It then asks `请用一句话解释为什么天空是蓝色的。` with no expected-answer
-array, records the tokens produced by the device argmax, and reports in-guest
-prefill/TTFT, decode, and end-to-end throughput.
+## 1. 系统架构
 
-## Ubuntu 24.04
+```text
+QEMU 10.2.50 / quard-star
+├── RV64 CPU + 1 GiB DRAM + 32 MiB Flash
+├── gpex PCIe host bridge
+│   └── GPGPU PCI device (vendor 1234, device 1337)
+│       ├── BAR0：控制寄存器和传统命令接口
+│       ├── BAR2：4 GiB 稀疏 VRAM
+│       ├── BAR4：command ring doorbell、fence、IRQ 和性能计数器
+│       ├── RV32I/M/F SIMT 解释器
+│       └── FP32 host fast-kernel 等价执行后端
+└── PLIC IRQ 15
+    │
+    ▼
+OpenSBI 1.2 → timeros
+              ├── PCI ECAM 枚举、BAR 探测与映射
+              ├── VRAM 双 arena 分配器与 DMA
+              ├── 64 项 command ring、seqno fence、超时与 reset
+              ├── Blocked/IRQ wake GPU 等待路径
+              ├── RV32 基础算子与 Qwen 融合算子
+              └── Qwen2-0.5B FP32 推理与逐 token argmax
+```
 
-Assign WSL at least 8 GiB RAM, keep at least 4 GiB `MemAvailable` before the
-model run, and reserve about 15 GiB disk space.
+启动链为 `lowlevel_fw → OpenSBI 1.2 → timeros`。QEMU 设备和 timeros 通过
+根目录共享 ABI 定义保持寄存器、描述符、opcode、fast-kernel ID 和状态码一致。
+
+## 2. 项目目录结构
+
+```text
+QemuCamp_RV64OS_GPGPU/
+├── README.md                       # 项目总览、目录索引和快速复现入口
+├── .gitignore                      # 忽略编辑器配置、日志、模型和编译产物
+├── rvosgpgpu.sh                    # deps/build/run/all 统一入口
+├── build-rvosgpgpu.sh              # 构建 QEMU、固件、timeros 并运行门禁测试
+├── run-rvosgpgpu.sh                # 启动完整模型，校验输出、吞吐和内存
+├── install-deps-ubuntu24.sh         # Ubuntu 24.04 / WSL 依赖安装
+│
+├── shared/
+│   └── gpgpu_abi.h                 # QEMU、timeros、Linux 参考栈的唯一 ABI 真源
+│
+├── camp-rvosgpgpu/                 # QEMU 10.2.50 与 GPGPU 设备模型
+│   ├── hw/riscv/quard_star.c        # quard-star 机器、地址空间和 PCIe 接线
+│   ├── include/hw/riscv/
+│   │   └── quard_star.h             # quard-star 机器状态和内存布局
+│   ├── hw/gpgpu/
+│   │   ├── gpgpu.c                  # PCI/BAR、ring、DMA、IRQ、fence、reset
+│   │   ├── gpgpu.h                  # 设备内部结构和寄存器接口
+│   │   ├── gpgpu_core.c             # RV32 SIMT 解释器和线程束执行
+│   │   ├── gpgpu_core.h             # 核心执行数据结构
+│   │   ├── gpgpu_fast.c             # Qwen FP32 融合 fast-kernel 后端
+│   │   ├── Kconfig                  # 设备配置项
+│   │   └── meson.build              # QEMU 构建接入
+│   ├── tests/qtest/
+│   │   └── gpgpu-test.c             # 设备协议、异常和性能计数器 QTests
+│   └── Makefile.rvosgpgpu           # 本项目 QEMU 构建入口
+│
+├── quard-star/                      # 固件、timeros、原生 KMD 与模型运行时
+│   ├── boot/                        # lowlevel_fw 启动代码
+│   ├── opensbi-1.2/                 # RISC-V SBI 固件
+│   ├── trusted_domain/              # Flash 镜像组成部分
+│   ├── dts/                         # quard-star 设备树
+│   ├── build.sh                     # 固件与 timeros 镜像构建
+│   └── os/
+│       ├── include/timeros/
+│       │   ├── gpgpu_abi.h          # 构建时校验/转接共享 ABI
+│       │   ├── gpgpu.h              # timeros GPGPU KMD 接口
+│       │   ├── pci.h / plic.h       # PCI ECAM 与 PLIC 接口
+│       │   ├── vram.h               # VRAM 分配和地址管理
+│       │   ├── weights.h / qwen.h   # 权重格式与 Qwen 运行时接口
+│       │   └── task.h                # 任务状态和阻塞/唤醒语义
+│       ├── src/
+│       │   ├── pci_ecam.c            # ECAM 配置空间访问
+│       │   ├── pci_enumerate.c       # 设备发现、BAR 分配、Bus Master 使能
+│       │   ├── gpu_vm.c              # GPU 可见地址与 CPU 映射
+│       │   ├── gpgpu_runtime.c       # ring、fence、DMA、IRQ、reset
+│       │   ├── gpu_kernels.c         # kernel 镜像注册与命令封装
+│       │   ├── gpu_selftest.c        # KMD/ABI/故障恢复自检
+│       │   ├── vram.c                # 双 arena VRAM 分配器
+│       │   ├── weights.c             # Qwen 权重装载
+│       │   ├── qwen.c                # 24 层 Qwen2-0.5B 推理主流程
+│       │   ├── task.c / trap.c       # 调度器、陷阱与 IRQ 唤醒
+│       │   └── test*.c               # 内核与设备回归测试
+│       ├── gpu-kernels/              # RV32 SIMT 基础算子源码
+│       └── user/gpuwait.c            # 用户态等待/唤醒验证程序
+│
+├── linux-gpgpu-reference/           # Linux 协议、算子和数值参考实现
+│   ├── gpgpu_drv.c                  # Linux 参考 KMD
+│   ├── lib/
+│   │   ├── libgpgpu.c               # 用户态 runtime
+│   │   └── src/
+│   │       ├── transformer.c         # Transformer/Qwen 参考执行
+│   │       ├── weight_loader.c       # 权重加载参考
+│   │       ├── buddy.c               # buddy 分配器实验参考
+│   │       └── slab_cache.c          # slab cache 实验参考
+│   ├── kernels/                     # Linux 侧 RV32 算子参考
+│   ├── tests/                       # 协议与算子测试
+│   └── tools/                       # 辅助生成和验证工具
+│
+├── model-assets/                    # 本地模型与 tokenizer 资产
+│   ├── SHA256SUMS                   # 不可变模型资产校验
+│   └── README.md                    # 模型准备说明
+│
+├── scripts/                         # 构建、模型转换和回归辅助脚本
+└── docs/                            # P00～P20 设计、移植、验证与复现文档
+```
+
+## 3. 已实现功能
+
+### 3.1 quard-star 与 PCIe 平台
+
+- 将原始 quard-star 机器迁移到 QEMU 10.2.50。
+- 提供 1 GiB guest DRAM、32 MiB Flash 和 OpenSBI/timeros 启动链。
+- 接入 gpex PCIe host bridge，支持 ECAM、MMIO32、MMIO64 和 PCI INTx。
+- GPGPU 设备固定为 PCI ID `1234:1337`，中断接入 PLIC IRQ 15。
+- timeros 原生完成 PCI 枚举、BAR size probe、地址分配、Command/Memory/
+  Bus Master 使能，不依赖硬编码的 host 虚拟地址。
+
+### 3.2 GPGPU 设备模型
+
+- **BAR0 1 MiB**：控制寄存器、同步命令和兼容路径。
+- **BAR2 4 GiB**：稀疏 VRAM 地址空间；只在实际访问时提交 host 页面。
+- **BAR4 64 KiB**：64 项 command ring、doorbell、IRQ、fence、RAS 和性能计数器。
+- command descriptor 固定为 64 字节；设备使用 acquire/release 顺序消费
+  producer/consumer index，支持同步和异步提交。
+- 支持最大 16 MiB 单次 DMA、seqno fence、完成状态和错误状态回传。
+- 支持 hang 检测、watchdog、reset generation；reset 后旧 fence 会明确失败，
+  不会被新一代提交误判为完成。
+- PLIC 中断路径覆盖 claim、ACK、complete，并统计伪中断。
+- RV32 执行核心支持 RV32I、M、F 指令子集、线程/线程束 ID、active mask、
+  分歧汇合、共享 barrier 和显存访问。
+- 提供逐命令、逐 fast-kernel、访存及故障相关性能计数器，便于区分协议、
+  调度、算子和内存瓶颈。
+
+### 3.3 timeros 原生 GPGPU KMD
+
+- 原生 PCI ECAM 探测、BAR 映射、设备初始化和 PLIC IRQ 注册。
+- 64 项 command ring 与 BAR4 doorbell 提交，使用单调 seqno 跟踪 fence。
+- DMA H2D/D2H、kernel launch、fast-kernel dispatch 和显式 completion 等待。
+- VRAM 使用模型区与临时区双 arena；CPU 仅映射 BAR2 前 16 MiB 控制窗口，
+  大块权重通过 DMA/设备可见地址访问。
+- 支持超时、错误传播、设备 reset、generation 更新和故障后恢复。
+- scheduler 增加 GPU waiter：任务等待 fence 时进入 `Blocked`，IRQ 完成后唤醒，
+  同时保留启动早期尚未开启完整调度时的有限轮询路径。
+- `gpu_selftest.c` 覆盖 ABI、ring wrap、fence、DMA 边界、非法命令、
+  hang/reset、性能计数器和 scheduler 阻塞唤醒。
+
+### 3.4 RV32 基础算子与融合算子
+
+`quard-star/os/gpu-kernels/` 中实现并实际构建的基础算子包括：
+
+- 向量与内存：`vec_add`、`fmadd`、`vmul`、`memcpy_dev`；
+- 矩阵与偏置：`gemm`、`broadcast_add`；
+- 激活与归一化：`rmsnorm`、`silu`、`vexp`；
+- 注意力：`qkt_scale`、`qkt_decode`、`softmax`、`softmax16`、
+  `softmax_decode`、`pv`、`pv_decode`；
+- 模型辅助：`rope`、`embedding_lookup`、`argmax`；
+- SIMT 验证：`shuffle`、`divergence`。
+
+共享 ABI 还定义了 18 个 FP32 fast-kernel ID，覆盖 RMSNorm、GEMM、偏置、
+SiLU、逐元素乘、RoPE、Embedding、Argmax、decode attention、Memcpy，以及
+SwiGLU、GEMM+Bias、QKV Projection、Attention Decode、KV Append 和
+Gated MLP 等融合边界。
+
+其中融合实现不是跳过模型计算：它在 QEMU 设备后端执行与 RV32 kernel 数值
+语义等价的 FP32 循环，减少解释器指令、ring 命令数和中间 VRAM 往返。每层
+Transformer 的主要提交由 25 条降至 10 条；Gated MLP 融合把上投影、门投影、
+SiLU、逐元素乘和下投影放入同一设备命令，避免中间张量反复落入显存。
+
+### 3.5 Qwen2-0.5B 完整推理
+
+- 运行 24 层 Qwen2-0.5B FP32 权重。
+- 覆盖真实 embedding、RMSNorm、Q/K/V 投影、RoPE、KV cache、
+  causal attention、输出投影、gated MLP、final norm、lm head 和设备 argmax。
+- 使用确定性的 greedy decode，输出 token 来自设备端 logits argmax。
+- 另有无预置答案的问题，运行脚本从生成的 token 日志调用本地 tokenizer
+  解码；若 tokenizer 不可用会失败，不会用写死文本替代。
+- 在 guest 内分别记录 prefill、TTFT、decode 和端到端吞吐。
+
+### 3.6 内存与吞吐优化
+
+- BAR2 采用 4 GiB `MAP_NORESERVE` 稀疏映射，不预先提交全部物理内存。
+- 模型权重使用 `MAP_PRIVATE | MAP_FIXED` 文件映射，避免再复制一份匿名权重。
+- fast-kernel 使用 8 个常驻 GLib worker；按独立输出列切分工作，保持每个
+  FP32 reduction 的累加顺序不变。
+- 编译使用 `-O3 -fno-fast-math -ffp-contract=off`，在提高 host 执行效率的
+  同时维持与 oracle 可比较的严格 FP32 语义。
+- 最新完整回归中，固定问题 decode 约 6.45 tokens/s，无预置答案问题约
+  6.39 tokens/s；相对早期约 1.4 tokens/s 的实现提升约 4.5 倍。具体环境、
+  原始日志和解释见 [P20 吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
+
+### 3.7 可观测性与验证
+
+- 17 项设备 QTests：BAR、MMIO、ring、DMA、RV32 执行、异常、reset 和计数器。
+- 8 项 KMD/ABI QTests：共享 ABI、提交流程、fence、RAS 和调度等待语义。
+- guest 自检输出设备发现、模型 token、性能计数器、内存分类和故障统计。
+- 运行门禁同时检查模型资产哈希、QEMU/timeros 构建、测试数量、oracle token、
+  challenge 真实解码、GPU fault、swap 和 scheduler IRQ wake。
+
+## 4. 环境要求
+
+推荐环境：
+
+- Windows WSL2 + Ubuntu 24.04，或原生 Ubuntu 24.04；
+- 至少 8 GiB 可用 RAM，运行模型前建议 `MemAvailable` 不低于 4 GiB；
+- 至少 15 GiB 可用磁盘；
+- 首次安装依赖时需要网络；模型和 tokenizer 齐全后可离线构建运行。
+
+4 GiB BAR2 是 guest ABI 可见的虚拟地址范围，并不表示启动时立即占用 4 GiB
+物理 RAM。完整 Qwen 运行的 RSS 主要是文件映射权重；应结合 `anon/file/swap`
+分类判断内存，而不是只看任务管理器中的总“存储”数值。
+
+## 5. 构建与运行
+
+安装依赖：
 
 ```bash
 ./rvosgpgpu.sh deps
+```
+
+执行完整门禁：
+
+```bash
 ./rvosgpgpu.sh all
 ```
 
-`deps` installs the Ubuntu packages and the pinned tokenizer environment. `all`
-checks the immutable model assets, builds QEMU 10 and timeros, runs the 17
-device QTests plus eight KMD/ABI QTests, boots quard-star with 4 GiB VRAM, and
-verifies the complete Qwen chat token sequence, executes the independent
-no-oracle prompt, checks GPGPU performance counters, and exercises the timeros
-scheduler-level GPU block/IRQ-wakeup path.
-The 4 GiB BAR2 remains ABI-visible, while model weights use a private
-file-backed mapping instead of a second anonymous copy. The default eight
-fast-kernel workers split independent output columns without changing each
-FP32 reduction order.
-Build and run may also be invoked separately:
+该命令会校验模型资产、构建 QEMU 10.2.50 和 timeros、运行全部 QTests，
+再启动 4 GiB VRAM 设备完成固定问题与独立问题推理。
+
+也可以分开执行：
 
 ```bash
 ./rvosgpgpu.sh build
 ./rvosgpgpu.sh run
 ```
 
-The final success lines are:
+脚本执行成功时应出现：
 
 ```text
 RVOSGPGPU_BUILD_PASS qemu=10.2.50 fw=33554432
 TIMEROS_OUTPUT_TEXT=你好！有什么可以帮助你的吗？
-TIMEROS_CHALLENGE_TEXT=天空之所以是蓝色的，...
+TIMEROS_CHALLENGE_TEXT=...
 RVOSGPGPU_MEMORY guest=1G fast_threads=8 peak_kib=... anon_kib=... file_kib=... swap_kib=0
 RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=blocked-irq-wake spurious=0
 RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0
 ```
 
-`TIMEROS_CHALLENGE_TEXT` is decoded from the generated token log; the run
-script now fails instead of substituting fixed text when the local tokenizer
-is unavailable. Throughput interpretation and the latest measurements are in
-`docs/移植-P20-Qwen多问题真实性与吞吐复现.md`.
+`TIMEROS_OUTPUT_TEXT` 是固定 oracle 回归；证明输出并非写死的关键是同时检查
+`TIMEROS_CHALLENGE_TEXT`、对应 token 日志、设备 argmax 计数和
+`challenge=generated` 门禁。
 
-The current delivery stores normal `.c`, `.h`, and `.cpp` source names. There
-is no `.src` transport layer, extension-restoration step, or source checksum
-manifest. The source tree is compiled and tested directly. Immutable model
-assets are still checked against `model-assets/SHA256SUMS` before every build.
+## 6. 文档导航
 
-After transfer, the intended storage layout is one directory only:
+第一次复现建议从
+[P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)
+开始，再按其中阶段顺序阅读 P01～P20。各文档分别描述环境准备、QEMU 迁移、
+ABI、timeros KMD、RV32 算子、融合优化、Qwen 推理、测试和性能归因。
 
-```text
-/home/<user>/QemuCamp_RV64OS_GPGPU/
-	camp-rvosgpgpu/  linux-gpgpu-reference/  quard-star/  model-assets/  docs/
-	rvosgpgpu.sh  build-rvosgpgpu.sh  run-rvosgpgpu.sh  README.md
-```
+常用入口：
 
-The storage board is not a build target. Copy the normal source tree into WSL,
-then use the project scripts to verify, build, test, and run it.
+- [P01 总索引与现状核实](docs/移植-P01-总索引与现状核实.md)
+- [P00 从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)
+- [P13 Transformer 整合跑通 Qwen](docs/移植-P13-Transformer整合跑通Qwen.md)
+- [P15 GPGPU KMD 与算子优化](docs/移植-P15-GPGPU-KMD与算子优化.md)
+- [P16 KMD 与算子深度优化复现手册](docs/移植-P16-KMD与算子深度优化复现手册.md)
+- [P20 多问题真实性与吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)
+
