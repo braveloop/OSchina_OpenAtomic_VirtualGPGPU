@@ -18,6 +18,7 @@ QEMU 10.2.50 / quard-star
 │       ├── BAR0：控制寄存器和传统命令接口
 │       ├── BAR2：4 GiB 稀疏 VRAM
 │       ├── BAR4：command ring doorbell、fence、IRQ 和性能计数器
+│       ├── 两级GPU页表 + 16项context-tagged TLB
 │       ├── RV32I/M/F SIMT 解释器
 │       └── FP32 host fast-kernel 等价执行后端
 └── PLIC IRQ 15
@@ -27,6 +28,7 @@ OpenSBI 1.2 → timeros
               ├── PCI ECAM 枚举、BAR 探测与映射
               ├── VRAM 双 arena 分配器与 DMA
               ├── 64 项 command ring、seqno fence、超时与 reset
+              ├── context 0系统页表与context 1..8 UMD地址空间
               ├── Blocked/IRQ wake GPU 等待路径
               ├── RV32 基础算子与 Qwen 融合算子
               └── Qwen2-0.5B FP32 推理与逐 token argmax
@@ -58,6 +60,7 @@ QemuCamp_RV64OS_GPGPU/
 │   │   ├── gpgpu.h                  # 设备内部结构和寄存器接口
 │   │   ├── gpgpu_core.c             # RV32 SIMT 解释器和线程束执行
 │   │   ├── gpgpu_core.h             # 核心执行数据结构
+│   │   ├── gpgpu_vm.c               # 两级page walk、TLB、权限和fault
 │   │   ├── gpgpu_fast.c             # Qwen FP32 融合 fast-kernel 后端
 │   │   ├── Kconfig                  # 设备配置项
 │   │   └── meson.build              # QEMU 构建接入
@@ -118,7 +121,7 @@ QemuCamp_RV64OS_GPGPU/
 │   └── README.md                    # 模型准备说明
 │
 ├── scripts/                         # 构建、模型转换和回归辅助脚本
-└── docs/                            # P00～P20 设计、移植、验证与复现文档
+└── docs/                            # P00～P21 设计、移植、验证与复现文档
 ```
 
 ## 3. 已实现功能
@@ -142,6 +145,11 @@ QemuCamp_RV64OS_GPGPU/
 - 支持最大 16 MiB 单次 DMA、seqno fence、完成状态和错误状态回传。
 - 支持 hang 检测、watchdog、reset generation；reset 后旧 fence 会明确失败，
   不会被新一代提交误判为完成。
+- ABI v3统一使用32位GPU VA；L1/L2各256项、页大小64 KiB。所有RV32取指、
+  load/store和浮点访存都经过页表，16项全相联TLB使用
+  `context_id + generation + VPN`标签并检查R/W/X权限。
+- BAR0提供context root/generation/control/invalidate及fault
+  address/context/access寄存器；hit、miss、page walk和VM fault均有64位计数器。
 - PLIC 中断路径覆盖 claim、ACK、complete，并统计伪中断。
 - RV32 执行核心支持 RV32I、M、F 指令子集、线程/线程束 ID、active mask、
   分歧汇合、共享 barrier 和显存访问。
@@ -161,6 +169,10 @@ QemuCamp_RV64OS_GPGPU/
   同时保留启动早期尚未开启完整调度时的有限轮询路径。
 - 提供 timeros 原生 UAPI/UMD：每任务 context、opaque generation handle、
   显存分配回收、H2D/D2H、默认及显式 stream、event record/query/synchronize。
+- KMD建立`context_id=0`的4 GiB identity页表，Qwen和内核自测虽保留原地址
+  数值但不再绕过MMU；UMD使用`context_id=1..8`独立root和从`0x40000000`
+  开始的GVA。map采用“预分配/冲突检查→发布PTE→generation+TLB失效”，
+  unmap在失效完成后才回收物理页。
 - UMD 不开放裸 BAR、裸 command 或任意 kernel 地址；KMD 验证任务所有权，
   逐 Sv39 页安全复制用户请求，只允许登记的内置 RV32 kernel。
 - 异步 ring 在设备 BUSY 时仍可继续排队，只以 ring 空闲槽位限制提交。
@@ -207,14 +219,16 @@ SiLU、逐元素乘和下投影放入同一设备命令，避免中间张量反�
   FP32 reduction 的累加顺序不变。
 - 编译使用 `-O3 -fno-fast-math -ffp-contract=off`，在提高 host 执行效率的
   同时维持与 oracle 可比较的严格 FP32 语义。
-- 最新完整回归中，固定问题 decode 约 5.94 tokens/s，无预置答案问题约
-  6.07 tokens/s；相对早期约 1.4 tokens/s 的实现提升约 4.2 倍。具体环境、
+- 2026-08-24多次完整回归中，固定问题decode约
+  5.8∼6.1 tokens/s，无预置答案问题约5.6∼6.3 tokens/s；相对早期
+  约1.4 tokens/s的实现提升约4倍。具体环境、
   原始日志和解释见 [P20 吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
 
 ### 3.7 可观测性与验证
 
 - 17 项设备 QTests：BAR、MMIO、ring、DMA、RV32 执行、异常、reset 和计数器。
-- 8 项 KMD/ABI QTests：共享 ABI、提交流程、fence、RAS 和调度等待语义。
+- 9项KMD/ABI QTests：共享ABI、提交流程、fence、RAS、性能计数器，以及
+  context隔离、stale TLB、generation失效和只读page fault。
 - guest 自检输出设备发现、模型 token、性能计数器、内存分类和故障统计。
 - 运行门禁同时检查模型资产哈希、QEMU/timeros 构建、测试数量、oracle token、
   challenge 真实解码、GPU fault、swap 和 scheduler IRQ wake。
@@ -263,7 +277,8 @@ RVOSGPGPU_BUILD_PASS qemu=10.2.50 fw=33554432
 TIMEROS_OUTPUT_TEXT=你好！有什么可以帮助你的吗？
 TIMEROS_CHALLENGE_TEXT=...
 RVOSGPGPU_MEMORY guest=1G fast_threads=8 peak_kib=... anon_kib=... file_kib=... swap_kib=0
-GPU UMD PASS abi=2 vram=0000000100000000 stream=00000101 event_query=1 elements=32 value=32
+GPU VM SYSTEM PASS root=... contexts=9 page_kib=64
+GPU UMD PASS abi=3 vram=0000000100000000 stream=00000101 event_query=1 elements=32 value=32
 RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake umd=context-memory-stream-event spurious=0
 RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0
 ```
@@ -276,13 +291,16 @@ RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0
 
 第一次复现建议从
 [P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)
-开始，再按其中阶段顺序阅读 P01～P20。各文档分别描述环境准备、QEMU 迁移、
+开始，再按其中阶段顺序阅读 P01～P21。各文档分别描述环境准备、QEMU 迁移、
 ABI、timeros KMD、RV32 算子、融合优化、Qwen 推理、测试和性能归因。
+
+GPU虚拟内存的ABI、两级页表、context-tagged TLB、map/unmap发布顺序和负向
+测试见[P21 GPU两级页表与Context-TLB复现](docs/移植-P21-GPU两级页表与Context-TLB复现.md)。
 
 常用入口：
 
-- [P01 总索引与现状核实](docs/移植-P01-总索引与现状核实.md)
 - [P00 从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)
+- [P01 总索引与现状核实](docs/移植-P01-总索引与现状核实.md)
 - [P13 Transformer 整合跑通 Qwen](docs/移植-P13-Transformer整合跑通Qwen.md)
 - [P15 GPGPU KMD 与算子优化](docs/移植-P15-GPGPU-KMD与算子优化.md)
 - [P16 KMD 与算子深度优化复现手册](docs/移植-P16-KMD与算子深度优化复现手册.md)

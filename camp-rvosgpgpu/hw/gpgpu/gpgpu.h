@@ -214,7 +214,26 @@ typedef struct GPGPUKernelParams {
     uint32_t grid_dim[3];       /* Grid 维度 [X, Y, Z] */
     uint32_t block_dim[3];      /* Block 维度 [X, Y, Z] */
     uint32_t shared_mem_size;   /* 每个 Block 的共享内存大小 */
+    uint32_t context_id;        /* GPU VM address-space tag */
 } GPGPUKernelParams;
+
+#define GPGPU_TLB_ENTRIES 16U
+
+typedef struct GPGPUVMContext {
+    uint64_t root;
+    uint32_t generation;
+    uint32_t control;
+} GPGPUVMContext;
+
+typedef struct GPGPUTLBEntry {
+    bool valid;
+    uint8_t context_id;
+    uint32_t generation;
+    uint32_t vpn;
+    uint64_t physical_page;
+    uint32_t permissions;
+    uint64_t age;
+} GPGPUTLBEntry;
 
 /*
  * ============================================================================
@@ -251,6 +270,10 @@ typedef struct GPGPUPerfState {
     uint64_t exec_ns;
     uint64_t mlp_fused;
     uint64_t vram_bytes_saved;
+    uint64_t tlb_hits;
+    uint64_t tlb_misses;
+    uint64_t page_walks;
+    uint64_t vm_faults;
 } GPGPUPerfState;
 
 /*
@@ -345,6 +368,15 @@ struct GPGPUState {
     /* Explicitly reset performance/traffic attribution counters. */
     GPGPUPerfState perf;
 
+    /* Two-level GPU MMU and a context-tagged fully associative TLB. */
+    GPGPUVMContext vm_contexts[GPGPU_VM_MAX_CONTEXTS];
+    GPGPUTLBEntry tlb[GPGPU_TLB_ENTRIES];
+    uint32_t vm_context_select;
+    uint64_t vm_fault_addr;
+    uint32_t vm_fault_context;
+    uint32_t vm_fault_access;
+    uint64_t tlb_clock;
+
     /*-- SIMT 执行上下文 (CTRL 设备) --*/
     GPGPUSIMTContext simt;          /* 当前线程的执行上下文 */
 };
@@ -352,5 +384,12 @@ struct GPGPUState {
 int gpgpu_fast_exec_kernel(GPGPUState *s);
 void gpgpu_fast_init(GPGPUState *s);
 void gpgpu_fast_cleanup(GPGPUState *s);
+bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
+                   size_t size, uint32_t access);
+bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
+                    size_t size);
+void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
+                    uint32_t access);
+void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id);
 
 #endif /* HW_GPGPU_H */

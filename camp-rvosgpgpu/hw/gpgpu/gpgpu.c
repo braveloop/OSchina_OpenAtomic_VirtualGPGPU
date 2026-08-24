@@ -124,7 +124,10 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     command.flags = le32_to_cpu(command.flags);
 
     if (command.version != GPGPU_CMD_VERSION ||
-        command.opcode != GPGPU_CMD_DISPATCH || command.flags ||
+        command.opcode != GPGPU_CMD_DISPATCH ||
+        (command.flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
+        !(command.flags & GPGPU_CMD_FLAG_VM) ||
+        (command.flags & GPGPU_CMD_CONTEXT_MASK) >= GPGPU_VM_MAX_CONTEXTS ||
         !command.seqno || command.seqno <= s->ring.last_seq) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
@@ -142,6 +145,7 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     memcpy(s->kernel.block_dim, command.block_dim,
            sizeof(s->kernel.block_dim));
     s->kernel.shared_mem_size = command.shared_mem_size;
+    s->kernel.context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
 
     if (!gpgpu_dispatch_validate(s)) {
         s->ring.fault_seq = command.seqno;
@@ -426,6 +430,40 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->perf.vram_bytes_saved & 0xffffffff;
         case GPGPU_REG_PERF_VRAM_SAVED_HI:
             return s->perf.vram_bytes_saved >> 32;
+        case GPGPU_REG_PERF_TLB_HIT_LO:
+            return s->perf.tlb_hits & 0xffffffff;
+        case GPGPU_REG_PERF_TLB_HIT_HI:
+            return s->perf.tlb_hits >> 32;
+        case GPGPU_REG_PERF_TLB_MISS_LO:
+            return s->perf.tlb_misses & 0xffffffff;
+        case GPGPU_REG_PERF_TLB_MISS_HI:
+            return s->perf.tlb_misses >> 32;
+        case GPGPU_REG_PERF_PAGE_WALK_LO:
+            return s->perf.page_walks & 0xffffffff;
+        case GPGPU_REG_PERF_PAGE_WALK_HI:
+            return s->perf.page_walks >> 32;
+        case GPGPU_REG_PERF_VM_FAULT_LO:
+            return s->perf.vm_faults & 0xffffffff;
+        case GPGPU_REG_PERF_VM_FAULT_HI:
+            return s->perf.vm_faults >> 32;
+        case GPGPU_REG_VM_CONTEXT_SELECT:
+            return s->vm_context_select;
+        case GPGPU_REG_VM_ROOT_LO:
+            return s->vm_contexts[s->vm_context_select].root & 0xffffffff;
+        case GPGPU_REG_VM_ROOT_HI:
+            return s->vm_contexts[s->vm_context_select].root >> 32;
+        case GPGPU_REG_VM_GENERATION:
+            return s->vm_contexts[s->vm_context_select].generation;
+        case GPGPU_REG_VM_CONTROL:
+            return s->vm_contexts[s->vm_context_select].control;
+        case GPGPU_REG_VM_FAULT_ADDR_LO:
+            return s->vm_fault_addr & 0xffffffff;
+        case GPGPU_REG_VM_FAULT_ADDR_HI:
+            return s->vm_fault_addr >> 32;
+        case GPGPU_REG_VM_FAULT_CONTEXT:
+            return s->vm_fault_context;
+        case GPGPU_REG_VM_FAULT_ACCESS:
+            return s->vm_fault_access;
         case GPGPU_REG_IRQ_ENABLE:
             return s->irq_enable;
         case GPGPU_REG_IRQ_STATUS:
@@ -547,6 +585,37 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
                 memset(&s->perf, 0, sizeof(s->perf));
             }
             break;
+        case GPGPU_REG_VM_CONTEXT_SELECT:
+            if (val < GPGPU_VM_MAX_CONTEXTS) {
+                s->vm_context_select = val;
+            } else {
+                gpgpu_raise_error(s, GPGPU_ERR_BAD_ABI);
+            }
+            break;
+        case GPGPU_REG_VM_ROOT_LO:
+            s->vm_contexts[s->vm_context_select].root =
+                (s->vm_contexts[s->vm_context_select].root &
+                 0xffffffff00000000ULL) | (val & 0xffffffff);
+            break;
+        case GPGPU_REG_VM_ROOT_HI:
+            s->vm_contexts[s->vm_context_select].root =
+                (s->vm_contexts[s->vm_context_select].root & 0xffffffffULL) |
+                ((val & 0xffffffff) << 32);
+            break;
+        case GPGPU_REG_VM_GENERATION:
+            s->vm_contexts[s->vm_context_select].generation = val;
+            gpgpu_vm_invalidate(s, s->vm_context_select);
+            break;
+        case GPGPU_REG_VM_CONTROL:
+            s->vm_contexts[s->vm_context_select].control =
+                val & GPGPU_VM_CONTROL_ENABLE;
+            gpgpu_vm_invalidate(s, s->vm_context_select);
+            break;
+        case GPGPU_REG_VM_INVALIDATE:
+            if (val & GPGPU_VM_INVALIDATE_CONTEXT) {
+                gpgpu_vm_invalidate(s, s->vm_context_select);
+            }
+            break;
         case GPGPU_REG_IRQ_ENABLE:
             s->irq_enable = val&0xffffffff;
             gpgpu_update_intx(s);
@@ -612,6 +681,7 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             s->global_status &= ~GPGPU_STATUS_READY;
             s->global_status |= GPGPU_STATUS_BUSY;
             s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
+            s->kernel.context_id = 0;
             gpgpu_update_intx(s);
             int exec_result = gpgpu_execute_current(s);
             s->kernel_failed = exec_result < 0;
@@ -939,6 +1009,13 @@ static void gpgpu_reset(DeviceState *dev)
     memset(&s->dma, 0, sizeof(s->dma));
     memset(&s->ring, 0, sizeof(s->ring));
     memset(&s->simt, 0, sizeof(s->simt));
+    memset(s->vm_contexts, 0, sizeof(s->vm_contexts));
+    memset(s->tlb, 0, sizeof(s->tlb));
+    s->vm_context_select = 0;
+    s->vm_fault_addr = 0;
+    s->vm_fault_context = 0;
+    s->vm_fault_access = 0;
+    s->tlb_clock = 0;
     s->kernel_failed = false;
     s->reset_generation++;
     timer_del(s->dma_timer);

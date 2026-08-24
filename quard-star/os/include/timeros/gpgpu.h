@@ -15,6 +15,11 @@ typedef struct GpuFence {
 
 int gpu_init(void);
 int gpu_enable_async_ring(void);
+int gpu_vm_system_init(void);
+int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
+                           bool enable);
+void gpu_vm_context_invalidate(u32 context_id);
+void gpu_umd_vm_restore(void);
 void gpu_upload(u64 offset, const void *source, size_t size);
 void gpu_download(void *destination, u64 offset, size_t size);
 int gpu_launch(u64 kernel_offset, u64 args_offset,

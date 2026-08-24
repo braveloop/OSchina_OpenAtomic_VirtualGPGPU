@@ -8,7 +8,7 @@
 **/__pycache__/
 *.py[cod]
 
-# Reproduction documents and runtime evidence
+# Runtime evidence generated while following the tracked reproduction documents
 /docs/
 /logs/
 

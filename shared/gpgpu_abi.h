@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           2U
+#define GPGPU_ABI_VERSION           3U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -90,6 +90,27 @@
 #define GPGPU_REG_PERF_MLP_FUSED_HI     0x0648
 #define GPGPU_REG_PERF_VRAM_SAVED_LO    0x064c
 #define GPGPU_REG_PERF_VRAM_SAVED_HI    0x0650
+#define GPGPU_REG_PERF_TLB_HIT_LO        0x0654
+#define GPGPU_REG_PERF_TLB_HIT_HI        0x0658
+#define GPGPU_REG_PERF_TLB_MISS_LO       0x065c
+#define GPGPU_REG_PERF_TLB_MISS_HI       0x0660
+#define GPGPU_REG_PERF_PAGE_WALK_LO      0x0664
+#define GPGPU_REG_PERF_PAGE_WALK_HI      0x0668
+#define GPGPU_REG_PERF_VM_FAULT_LO       0x066c
+#define GPGPU_REG_PERF_VM_FAULT_HI       0x0670
+
+/* GPU VM context programming window.  CONTEXT_SELECT chooses one of the
+ * hardware slots before ROOT/GENERATION/CONTROL are accessed. */
+#define GPGPU_REG_VM_CONTEXT_SELECT      0x0700
+#define GPGPU_REG_VM_ROOT_LO             0x0704
+#define GPGPU_REG_VM_ROOT_HI             0x0708
+#define GPGPU_REG_VM_GENERATION          0x070c
+#define GPGPU_REG_VM_CONTROL             0x0710
+#define GPGPU_REG_VM_INVALIDATE          0x0714
+#define GPGPU_REG_VM_FAULT_ADDR_LO       0x0718
+#define GPGPU_REG_VM_FAULT_ADDR_HI       0x071c
+#define GPGPU_REG_VM_FAULT_CONTEXT       0x0720
+#define GPGPU_REG_VM_FAULT_ACCESS        0x0724
 
 #define GPGPU_REG_THREAD_ID_X       0x1000
 #define GPGPU_REG_THREAD_ID_Y       0x1004
@@ -119,6 +140,7 @@
 #define GPGPU_ERR_BAD_ABI           (1U << 6)
 #define GPGPU_ERR_RING_FAULT        (1U << 7)
 #define GPGPU_ERR_ENGINE_HANG       (1U << 8)
+#define GPGPU_ERR_PAGE_FAULT        (1U << 9)
 
 #define GPGPU_IRQ_KERNEL_DONE       (1U << 0)
 #define GPGPU_IRQ_DMA_DONE          (1U << 1)
@@ -142,6 +164,32 @@
 #define GPGPU_CMD_VERSION           1U
 #define GPGPU_CMD_DISPATCH          1U
 #define GPGPU_CMD_SIZE              64U
+#define GPGPU_CMD_FLAG_VM           (1U << 31)
+#define GPGPU_CMD_CONTEXT_MASK      0xffU
+#define GPGPU_CMD_FLAG_VALID_MASK   (GPGPU_CMD_FLAG_VM | \
+                                     GPGPU_CMD_CONTEXT_MASK)
+
+/* Two-level 32-bit GPU VA: L1[31:24], L2[23:16], page offset[15:0].
+ * Tables are 4 KiB aligned, contain 256 little-endian 64-bit entries, and
+ * data pages are 64 KiB aligned. */
+#define GPGPU_VM_MAX_CONTEXTS       9U
+#define GPGPU_VM_USER_CONTEXTS      8U
+#define GPGPU_VM_PAGE_SHIFT         16U
+#define GPGPU_VM_PAGE_SIZE          (1ULL << GPGPU_VM_PAGE_SHIFT)
+#define GPGPU_VM_PAGE_MASK          (GPGPU_VM_PAGE_SIZE - 1)
+#define GPGPU_VM_TABLE_ENTRIES      256U
+#define GPGPU_VM_TABLE_ALIGN        4096U
+#define GPGPU_VM_PTE_VALID          (1ULL << 0)
+#define GPGPU_VM_PTE_READ           (1ULL << 1)
+#define GPGPU_VM_PTE_WRITE          (1ULL << 2)
+#define GPGPU_VM_PTE_EXEC           (1ULL << 3)
+#define GPGPU_VM_PTE_LEAF           (1ULL << 4)
+#define GPGPU_VM_PTE_ADDR_MASK      (~0xfffULL)
+#define GPGPU_VM_CONTROL_ENABLE     (1U << 0)
+#define GPGPU_VM_INVALIDATE_CONTEXT (1U << 0)
+#define GPGPU_VM_ACCESS_READ        GPGPU_VM_PTE_READ
+#define GPGPU_VM_ACCESS_WRITE       GPGPU_VM_PTE_WRITE
+#define GPGPU_VM_ACCESS_EXEC        GPGPU_VM_PTE_EXEC
 #define GPGPU_MAX_THREADS_PER_BLOCK 1024U
 #define GPGPU_MAX_GRID_BLOCKS       (1024U * 1024U)
 #define GPGPU_MAX_SHARED_MEM        (64U * 1024U)

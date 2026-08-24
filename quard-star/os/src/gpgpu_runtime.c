@@ -56,6 +56,88 @@ static GPGPUDevice device = {
 
 #define GPU_RING_ENTRIES 64U
 
+static u64 system_vm_root = VRAM_ALLOC_FAIL;
+static u32 system_vm_generation = 1;
+static u64 system_l2[GPGPU_VM_TABLE_ENTRIES]
+    __attribute__((aligned(16)));
+
+int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
+                           bool enable)
+{
+    if (context_id >= GPGPU_VM_MAX_CONTEXTS || !generation ||
+        (root & (GPGPU_VM_TABLE_ALIGN - 1)) || root >= vram_size ||
+        sizeof(u64) * GPGPU_VM_TABLE_ENTRIES > vram_size - root) {
+        return -1;
+    }
+    mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
+    mmio_write32(control_base + GPGPU_REG_VM_ROOT_LO, (u32)root);
+    mmio_write32(control_base + GPGPU_REG_VM_ROOT_HI, (u32)(root >> 32));
+    mmio_write32(control_base + GPGPU_REG_VM_GENERATION, generation);
+    mmio_write32(control_base + GPGPU_REG_VM_CONTROL,
+                 enable ? GPGPU_VM_CONTROL_ENABLE : 0);
+    mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE,
+                 GPGPU_VM_INVALIDATE_CONTEXT);
+    mmio_mb();
+    return 0;
+}
+
+void gpu_vm_context_invalidate(u32 context_id)
+{
+    if (context_id >= GPGPU_VM_MAX_CONTEXTS) {
+        return;
+    }
+    mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
+    mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE,
+                 GPGPU_VM_INVALIDATE_CONTEXT);
+    mmio_mb();
+}
+
+int gpu_vm_system_init(void)
+{
+    u64 root_entries[GPGPU_VM_TABLE_ENTRIES] = { 0 };
+    u64 mapped_pages = vram_size >> GPGPU_VM_PAGE_SHIFT;
+
+    if (!mapped_pages || (vram_size & GPGPU_VM_PAGE_MASK) || mapped_pages >
+        (u64)GPGPU_VM_TABLE_ENTRIES * GPGPU_VM_TABLE_ENTRIES) {
+        return -1;
+    }
+    system_vm_root = vram_alloc_ctrl_aligned(
+        GPGPU_VM_TABLE_ALIGN, GPGPU_VM_TABLE_ALIGN);
+    if (system_vm_root == VRAM_ALLOC_FAIL) {
+        return -1;
+    }
+    for (u32 l1 = 0; l1 < GPGPU_VM_TABLE_ENTRIES && mapped_pages; l1++) {
+        u64 l2 = vram_alloc_ctrl_aligned(
+            GPGPU_VM_TABLE_ALIGN, GPGPU_VM_TABLE_ALIGN);
+        u32 count = mapped_pages > GPGPU_VM_TABLE_ENTRIES
+                  ? GPGPU_VM_TABLE_ENTRIES : (u32)mapped_pages;
+
+        if (l2 == VRAM_ALLOC_FAIL) {
+            return -1;
+        }
+        memset(system_l2, 0, sizeof(system_l2));
+        for (u32 index = 0; index < count; index++) {
+            u64 physical = ((u64)l1 * GPGPU_VM_TABLE_ENTRIES + index)
+                         << GPGPU_VM_PAGE_SHIFT;
+            system_l2[index] = physical | GPGPU_VM_PTE_VALID |
+                GPGPU_VM_PTE_READ | GPGPU_VM_PTE_WRITE |
+                GPGPU_VM_PTE_EXEC | GPGPU_VM_PTE_LEAF;
+        }
+        gpu_upload(l2, system_l2, sizeof(system_l2));
+        root_entries[l1] = l2 | GPGPU_VM_PTE_VALID;
+        mapped_pages -= count;
+    }
+    gpu_upload(system_vm_root, root_entries, sizeof(root_entries));
+    if (gpu_vm_context_program(0, system_vm_root,
+                               system_vm_generation, true) != 0) {
+        return -1;
+    }
+    printk("GPU VM SYSTEM PASS root=%lx contexts=%d page_kib=%d\n",
+           system_vm_root, GPGPU_VM_MAX_CONTEXTS,
+           GPGPU_VM_PAGE_SIZE / 1024);
+    return 0;
+}
+
 static u64 read_seqno(u64 low_register)
 {
     u32 high_before;
@@ -170,6 +252,12 @@ static int gpu_engine_recover(void)
     if (gpu_ring_program() != 0) {
         return -1;
     }
+    if (system_vm_root != VRAM_ALLOC_FAIL &&
+        gpu_vm_context_program(0, system_vm_root,
+                               system_vm_generation, true) != 0) {
+        return -1;
+    }
+    gpu_umd_vm_restore();
     printk("GPU RECOVERY PASS generation=%d->%d abandoned=%lx\n",
            old_generation, device.generation, outstanding);
     return 0;
@@ -341,10 +429,12 @@ void gpu_download(void *destination, u64 offset, size_t size)
 static int validate_command(const GPGPUCommand *command)
 {
     if (!command || command->version != GPGPU_CMD_VERSION ||
-        command->opcode != GPGPU_CMD_DISPATCH || command->flags ||
-        command->kernel_addr > vram_size ||
-        sizeof(u32) > vram_size - command->kernel_addr ||
-        command->kernel_args >= vram_size ||
+        command->opcode != GPGPU_CMD_DISPATCH ||
+        (command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
+        ((command->flags & GPGPU_CMD_CONTEXT_MASK) >=
+         GPGPU_VM_MAX_CONTEXTS) ||
+        command->kernel_addr > 0xffffffffULL ||
+        command->kernel_args > 0xffffffffULL ||
         !product3_at_most(command->grid_dim, GPGPU_MAX_GRID_BLOCKS) ||
         !product3_at_most(command->block_dim,
                          GPGPU_MAX_THREADS_PER_BLOCK) ||
@@ -386,6 +476,7 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
     for (u32 index = 0; index < count; index++) {
         GPGPUCommand command = commands[index];
 
+        command.flags |= GPGPU_CMD_FLAG_VM;
         command.seqno = next_seqno++;
         gpu_upload(ring_offset +
                    (ring_tail & (GPU_RING_ENTRIES - 1)) * GPGPU_CMD_SIZE,
@@ -440,7 +531,7 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
             command.block_dim[index] = block[index];
         }
         command.shared_mem_size = shared_memory;
-        command.flags = 0;
+        command.flags = GPGPU_CMD_FLAG_VM;
         GpuFence fence;
         return gpu_submit_batch(&command, 1, &fence);
     }
@@ -477,8 +568,12 @@ static int gpu_check_seqno(u64 seqno)
             error = mmio_read32(control_base + GPGPU_REG_ERROR_STATUS);
         }
         u64 fault_seq = read_seqno(GPGPU_REG_FAULT_SEQ_LO);
-        printk("GPU ERROR irq=%x error=%x seq=%lx\n",
-               status, error, fault_seq);
+        printk("GPU ERROR irq=%x error=%x seq=%lx vm_ctx=%d "
+               "vm_addr=%x access=%x\n",
+               status, error, fault_seq,
+               mmio_read32(control_base + GPGPU_REG_VM_FAULT_CONTEXT),
+               mmio_read32(control_base + GPGPU_REG_VM_FAULT_ADDR_LO),
+               mmio_read32(control_base + GPGPU_REG_VM_FAULT_ACCESS));
         device.last_error = error;
         device.irq_error_latched = 0;
         device.failed++;
@@ -702,7 +797,8 @@ void gpu_dump_stats(void)
            plic_spurious_count());
     printk("GPU PERF commands=%lx fast=%lx rv32=%lx doorbells=%lx "
            "dma_h2d=%lx dma_d2h=%lx errors=%lx exec_ns=%lx "
-           "mlp_fused=%lx vram_saved=%lx\n",
+           "mlp_fused=%lx vram_saved=%lx tlb_hit=%lx tlb_miss=%lx "
+           "walk=%lx vm_fault=%lx\n",
            read_seqno(GPGPU_REG_PERF_COMMANDS_LO),
            read_seqno(GPGPU_REG_PERF_FAST_LO),
            read_seqno(GPGPU_REG_PERF_RV32_LO),
@@ -712,7 +808,11 @@ void gpu_dump_stats(void)
            read_seqno(GPGPU_REG_PERF_ERRORS_LO),
            read_seqno(GPGPU_REG_PERF_EXEC_NS_LO),
            read_seqno(GPGPU_REG_PERF_MLP_FUSED_LO),
-           read_seqno(GPGPU_REG_PERF_VRAM_SAVED_LO));
+           read_seqno(GPGPU_REG_PERF_VRAM_SAVED_LO),
+           read_seqno(GPGPU_REG_PERF_TLB_HIT_LO),
+           read_seqno(GPGPU_REG_PERF_TLB_MISS_LO),
+           read_seqno(GPGPU_REG_PERF_PAGE_WALK_LO),
+           read_seqno(GPGPU_REG_PERF_VM_FAULT_LO));
 }
 
 void gpu_inject_hang_next(void)

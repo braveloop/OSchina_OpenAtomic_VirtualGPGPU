@@ -72,7 +72,7 @@ grep -q '17/17 tests passed, score 100/100' "$ROOT/logs/gpgpu-qtest.log"
 
 make -C "$ROOT/camp-rvosgpgpu" -f Makefile.rvosgpgpu test-gpgpu-kmd JOBS="$JOBS" |
     tee "$ROOT/logs/gpgpu-kmd-qtest.log"
-grep -q 'GPGPU KMD/ABI: 8/8 tests passed' \
+grep -q 'GPGPU KMD/ABI: 9/9 tests passed' \
     "$ROOT/logs/gpgpu-kmd-qtest.log"
 
 (

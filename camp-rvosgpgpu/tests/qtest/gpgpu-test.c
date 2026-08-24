@@ -104,6 +104,57 @@ typedef struct QGPGPU {
     QPCIBar bar2;   /* VRAM */
 } QGPGPU;
 
+static void qtest_vram_write64(QPCIDevice *pdev, QPCIBar bar2,
+                               uint64_t address, uint64_t value)
+{
+    qpci_io_writel(pdev, bar2, address, value);
+    qpci_io_writel(pdev, bar2, address + 4, value >> 32);
+}
+
+static void qtest_vm_program(QPCIDevice *pdev, QPCIBar bar0,
+                             uint32_t context_id, uint64_t root,
+                             uint32_t generation)
+{
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_CONTEXT_SELECT, context_id);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_ROOT_LO, root);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_ROOT_HI, root >> 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_GENERATION, generation);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_CONTROL,
+                   GPGPU_VM_CONTROL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_INVALIDATE,
+                   GPGPU_VM_INVALIDATE_CONTEXT);
+}
+
+static void qtest_vm_bootstrap_bars(QPCIDevice *pdev, QPCIBar bar0,
+                                    QPCIBar bar2)
+{
+    const uint64_t root = 0x00e00000;
+    const uint64_t l2 = 0x00e01000;
+
+    /* QTests model the timeros system context: the first 16 MiB is identity
+     * mapped, including the test kernels, data and page-table pages. */
+    qtest_vram_write64(pdev, bar2, root,
+                       l2 | GPGPU_VM_PTE_VALID);
+    for (uint32_t index = 0; index < GPGPU_VM_TABLE_ENTRIES; index++) {
+        qtest_vram_write64(pdev, bar2, l2 + (uint64_t)index * 8,
+            ((uint64_t)index << GPGPU_VM_PAGE_SHIFT) |
+            GPGPU_VM_PTE_VALID | GPGPU_VM_PTE_READ |
+            GPGPU_VM_PTE_WRITE | GPGPU_VM_PTE_EXEC |
+            GPGPU_VM_PTE_LEAF);
+    }
+    qtest_vm_program(pdev, bar0, 0, root, 1);
+}
+
+static void qtest_vm_bootstrap(QPCIDevice *pdev)
+{
+    QPCIBar bar0 = qpci_iomap(pdev, 0, NULL);
+    QPCIBar bar2 = qpci_iomap(pdev, 2, NULL);
+
+    qtest_vm_bootstrap_bars(pdev, bar0, bar2);
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
 static void *gpgpu_get_driver(void *obj, const char *interface)
 {
     QGPGPU *gpgpu = obj;
@@ -122,6 +173,8 @@ static void *gpgpu_create(void *pci_bus, QGuestAllocator *alloc, void *addr)
     QPCIBus *bus = pci_bus;
 
     qpci_device_init(&gpgpu->dev, bus, addr);
+    qpci_device_enable(&gpgpu->dev);
+    qtest_vm_bootstrap(&gpgpu->dev);
     gpgpu->obj.get_driver = gpgpu_get_driver;
 
     return &gpgpu->obj;
@@ -621,7 +674,7 @@ static void ring_write_command(QPCIDevice *pdev, QPCIBar bar2,
     qpci_io_writel(pdev, bar2, offset + 48, 1);
     qpci_io_writel(pdev, bar2, offset + 52, 1);
     qpci_io_writel(pdev, bar2, offset + 56, 0);
-    qpci_io_writel(pdev, bar2, offset + 60, 0);
+    qpci_io_writel(pdev, bar2, offset + 60, GPGPU_CMD_FLAG_VM);
 }
 
 static uint64_t perf_read(QPCIDevice *pdev, QPCIBar bar0,
@@ -870,6 +923,7 @@ static void gpgpu_test_hang_reset(void *obj, void *data,
                     GPGPU_STATUS_READY);
 
     /* Reset drops the queue and, without preload resources, clears VRAM. */
+    qtest_vm_bootstrap_bars(pdev, bar0, bar2);
     for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
         qpci_io_writel(pdev, bar2, i * 4, simple_kernel[i]);
     }
@@ -888,6 +942,123 @@ static void gpgpu_test_hang_reset(void *obj, void *data,
                      ==, 1);
     g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_RV32_LO), ==, 1);
     g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
+                     ==, 2);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+    qpci_iounmap(pdev, bar4);
+}
+
+static void gpgpu_test_vm_context_tlb(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0 = qpci_iomap(pdev, 0, NULL);
+    QPCIBar bar2 = qpci_iomap(pdev, 2, NULL);
+    QPCIBar bar4 = qpci_iomap(pdev, 4, NULL);
+    const uint64_t ring = 0x8000;
+    const uint64_t root1 = 0x00d00000, l2_1 = 0x00d01000;
+    const uint64_t root2 = 0x00d02000, l2_2 = 0x00d03000;
+    const uint64_t physical1 = 0x00020000;
+    const uint64_t physical2 = 0x00030000;
+    const uint64_t rwx = GPGPU_VM_PTE_VALID | GPGPU_VM_PTE_READ |
+                         GPGPU_VM_PTE_WRITE | GPGPU_VM_PTE_EXEC |
+                         GPGPU_VM_PTE_LEAF;
+
+    for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
+        qpci_io_writel(pdev, bar2, physical1 + i * 4, simple_kernel[i]);
+        qpci_io_writel(pdev, bar2, physical2 + i * 4, simple_kernel[i]);
+    }
+    qtest_vram_write64(pdev, bar2, root1, l2_1 | GPGPU_VM_PTE_VALID);
+    qtest_vram_write64(pdev, bar2, root2, l2_2 | GPGPU_VM_PTE_VALID);
+    qtest_vram_write64(pdev, bar2, l2_1, physical1 | rwx);
+    qtest_vram_write64(pdev, bar2, l2_2, physical2 | rwx);
+    qtest_vm_program(pdev, bar0, 1, root1, 1);
+    qtest_vm_program(pdev, bar0, 2, root2, 1);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, ring);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 8);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL, GPGPU_RING_ENABLE);
+
+    qpci_io_writel(pdev, bar2, physical1 + 0x1000, 0xdeadbeef);
+    qpci_io_writel(pdev, bar2, physical2 + 0x1000, 0xdeadbeef);
+    ring_write_command(pdev, bar2, ring, 0, 1, GPGPU_CMD_VERSION);
+    ring_write_command(pdev, bar2, ring, 1, 2, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, ring + 60,
+                   GPGPU_CMD_FLAG_VM | 1);
+    qpci_io_writel(pdev, bar2, ring + GPGPU_CMD_SIZE + 60,
+                   GPGPU_CMD_FLAG_VM | 2);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 2);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 2);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, physical1 + 0x1000), ==, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, physical2 + 0x1000), ==, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_TLB_MISS_LO),
+                     >=, 2);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_TLB_HIT_LO), >, 0);
+
+    /* PTE publication without invalidate intentionally observes the cached
+     * translation; changing generation then makes the new mapping visible. */
+    qpci_io_writel(pdev, bar2, physical1 + 0x1000, 0xdeadbeef);
+    qpci_io_writel(pdev, bar2, physical2 + 0x1000, 0xdeadbeef);
+    qtest_vram_write64(pdev, bar2, l2_1, physical2 | rwx);
+    ring_write_command(pdev, bar2, ring, 2, 3, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, ring + 2 * GPGPU_CMD_SIZE + 60,
+                   GPGPU_CMD_FLAG_VM | 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 3);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 3);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, physical1 + 0x1000), ==, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, physical2 + 0x1000), ==,
+                    0xdeadbeef);
+
+    qtest_vm_program(pdev, bar0, 1, root1, 2);
+    ring_write_command(pdev, bar2, ring, 3, 4, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, ring + 3 * GPGPU_CMD_SIZE + 60,
+                   GPGPU_CMD_FLAG_VM | 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 4);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 4);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, physical2 + 0x1000), ==, 0);
+
+    /* A reserved low PTE bit must fault before instruction fetch. */
+    qtest_vram_write64(pdev, bar2, l2_1, physical2 | rwx | (1ULL << 5));
+    qtest_vm_program(pdev, bar0, 1, root1, 3);
+    ring_write_command(pdev, bar2, ring, 4, 5, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, ring + 4 * GPGPU_CMD_SIZE + 60,
+                   GPGPU_CMD_FLAG_VM | 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 5);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 5);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS) &
+                    GPGPU_ERR_PAGE_FAULT, ==, GPGPU_ERR_PAGE_FAULT);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0,
+                                 GPGPU_REG_VM_FAULT_ADDR_LO), ==, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0,
+                                 GPGPU_REG_VM_FAULT_ACCESS), ==,
+                    GPGPU_VM_ACCESS_EXEC);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_ERROR_STATUS, UINT32_MAX);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ACK, GPGPU_IRQ_ERROR);
+
+    /* Remove W and prove precise write-fault attribution. */
+    qtest_vram_write64(pdev, bar2, l2_1, physical2 |
+                       GPGPU_VM_PTE_VALID | GPGPU_VM_PTE_READ |
+                       GPGPU_VM_PTE_EXEC | GPGPU_VM_PTE_LEAF);
+    qtest_vm_program(pdev, bar0, 1, root1, 4);
+    ring_write_command(pdev, bar2, ring, 5, 6, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, ring + 5 * GPGPU_CMD_SIZE + 60,
+                   GPGPU_CMD_FLAG_VM | 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 6);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 6);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS) &
+                    GPGPU_ERR_PAGE_FAULT, ==, GPGPU_ERR_PAGE_FAULT);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_VM_FAULT_CONTEXT), ==, 1);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0,
+                                 GPGPU_REG_VM_FAULT_ADDR_LO), ==, 0x1000);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0,
+                                 GPGPU_REG_VM_FAULT_ACCESS), ==,
+                    GPGPU_VM_ACCESS_WRITE);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_VM_FAULT_LO),
                      ==, 2);
 
     qpci_iounmap(pdev, bar0);
@@ -1665,6 +1836,8 @@ static void gpgpu_register_nodes(void)
                  gpgpu_test_fast_fusion, NULL);
     qos_add_test("kmd-perf-counters", "gpgpu",
                  gpgpu_test_perf_counters, NULL);
+    qos_add_test("kmd-vm-context-tlb", "gpgpu",
+                 gpgpu_test_vm_context_tlb, NULL);
 }
 
 libqos_init(gpgpu_register_nodes);

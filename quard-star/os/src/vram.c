@@ -52,7 +52,10 @@ int vram_init(u64 vram_size, u64 zone_b_start)
         return -1;
     }
 
-    control_arena.next = 0x1000;
+    /* 0..2 MiB is the fixed bootstrap aperture used by early bring-up
+     * kernels and selftests.  Page tables and all dynamic KMD metadata start
+     * above it so guest uploads can never overwrite live PDE/PTE pages. */
+    control_arena.next = 2ULL * 1024 * 1024;
     control_arena.end = VRAM_CTRL_SIZE;
     device_arena.next = zone_b_start;
     device_arena.end = vram_size;
@@ -64,6 +67,11 @@ int vram_init(u64 vram_size, u64 zone_b_start)
 u64 vram_alloc_ctrl(size_t size)
 {
     return arena_alloc(&control_arena, size, 16);
+}
+
+u64 vram_alloc_ctrl_aligned(size_t size, u64 alignment)
+{
+    return arena_alloc(&control_arena, size, alignment);
 }
 
 u64 vram_alloc(size_t size)

@@ -51,6 +51,9 @@ void os_main()
    if (vram_init(g_gpu.bar[2].size, zone_b_start) != 0) {
       panic("vram_init failed");
    }
+   if (gpu_vm_system_init() != 0) {
+      panic("gpu system VM init failed");
+   }
    vram_selftest();
    gpu_kernel_table_selftest();
    test_vec_add();

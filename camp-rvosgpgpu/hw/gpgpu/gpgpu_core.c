@@ -268,7 +268,7 @@ static inline void exec_fp(GPGPULane *lane, uint32_t insn) {
 }
 
 // 每个函数只管一类指令，参数统一
-static inline void exec_load(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
+static inline bool exec_load(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     uint32_t rd = (insn >> 7) & 0x1F;
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
@@ -276,19 +276,32 @@ static inline void exec_load(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
     uint32_t addr = lane->gpr[rs1] + imm;
 
     switch (funct3) {
-    case 0x0:
-        lane->gpr[rd] = *(int8_t *)(vram + addr);
+    case 0x0: {
+        int8_t value;
+        if (!gpgpu_vm_read(s, addr, &value, sizeof(value),
+                           GPGPU_VM_ACCESS_READ)) return false;
+        lane->gpr[rd] = value;
         break; /* lb  */
-    case 0x4:
-        lane->gpr[rd] = *(uint8_t *)(vram + addr);
+    }
+    case 0x4: {
+        uint8_t value;
+        if (!gpgpu_vm_read(s, addr, &value, sizeof(value),
+                           GPGPU_VM_ACCESS_READ)) return false;
+        lane->gpr[rd] = value;
         break; /* lbu */
-    case 0x2:
-        lane->gpr[rd] = *(uint32_t *)(vram + addr);
+    }
+    case 0x2: {
+        uint32_t value;
+        if (!gpgpu_vm_read(s, addr, &value, sizeof(value),
+                           GPGPU_VM_ACCESS_READ)) return false;
+        lane->gpr[rd] = value;
         break; /* lw  */
     }
+    }
+    return true;
 }
 
-static inline void exec_store(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
+static inline bool exec_store(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
     uint32_t rs2 = (insn >> 20) & 0x1F;
@@ -297,12 +310,15 @@ static inline void exec_store(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
 
     switch (funct3) {
     case 0x0:
-        *(uint8_t *)(vram + addr) = lane->gpr[rs2];
+        { uint8_t value = lane->gpr[rs2];
+          if (!gpgpu_vm_write(s, addr, &value, sizeof(value))) return false; }
         break; /* sb */
     case 0x2:
-        *(uint32_t *)(vram + addr) = lane->gpr[rs2];
+        if (!gpgpu_vm_write(s, addr, &lane->gpr[rs2], sizeof(uint32_t)))
+            return false;
         break; /* sw */
     }
+    return true;
 }
 
 static inline void exec_op_imm(GPGPULane *lane, uint32_t insn) {
@@ -463,7 +479,7 @@ static inline void exec_jalr(GPGPULane *lane, uint32_t insn) {
         lane->gpr[rd] = next_pc;
 }
 
-static inline void exec_fload(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
+static inline bool exec_fload(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     uint32_t rd = (insn >> 7) & 0x1F;
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
@@ -471,11 +487,13 @@ static inline void exec_fload(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
     uint32_t addr = lane->gpr[rs1] + imm;
 
     if (funct3 == 0x2) { /* flw */
-        lane->fpr[rd] = *(uint32_t *)(vram + addr);
+        if (!gpgpu_vm_read(s, addr, &lane->fpr[rd], sizeof(uint32_t),
+                           GPGPU_VM_ACCESS_READ)) return false;
     }
+    return true;
 }
 
-static inline void exec_fstore(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
+static inline bool exec_fstore(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
     uint32_t rs2 = (insn >> 20) & 0x1F;
@@ -484,8 +502,10 @@ static inline void exec_fstore(GPGPULane *lane, uint8_t *vram, uint32_t insn) {
     uint32_t addr = lane->gpr[rs1] + imm;
 
     if (funct3 == 0x2) {
-        *(uint32_t *)(vram + addr) = lane->fpr[rs2];
+        if (!gpgpu_vm_write(s, addr, &lane->fpr[rs2], sizeof(uint32_t)))
+            return false;
     }
+    return true;
 }
 
 static inline void exec_fmadd(GPGPULane *lane, uint32_t insn) {
@@ -568,7 +588,11 @@ int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles) {
         }
 
         uint32_t first = __builtin_ctz(current_mask);
-        uint32_t insn = *(uint32_t *)(s->vram_ptr + warp->lanes[first].pc);
+        uint32_t insn;
+        if (!gpgpu_vm_read(s, warp->lanes[first].pc, &insn, sizeof(insn),
+                           GPGPU_VM_ACCESS_EXEC)) {
+            return -1;
+        }
 
         // 对每个活跃 lane 执行
         for (int i = 0; i < GPGPU_WARP_SIZE; i++) {
@@ -582,10 +606,10 @@ int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles) {
             int taken_branch = 0;
             switch (opcode) {
             case 0x03:
-                exec_load(lane, s->vram_ptr, insn);
+                if (!exec_load(s, lane, insn)) return -1;
                 break;
             case 0x07:
-                exec_fload(lane, s->vram_ptr, insn);
+                if (!exec_fload(s, lane, insn)) return -1;
                 break;
             case 0x0B:
                 if (i ==
@@ -597,10 +621,10 @@ int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles) {
                 exec_op_imm(lane, insn);
                 break;
             case 0x23:
-                exec_store(lane, s->vram_ptr, insn);
+                if (!exec_store(s, lane, insn)) return -1;
                 break;
             case 0x27:
-                exec_fstore(lane, s->vram_ptr, insn);
+                if (!exec_fstore(s, lane, insn)) return -1;
                 break;
             case 0x33:
                 exec_op(lane, insn);
@@ -651,9 +675,9 @@ bool gpgpu_dispatch_validate(GPGPUState *s) {
     uint64_t block_threads;
     uint64_t grid_blocks;
 
-    /* kernel 代码地址必须在 VRAM 内,且至少能读一条指令 */
-    if (s->kernel.kernel_addr >= s->vram_size ||
-        s->kernel.kernel_addr + 4 > s->vram_size) {
+    if (s->kernel.kernel_addr > UINT32_MAX ||
+        !gpgpu_vm_span(s, s->kernel.kernel_addr, sizeof(uint32_t),
+                       GPGPU_VM_ACCESS_EXEC)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "gpgpu: dispatch refused, kernel_addr=0x%lx out of vram "
                       "(size=0x%lx)\n",
@@ -662,7 +686,9 @@ bool gpgpu_dispatch_validate(GPGPUState *s) {
         return false;
     }
     /* args 起始至少要在 VRAM 内(具体 size 未知,只能下限检查) */
-    if (s->kernel.kernel_args >= s->vram_size) {
+    if (s->kernel.kernel_args > UINT32_MAX ||
+        !gpgpu_vm_span(s, s->kernel.kernel_args, sizeof(uint32_t),
+                       GPGPU_VM_ACCESS_READ)) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "gpgpu: dispatch refused, kernel_args=0x%lx out of vram "
                       "(size=0x%lx)\n",

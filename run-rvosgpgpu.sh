@@ -120,7 +120,7 @@ until tr -d '\r' < "$SERIAL" |
 done
 umd_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU UMD PASS abi=2 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=3 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -q '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: timeros UMD end-to-end test failed' >&2
         exit 1
@@ -144,7 +144,7 @@ tr -d '\r' < "$SERIAL" |
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU STATS .*submitted=0*1a0b completed=0*1a0a '
 tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU PERF .*commands=0*1a0a fast=0*19bc rv32=0*4e .*errors=0+ .*mlp_fused=0*288 vram_saved=0*3018000$'
+    grep -Eq '^GPU PERF .*commands=0*1a0a fast=0*19bc rv32=0*4e .*errors=0+ .*mlp_fused=0*288 vram_saved=0*3018000 tlb_hit=0*[1-9a-f][0-9a-f]* tlb_miss=0*[1-9a-f][0-9a-f]* walk=0*[1-9a-f][0-9a-f]* vm_fault=0+$'
 printf 'TIMEROS_OUTPUT_IDS=%s\n' "$(cat "$TOKENS")"
 if [ ! -x "$ROOT/.venv-tokenizer/bin/python" ] || [ ! -d "$TOKENIZER" ]; then
     echo 'ERROR: local tokenizer unavailable; refusing to print hard-coded text' >&2

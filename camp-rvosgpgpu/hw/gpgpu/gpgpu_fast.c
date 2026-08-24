@@ -129,7 +129,9 @@ static inline float bits_to_float(uint32_t bits)
 
 static bool fast_range(GPGPUState *s, uint64_t offset, uint64_t bytes)
 {
-    return offset <= s->vram_size && bytes <= s->vram_size - offset;
+    return offset <= UINT32_MAX &&
+           gpgpu_vm_span(s, offset, bytes,
+                         GPGPU_VM_ACCESS_READ | GPGPU_VM_ACCESS_WRITE);
 }
 
 static bool fast_f32_range(GPGPUState *s, uint32_t offset, uint64_t count)
@@ -764,6 +766,15 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
         return 0;
     }
 
+    /* The host-equivalent fast path currently consumes system-context
+     * identity mappings.  User contexts use the RV32 path until every host
+     * operator has a scatter-safe VM implementation.  This is a capability
+     * boundary, not a physical-address bypass: all spans below are validated
+     * through the same page walker and context-tagged TLB. */
+    if (s->kernel.context_id != 0) {
+        return fast_error(s, request & ~GPGPU_FAST_KERNEL_MASK);
+    }
+
     uint32_t id = request & ~GPGPU_FAST_KERNEL_MASK;
     uint32_t arg_words =
         (id == GPGPU_FAST_QKV_PROJ ||
@@ -774,8 +785,13 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
                     arg_words * sizeof(uint32_t))) {
         return fast_error(s, id);
     }
-    const uint32_t *args =
-        (const uint32_t *)(s->vram_ptr + s->kernel.kernel_args);
+    uint32_t args_copy[16];
+    if (!gpgpu_vm_read(s, s->kernel.kernel_args, args_copy,
+                       arg_words * sizeof(uint32_t),
+                       GPGPU_VM_ACCESS_READ)) {
+        return fast_error(s, id);
+    }
+    const uint32_t *args = args_copy;
     int result;
 
     switch (id) {

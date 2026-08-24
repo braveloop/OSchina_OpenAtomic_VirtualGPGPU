@@ -48,7 +48,7 @@ help:
 	@echo "  rebuild            Clean and rebuild QEMU"
 	@echo ""
 	@echo "Test targets:"
-	@echo "  test               Run the 17 device and 8 KMD/ABI GPGPU tests"
+	@echo "  test               Run the 17 device and 9 KMD/ABI GPGPU tests"
 	@echo "  test-cpu           Run CPU experiment tests (TCG testcase)"
 	@echo "  test-soc           Run SoC experiment tests (QTest)"
 	@echo "  test-gpgpu         Run GPGPU experiment tests (QTest)"
@@ -127,7 +127,8 @@ GPGPU_TOTAL := 17
 GPGPU_KMD_SUBTESTS := kmd-disabled-dispatch kmd-invalid-geometry \
                       kmd-command-ring kmd-async-command-ring \
                       kmd-dma-copy kmd-hang-reset \
-                      kmd-fast-fusion kmd-perf-counters
+                      kmd-fast-fusion kmd-perf-counters \
+                      kmd-vm-context-tlb
 
 .PHONY: test-gpgpu
 test-gpgpu: build

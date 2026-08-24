@@ -11,12 +11,19 @@
 #define TGPU_MAX_EVENTS 16U
 #define TGPU_HANDLE_INDEX_MASK 0xffU
 #define TGPU_DMA_BOUNCE_SIZE 4096U
+#define TGPU_GVA_BASE 0x40000000ULL
+#define TGPU_GVA_LIMIT (1ULL << 32)
+#define TGPU_VM_PERMISSION_MASK (GPGPU_VM_PTE_READ | \
+                                 GPGPU_VM_PTE_WRITE | \
+                                 GPGPU_VM_PTE_EXEC)
 
 typedef struct {
     bool active;
     u32 generation;
-    u64 offset;
+    u64 physical_offset;
+    u64 gpu_va;
     u64 size;
+    u64 mapped_size;
 } TgpuKmdMemory;
 
 typedef struct {
@@ -35,11 +42,22 @@ typedef struct {
     bool active;
     u32 generation;
     TaskControlBlock *owner;
+    u32 context_id;
+    u32 vm_generation;
+    u64 vm_root;
+    u64 next_gva;
+    u64 *l2_table;
     GpuFence default_fence;
     TgpuKmdMemory memory[TGPU_MAX_MEMORY_OBJECTS];
     TgpuKmdStream streams[TGPU_MAX_STREAMS];
     TgpuKmdEvent events[TGPU_MAX_EVENTS];
+    bool kernel_mapped[GPU_KERNEL_COUNT];
 } TgpuKmdContext;
+
+typedef struct {
+    u64 root;
+    u64 l2[GPGPU_VM_TABLE_ENTRIES];
+} TgpuVmSlot;
 
 typedef union {
     TgpuDeviceProperties properties;
@@ -52,9 +70,153 @@ typedef union {
 } TgpuRequest;
 
 static TgpuKmdContext contexts[TGPU_MAX_CONTEXTS];
+static TgpuVmSlot vm_slots[TGPU_MAX_CONTEXTS];
 static u64 kernel_offsets[GPU_KERNEL_COUNT];
 static bool kernel_uploaded[GPU_KERNEL_COUNT];
 static u8 dma_bounce[TGPU_DMA_BOUNCE_SIZE] __attribute__((aligned(4096)));
+static u64 zero_vm_table[GPGPU_VM_TABLE_ENTRIES]
+    __attribute__((aligned(16)));
+
+static u32 next_generation(u32 generation);
+
+static u64 align_up_vm(u64 value)
+{
+    if (value > ~(u64)0 - GPGPU_VM_PAGE_MASK) {
+        return VRAM_ALLOC_FAIL;
+    }
+    return (value + GPGPU_VM_PAGE_MASK) & ~GPGPU_VM_PAGE_MASK;
+}
+
+static int vm_bump_and_program(TgpuKmdContext *context)
+{
+    context->vm_generation = next_generation(context->vm_generation);
+    return gpu_vm_context_program(context->context_id, context->vm_root,
+                                  context->vm_generation, true) == 0
+         ? TGPU_SUCCESS : TGPU_ERROR_INVALID;
+}
+
+static int vm_ensure_l2(TgpuKmdContext *context, u32 l1)
+{
+    u64 entry;
+
+    if (!context->l2_table[l1]) {
+        u64 table = vram_alloc_ctrl_aligned(GPGPU_VM_TABLE_ALIGN,
+                                            GPGPU_VM_TABLE_ALIGN);
+        if (table == VRAM_ALLOC_FAIL) {
+            return TGPU_ERROR_NO_MEMORY;
+        }
+        gpu_upload(table, zero_vm_table, sizeof(zero_vm_table));
+        context->l2_table[l1] = table;
+        entry = table | GPGPU_VM_PTE_VALID;
+        gpu_upload(context->vm_root + (u64)l1 * sizeof(entry),
+                   &entry, sizeof(entry));
+    }
+    return TGPU_SUCCESS;
+}
+
+static int vm_check_page(TgpuKmdContext *context, u64 gpu_va,
+                         u64 physical, u64 permissions)
+{
+    u32 l1 = (gpu_va >> 24) & 0xff;
+    u32 l2 = (gpu_va >> 16) & 0xff;
+    u64 current;
+    u64 expected = physical | permissions | GPGPU_VM_PTE_VALID |
+                   GPGPU_VM_PTE_LEAF;
+
+    gpu_download(&current, context->l2_table[l1] +
+                 (u64)l2 * sizeof(current), sizeof(current));
+    if ((current & GPGPU_VM_PTE_VALID) && current != expected) {
+        return TGPU_ERROR_BUSY;
+    }
+    return TGPU_SUCCESS;
+}
+
+static void vm_write_page(TgpuKmdContext *context, u64 gpu_va,
+                          u64 physical, u64 permissions)
+{
+    u32 l1 = (gpu_va >> 24) & 0xff;
+    u32 l2 = (gpu_va >> 16) & 0xff;
+    u64 entry;
+
+    entry = physical | permissions | GPGPU_VM_PTE_VALID |
+            GPGPU_VM_PTE_LEAF;
+    gpu_upload(context->l2_table[l1] + (u64)l2 * sizeof(entry),
+               &entry, sizeof(entry));
+}
+
+static void vm_clear_range(TgpuKmdContext *context, u64 gpu_va, u64 size)
+{
+    u64 invalid = 0;
+
+    for (u64 offset = 0; offset < size; offset += GPGPU_VM_PAGE_SIZE) {
+        u64 va = gpu_va + offset;
+        u32 l1 = (va >> 24) & 0xff;
+        u32 l2 = (va >> 16) & 0xff;
+
+        if (context->l2_table[l1]) {
+            gpu_upload(context->l2_table[l1] +
+                       (u64)l2 * sizeof(invalid), &invalid, sizeof(invalid));
+        }
+    }
+}
+
+static int vm_map_range(TgpuKmdContext *context, u64 gpu_va,
+                        u64 physical, u64 size, u64 permissions)
+{
+    u64 rounded = align_up_vm(size);
+
+    if (!rounded || rounded == VRAM_ALLOC_FAIL || gpu_va >= TGPU_GVA_LIMIT ||
+        rounded > TGPU_GVA_LIMIT - gpu_va || physical >= g_gpu.bar[2].size ||
+        rounded > g_gpu.bar[2].size - physical || !permissions ||
+        (permissions & ~TGPU_VM_PERMISSION_MASK) ||
+        (gpu_va & GPGPU_VM_PAGE_MASK) ||
+        (physical & GPGPU_VM_PAGE_MASK)) {
+        return TGPU_ERROR_INVALID;
+    }
+    /* Linux DRM GPUVM-style prepare phase: allocate every required page-table
+     * level and reject conflicts before publishing the first leaf PTE. */
+    for (u64 offset = 0; offset < rounded; offset += GPGPU_VM_PAGE_SIZE) {
+        int status = vm_ensure_l2(context,
+                                  ((gpu_va + offset) >> 24) & 0xff);
+        if (status != TGPU_SUCCESS) {
+            return status;
+        }
+    }
+    for (u64 offset = 0; offset < rounded; offset += GPGPU_VM_PAGE_SIZE) {
+        int status = vm_check_page(context, gpu_va + offset,
+                                   physical + offset, permissions);
+        if (status != TGPU_SUCCESS) {
+            return status;
+        }
+    }
+    for (u64 offset = 0; offset < rounded; offset += GPGPU_VM_PAGE_SIZE) {
+        vm_write_page(context, gpu_va + offset,
+                      physical + offset, permissions);
+    }
+    /* PTE writes are visible before the generation change and the single
+     * context invalidate.  This mirrors a batched TLB publish operation. */
+    int status = vm_bump_and_program(context);
+
+    if (status != TGPU_SUCCESS) {
+        /* Never leave valid leaves pointing at storage the caller may free. */
+        vm_clear_range(context, gpu_va, rounded);
+        gpu_vm_context_invalidate(context->context_id);
+    }
+    return status;
+}
+
+static int vm_unmap_range(TgpuKmdContext *context, u64 gpu_va, u64 size)
+{
+    u64 rounded = align_up_vm(size);
+
+    if (!rounded || rounded == VRAM_ALLOC_FAIL ||
+        gpu_va >= TGPU_GVA_LIMIT || rounded > TGPU_GVA_LIMIT - gpu_va ||
+        (gpu_va & GPGPU_VM_PAGE_MASK)) {
+        return TGPU_ERROR_INVALID;
+    }
+    vm_clear_range(context, gpu_va, rounded);
+    return vm_bump_and_program(context);
+}
 
 static u32 next_generation(u32 generation)
 {
@@ -196,11 +358,46 @@ static int context_create(TgpuContextRequest *request)
     for (u32 index = 0; index < TGPU_MAX_CONTEXTS; index++) {
         if (!contexts[index].active) {
             u32 generation = next_generation(contexts[index].generation);
+            u64 root = vm_slots[index].root;
+
+            if (!root) {
+                root = vram_alloc_ctrl_aligned(GPGPU_VM_TABLE_ALIGN,
+                                               GPGPU_VM_TABLE_ALIGN);
+                if (root == VRAM_ALLOC_FAIL) {
+                    return TGPU_ERROR_NO_MEMORY;
+                }
+                vm_slots[index].root = root;
+            }
 
             memset(&contexts[index], 0, sizeof(contexts[index]));
             contexts[index].generation = generation;
             contexts[index].owner = owner;
+            contexts[index].context_id = index + 1;
+            contexts[index].vm_generation = generation;
+            contexts[index].vm_root = root;
+            contexts[index].next_gva = TGPU_GVA_BASE;
+            contexts[index].l2_table = vm_slots[index].l2;
             contexts[index].active = true;
+            gpu_upload(root, zero_vm_table, sizeof(zero_vm_table));
+            /* Retain page-table pages per hardware context slot, but clear all
+             * leaves before reusing a slot.  This avoids control-arena leaks
+             * and makes a stale context generation incapable of seeing the
+             * previous owner's mappings. */
+            for (u32 l1 = 0; l1 < GPGPU_VM_TABLE_ENTRIES; l1++) {
+                if (contexts[index].l2_table[l1]) {
+                    u64 root_entry = contexts[index].l2_table[l1] |
+                                     GPGPU_VM_PTE_VALID;
+                    gpu_upload(contexts[index].l2_table[l1], zero_vm_table,
+                               sizeof(zero_vm_table));
+                    gpu_upload(root + (u64)l1 * sizeof(root_entry),
+                               &root_entry, sizeof(root_entry));
+                }
+            }
+            if (gpu_vm_context_program(index + 1, root, generation,
+                                       true) != 0) {
+                contexts[index].active = false;
+                return TGPU_ERROR_INVALID;
+            }
             request->context = make_handle(index, generation);
             return TGPU_SUCCESS;
         }
@@ -222,13 +419,18 @@ static int context_destroy(TgpuContextRequest *request)
     }
     for (u32 index = 0; index < TGPU_MAX_MEMORY_OBJECTS; index++) {
         if (context->memory[index].active) {
-            if (vram_free(context->memory[index].offset,
+            if (vm_unmap_range(context, context->memory[index].gpu_va,
+                               context->memory[index].mapped_size) !=
+                    TGPU_SUCCESS ||
+                vram_free(context->memory[index].physical_offset,
                           context->memory[index].size) != 0) {
                 return TGPU_ERROR_INVALID;
             }
             context->memory[index].active = false;
         }
     }
+    gpu_vm_context_program(context->context_id, context->vm_root,
+                           context->vm_generation, false);
     context->active = false;
     context->owner = NULL;
     return TGPU_SUCCESS;
@@ -246,15 +448,32 @@ static int memory_alloc(TgpuMemoryRequest *request)
 
         if (!memory->active) {
             u64 offset = vram_alloc(request->size);
+            u64 mapped = align_up_vm(request->size);
+            u64 gpu_va = context->next_gva;
 
             if (offset == VRAM_ALLOC_FAIL) {
                 return TGPU_ERROR_NO_MEMORY;
             }
+            if (mapped == VRAM_ALLOC_FAIL ||
+                gpu_va >= TGPU_GVA_LIMIT ||
+                mapped > TGPU_GVA_LIMIT - gpu_va) {
+                vram_free(offset, request->size);
+                return TGPU_ERROR_NO_MEMORY;
+            }
+            if (vm_map_range(context, gpu_va, offset, mapped,
+                             GPGPU_VM_PTE_READ | GPGPU_VM_PTE_WRITE) !=
+                TGPU_SUCCESS) {
+                vram_free(offset, request->size);
+                return TGPU_ERROR_NO_MEMORY;
+            }
             memory->generation = next_generation(memory->generation);
-            memory->offset = offset;
+            memory->physical_offset = offset;
+            memory->gpu_va = gpu_va;
             memory->size = request->size;
+            memory->mapped_size = mapped;
             memory->active = true;
-            request->device_ptr = offset;
+            context->next_gva += mapped;
+            request->device_ptr = gpu_va;
             request->memory = make_handle(index, memory->generation);
             return TGPU_SUCCESS;
         }
@@ -276,12 +495,16 @@ static int memory_free(TgpuMemoryRequest *request)
     if (status != TGPU_SUCCESS) {
         return status;
     }
-    if (vram_free(memory->offset, memory->size) != 0) {
+    if (vm_unmap_range(context, memory->gpu_va, memory->mapped_size) !=
+            TGPU_SUCCESS ||
+        vram_free(memory->physical_offset, memory->size) != 0) {
         return TGPU_ERROR_INVALID;
     }
     memory->active = false;
-    memory->offset = 0;
+    memory->physical_offset = 0;
+    memory->gpu_va = 0;
     memory->size = 0;
+    memory->mapped_size = 0;
     return TGPU_SUCCESS;
 }
 
@@ -309,7 +532,7 @@ static int memory_copy(TgpuMemcpyRequest *request)
                   ? TGPU_DMA_BOUNCE_SIZE
                   : (u32)(request->size - copied);
         u32 dma_size = (chunk + 3) & ~3U;
-        u64 device_offset = memory->offset +
+        u64 device_offset = memory->physical_offset +
                             request->memory_offset + copied;
 
         if (request->kind == TGPU_MEMCPY_HOST_TO_DEVICE) {
@@ -420,17 +643,39 @@ static int kernel_launch(TgpuLaunchRequest *request)
     if (status != TGPU_SUCCESS) {
         return status;
     }
+    if (!context->kernel_mapped[request->kernel_id]) {
+        status = vm_map_range(context, offset & ~GPGPU_VM_PAGE_MASK,
+                              offset & ~GPGPU_VM_PAGE_MASK,
+                              GPGPU_VM_PAGE_SIZE,
+                              GPGPU_VM_PTE_READ | GPGPU_VM_PTE_EXEC);
+        if (status != TGPU_SUCCESS) {
+            return status;
+        }
+        context->kernel_mapped[request->kernel_id] = true;
+    }
     memset(&command, 0, sizeof(command));
     command.version = GPGPU_CMD_VERSION;
     command.opcode = GPGPU_CMD_DISPATCH;
     command.kernel_addr = offset;
-    command.kernel_args = args->offset + request->args_offset;
+    command.kernel_args = args->gpu_va + request->args_offset;
+    command.flags = GPGPU_CMD_FLAG_VM | context->context_id;
     command.shared_mem_size = request->shared_memory;
     for (u32 index = 0; index < 3; index++) {
         command.grid_dim[index] = request->grid[index];
         command.block_dim[index] = request->block[index];
     }
     return gpu_submit_batch(&command, 1, stream_fence);
+}
+
+void gpu_umd_vm_restore(void)
+{
+    for (u32 index = 0; index < TGPU_MAX_CONTEXTS; index++) {
+        if (contexts[index].active) {
+            gpu_vm_context_program(contexts[index].context_id,
+                                   contexts[index].vm_root,
+                                   contexts[index].vm_generation, true);
+        }
+    }
 }
 
 static int event_create(TgpuEventRequest *request)
