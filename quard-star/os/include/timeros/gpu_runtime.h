@@ -1,0 +1,31 @@
+#ifndef TOS_GPU_RUNTIME_H
+#define TOS_GPU_RUNTIME_H
+
+#include <timeros/gpgpu_uapi.h>
+
+int tgpuInit(void);
+int tgpuGetDeviceProperties(TgpuDeviceProperties *properties);
+int tgpuContextCreate(TgpuContext *context);
+int tgpuContextDestroy(TgpuContext context);
+int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
+               u64 *device_ptr, size_t size);
+int tgpuFree(TgpuContext context, TgpuMemory memory);
+int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
+               size_t memory_offset, void *host, size_t size,
+               TgpuMemcpyKind kind);
+int tgpuStreamCreate(TgpuContext context, TgpuStream *stream);
+int tgpuStreamDestroy(TgpuContext context, TgpuStream stream);
+int tgpuStreamQuery(TgpuContext context, TgpuStream stream);
+int tgpuStreamSynchronize(TgpuContext context, TgpuStream stream);
+int tgpuLaunchKernel(TgpuContext context, TgpuStream stream,
+                     u32 kernel_id, TgpuMemory args_memory,
+                     size_t args_offset, const u32 grid[3],
+                     const u32 block[3], u32 shared_memory);
+int tgpuEventCreate(TgpuContext context, TgpuEvent *event);
+int tgpuEventDestroy(TgpuContext context, TgpuEvent event);
+int tgpuEventRecord(TgpuContext context, TgpuEvent event,
+                    TgpuStream stream);
+int tgpuEventQuery(TgpuContext context, TgpuEvent event);
+int tgpuEventSynchronize(TgpuContext context, TgpuEvent event);
+
+#endif

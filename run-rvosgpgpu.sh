@@ -118,8 +118,21 @@ until tr -d '\r' < "$SERIAL" |
     fi
     sleep 1
 done
+umd_deadline=$((SECONDS + 15))
+until tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU UMD PASS abi=2 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    if grep -q '^GPU UMD FAIL' "$SERIAL"; then
+        echo 'ERROR: timeros UMD end-to-end test failed' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$umd_deadline" ]; then
+        echo 'ERROR: timed out waiting for timeros UMD gate' >&2
+        exit 1
+    fi
+    sleep 1
+done
 tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU SCHED WAIT PASS seq=[0-9a-f]+ blocks=0*1 wakes=0*1 switches=0*[1-9a-f][0-9a-f]*$'
+    grep -Eq '^GPU SCHED WAIT PASS seq=[0-9a-f]+ blocks=0*[1-9a-f][0-9a-f]* wakes=0*[1-9a-f][0-9a-f]* switches=0*[1-9a-f][0-9a-f]*$'
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^PLIC GPU IRQ PASS irq=15 context=1 '
 tr -d '\r' < "$SERIAL" |
@@ -148,5 +161,5 @@ print("TIMEROS_OUTPUT_TEXT=" + tokenizer.decode(ids, skip_special_tokens=True))
 print("TIMEROS_CHALLENGE_TEXT=" +
       tokenizer.decode(challenge_ids, skip_special_tokens=True))
 PY
-printf 'RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=blocked-irq-wake spurious=0\n'
+printf 'RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake umd=context-memory-stream-event spurious=0\n'
 printf 'RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0\n'

@@ -80,6 +80,8 @@ uint64_t __SYSCALL(size_t syscall_id, reg_t arg1, reg_t arg2, reg_t arg3) {
             return __sys_gettime();
         case __NR_gpu_wait_test:
             return gpu_scheduler_wait_selftest();
+        case __NR_gpu:
+            return gpu_umd_syscall((u32)arg1, arg2, arg3);
         default:
             printk("Unsupported syscall id:%d\n",syscall_id);
             return (uint64_t)-1;

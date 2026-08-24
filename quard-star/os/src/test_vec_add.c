@@ -191,7 +191,12 @@ int gpu_scheduler_wait_selftest(void)
     u64 blocks = task_block_count() - blocks_before;
     u64 wakes = task_wake_count() - wakes_before;
     u64 switches = task_switch_count() - switches_before;
-    if (blocks != 1 || wakes != 1 || !switches) {
+    /*
+     * Other UMD streams may complete while this task is blocked.  The local
+     * contract is therefore at least one block/wake/switch, not a globally
+     * exclusive wake count.
+     */
+    if (!blocks || !wakes || !switches) {
         printk("GPU SCHED WAIT FAIL blocks=%lx wakes=%lx switches=%lx\n",
                blocks, wakes, switches);
         return -4;

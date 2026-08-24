@@ -360,6 +360,55 @@ void PageTable_unmap(PageTable* pt, VirtPageNum vpn)
     *pte = PageTableEntry_empty();
 }
 
+static int copy_user(void *kernel_buffer, u64 user_address, size_t size,
+                     bool to_user)
+{
+    PageTable page_table;
+    u8 *kernel_bytes = kernel_buffer;
+
+    if ((!kernel_buffer && size) || user_address >= MAXVA ||
+        user_address + size < user_address ||
+        user_address + size > MAXVA) {
+        return -1;
+    }
+    page_table.root_ppn.value = MAKE_PAGETABLE(current_user_token());
+    while (size) {
+        u64 page_offset = user_address & (PAGE_SIZE - 1);
+        size_t chunk = PAGE_SIZE - page_offset;
+        PageTableEntry *pte = find_pte(
+            &page_table, floor_virts(virt_addr_from_size_t(user_address)));
+        u64 physical;
+        u64 required = PTE_V | PTE_U | (to_user ? PTE_W : PTE_R);
+
+        if (!pte || (pte->bits & required) != required) {
+            return -1;
+        }
+        if (chunk > size) {
+            chunk = size;
+        }
+        physical = ((pte->bits >> 10) << PAGE_SIZE_BITS) + page_offset;
+        if (to_user) {
+            memcpy((void *)physical, kernel_bytes, chunk);
+        } else {
+            memcpy(kernel_bytes, (const void *)physical, chunk);
+        }
+        user_address += chunk;
+        kernel_bytes += chunk;
+        size -= chunk;
+    }
+    return 0;
+}
+
+int copy_from_user(void *destination, u64 source, size_t size)
+{
+    return copy_user(destination, source, size, false);
+}
+
+int copy_to_user(u64 destination, const void *source, size_t size)
+{
+    return copy_user((void *)source, destination, size, true);
+}
+
 extern char etext[];
 extern char trampoline[];
 
@@ -402,7 +451,6 @@ void kvminithart()
   sfence_vma();
   reg_t satp = r_satp();
 }
-
 
 
 

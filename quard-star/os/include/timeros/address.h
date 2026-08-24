@@ -97,6 +97,8 @@ int dma_alloc_pages(u32 order, DmaBuffer *buffer);
 void dma_free_pages(DmaBuffer *buffer);
 void PageTable_map(PageTable* pt,VirtAddr va, PhysAddr pa, u64 size ,uint8_t pteflgs);
 PageTableEntry* find_pte(PageTable* pt, VirtPageNum vpn);
+int copy_from_user(void *destination, u64 source, size_t size);
+int copy_to_user(u64 destination, const void *source, size_t size);
 
 VirtAddr virt_addr_from_size_t(uint64_t v);
 PhysAddr phys_addr_from_size_t(uint64_t v);

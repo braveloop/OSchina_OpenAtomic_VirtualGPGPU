@@ -67,6 +67,7 @@ SRCS_C = \
 	gpu_vm.c \
 	gpu_selftest.c \
 	gpgpu_runtime.c \
+	gpgpu_umd.c \
 	test_vec_add.c \
 	gpu_kernels.c \
 	test_float_ops.c \

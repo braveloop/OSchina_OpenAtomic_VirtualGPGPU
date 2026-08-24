@@ -23,6 +23,7 @@ int gpu_wait_done(u64 timeout_spins);
 int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
                      GpuFence *fence);
 int gpu_wait_fence(GpuFence *fence, u64 timeout_spins);
+int gpu_query_fence(GpuFence *fence);
 int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
                  bool to_vram, u64 timeout_spins);
 void gpu_handle_irq(void);
@@ -36,5 +37,6 @@ void test_vec_add(void);
 void test_float_ops(void);
 void test_gemm(void);
 int gpu_scheduler_wait_selftest(void);
+int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size);
 
 #endif

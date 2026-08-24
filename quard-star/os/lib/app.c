@@ -38,6 +38,11 @@ int sys_gpu_wait_test(void)
     return syscall(__NR_gpu_wait_test, 0, 0, 0);
 }
 
+int sys_gpu(size_t operation, void *request, size_t request_size)
+{
+    return syscall(__NR_gpu, operation, (reg_t)request, request_size);
+}
+
 /* 获取一个字符 */
 char getchar()
 {

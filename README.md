@@ -75,6 +75,8 @@ QemuCamp_RV64OS_GPGPU/
 │       ├── include/timeros/
 │       │   ├── gpgpu_abi.h          # 构建时校验/转接共享 ABI
 │       │   ├── gpgpu.h              # timeros GPGPU KMD 接口
+│       │   ├── gpgpu_uapi.h         # context/memory/stream/event 用户 ABI
+│       │   ├── gpu_runtime.h        # timeros UMD 公开 API
 │       │   ├── pci.h / plic.h       # PCI ECAM 与 PLIC 接口
 │       │   ├── vram.h               # VRAM 分配和地址管理
 │       │   ├── weights.h / qwen.h   # 权重格式与 Qwen 运行时接口
@@ -84,6 +86,7 @@ QemuCamp_RV64OS_GPGPU/
 │       │   ├── pci_enumerate.c       # 设备发现、BAR 分配、Bus Master 使能
 │       │   ├── gpu_vm.c              # GPU 可见地址与 CPU 映射
 │       │   ├── gpgpu_runtime.c       # ring、fence、DMA、IRQ、reset
+│       │   ├── gpgpu_umd.c           # UAPI对象、所有权校验和UMD syscall
 │       │   ├── gpu_kernels.c         # kernel 镜像注册与命令封装
 │       │   ├── gpu_selftest.c        # KMD/ABI/故障恢复自检
 │       │   ├── vram.c                # 双 arena VRAM 分配器
@@ -92,7 +95,10 @@ QemuCamp_RV64OS_GPGPU/
 │       │   ├── task.c / trap.c       # 调度器、陷阱与 IRQ 唤醒
 │       │   └── test*.c               # 内核与设备回归测试
 │       ├── gpu-kernels/              # RV32 SIMT 基础算子源码
-│       └── user/gpuwait.c            # 用户态等待/唤醒验证程序
+│       ├── lib/gpu_runtime.c          # tgpu* 用户态Runtime实现
+│       └── user/
+│           ├── gpuumd.c               # UMD端到端vec-add回归
+│           └── gpuwait.c              # 用户态等待/唤醒验证程序
 │
 ├── linux-gpgpu-reference/           # Linux 协议、算子和数值参考实现
 │   ├── gpgpu_drv.c                  # Linux 参考 KMD
@@ -150,8 +156,14 @@ QemuCamp_RV64OS_GPGPU/
 - VRAM 使用模型区与临时区双 arena；CPU 仅映射 BAR2 前 16 MiB 控制窗口，
   大块权重通过 DMA/设备可见地址访问。
 - 支持超时、错误传播、设备 reset、generation 更新和故障后恢复。
-- scheduler 增加 GPU waiter：任务等待 fence 时进入 `Blocked`，IRQ 完成后唤醒，
+- scheduler 提供 8 项 GPU waiter：多个任务等待 fence 时进入 `Blocked`，
+  IRQ 按完成 seqno 批量唤醒，
   同时保留启动早期尚未开启完整调度时的有限轮询路径。
+- 提供 timeros 原生 UAPI/UMD：每任务 context、opaque generation handle、
+  显存分配回收、H2D/D2H、默认及显式 stream、event record/query/synchronize。
+- UMD 不开放裸 BAR、裸 command 或任意 kernel 地址；KMD 验证任务所有权，
+  逐 Sv39 页安全复制用户请求，只允许登记的内置 RV32 kernel。
+- 异步 ring 在设备 BUSY 时仍可继续排队，只以 ring 空闲槽位限制提交。
 - `gpu_selftest.c` 覆盖 ABI、ring wrap、fence、DMA 边界、非法命令、
   hang/reset、性能计数器和 scheduler 阻塞唤醒。
 
@@ -195,8 +207,8 @@ SiLU、逐元素乘和下投影放入同一设备命令，避免中间张量反�
   FP32 reduction 的累加顺序不变。
 - 编译使用 `-O3 -fno-fast-math -ffp-contract=off`，在提高 host 执行效率的
   同时维持与 oracle 可比较的严格 FP32 语义。
-- 最新完整回归中，固定问题 decode 约 6.45 tokens/s，无预置答案问题约
-  6.39 tokens/s；相对早期约 1.4 tokens/s 的实现提升约 4.5 倍。具体环境、
+- 最新完整回归中，固定问题 decode 约 5.94 tokens/s，无预置答案问题约
+  6.07 tokens/s；相对早期约 1.4 tokens/s 的实现提升约 4.2 倍。具体环境、
   原始日志和解释见 [P20 吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
 
 ### 3.7 可观测性与验证
@@ -251,7 +263,8 @@ RVOSGPGPU_BUILD_PASS qemu=10.2.50 fw=33554432
 TIMEROS_OUTPUT_TEXT=你好！有什么可以帮助你的吗？
 TIMEROS_CHALLENGE_TEXT=...
 RVOSGPGPU_MEMORY guest=1G fast_threads=8 peak_kib=... anon_kib=... file_kib=... swap_kib=0
-RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=blocked-irq-wake spurious=0
+GPU UMD PASS abi=2 vram=0000000100000000 stream=00000101 event_query=1 elements=32 value=32
+RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake umd=context-memory-stream-event spurious=0
 RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0
 ```
 
@@ -274,4 +287,3 @@ ABI、timeros KMD、RV32 算子、融合优化、Qwen 推理、测试和性能�
 - [P15 GPGPU KMD 与算子优化](docs/移植-P15-GPGPU-KMD与算子优化.md)
 - [P16 KMD 与算子深度优化复现手册](docs/移植-P16-KMD与算子深度优化复现手册.md)
 - [P20 多问题真实性与吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)
-

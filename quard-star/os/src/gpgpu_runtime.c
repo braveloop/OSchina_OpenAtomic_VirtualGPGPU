@@ -6,6 +6,14 @@
 #include <timeros/vram.h>
 #include <timeros/plic.h>
 
+#define GPU_MAX_WAITERS 8U
+
+typedef struct GpuWaiter {
+    TaskControlBlock *task;
+    u64 seqno;
+    u64 deadline;
+} GpuWaiter;
+
 typedef struct GPGPUDevice {
     u64 control_base;
     u64 vram_base;
@@ -28,9 +36,7 @@ typedef struct GPGPUDevice {
     volatile u64 irq_dma_events;
     volatile u64 irq_error_events;
     volatile u32 irq_error_latched;
-    TaskControlBlock *waiter;
-    u64 waiter_seqno;
-    u64 waiter_deadline;
+    GpuWaiter waiters[GPU_MAX_WAITERS];
     bool async_ring;
 } GPGPUDevice;
 
@@ -147,7 +153,13 @@ static int gpu_engine_recover(void)
     device.last_error = GPGPU_ERR_ENGINE_HANG;
     device.irq_completed_seqno = 0;
     device.irq_error_latched = 0;
-    device.waiter = NULL;
+    for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
+        if (device.waiters[index].task) {
+            device.waiters[index].task->wait_result = -4;
+            task_wake(device.waiters[index].task);
+            device.waiters[index].task = NULL;
+        }
+    }
     pending_seqno = 0;
     mmio_write32(control_base + GPGPU_REG_GLOBAL_CTRL,
                  GPGPU_CTRL_ENABLE);
@@ -240,25 +252,35 @@ void gpu_handle_irq(void)
         mmio_write32(control_base + GPGPU_REG_IRQ_ACK, status);
         mmio_mb();
     }
-    if (device.waiter &&
-        (wait_result < 0 ||
-         device.irq_completed_seqno >= device.waiter_seqno)) {
-        TaskControlBlock *waiter = device.waiter;
+    for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
+        GpuWaiter *waiter = &device.waiters[index];
 
-        device.waiter = NULL;
-        waiter->wait_result = wait_result < 0 ? wait_result : 0;
-        task_wake(waiter);
+        if (waiter->task &&
+            (wait_result < 0 ||
+             device.irq_completed_seqno >= waiter->seqno)) {
+            TaskControlBlock *task = waiter->task;
+
+            waiter->task = NULL;
+            task->wait_result = wait_result < 0 ? wait_result : 0;
+            task_wake(task);
+        }
     }
 }
 
 void gpu_handle_timer_tick(void)
 {
-    if (device.waiter && r_mtime() >= device.waiter_deadline) {
-        TaskControlBlock *waiter = device.waiter;
+    u64 now = r_mtime();
 
-        device.waiter = NULL;
-        waiter->wait_result = -3;
-        task_wake(waiter);
+    for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
+        GpuWaiter *waiter = &device.waiters[index];
+
+        if (waiter->task && now >= waiter->deadline) {
+            TaskControlBlock *task = waiter->task;
+
+            waiter->task = NULL;
+            task->wait_result = -3;
+            task_wake(task);
+        }
     }
 }
 
@@ -347,7 +369,8 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
     }
     status = mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS);
     if (!(mmio_read32(control_base + GPGPU_REG_GLOBAL_CTRL) &
-          GPGPU_CTRL_ENABLE) || (status & GPGPU_STATUS_BUSY)) {
+          GPGPU_CTRL_ENABLE) ||
+        (!device.async_ring && (status & GPGPU_STATUS_BUSY))) {
         return -2;
     }
     for (u32 index = 0; index < count; index++) {
@@ -401,7 +424,8 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
 
     status = mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS);
     if (!(mmio_read32(control_base + GPGPU_REG_GLOBAL_CTRL) &
-          GPGPU_CTRL_ENABLE) || (status & GPGPU_STATUS_BUSY)) {
+          GPGPU_CTRL_ENABLE) ||
+        (!device.async_ring && (status & GPGPU_STATUS_BUSY))) {
         return -2;
     }
 
@@ -475,6 +499,27 @@ static int gpu_check_seqno(u64 seqno)
     return 0;
 }
 
+int gpu_query_fence(GpuFence *fence)
+{
+    int result;
+
+    if (!fence || !fence->seqno ||
+        fence->generation != mmio_read32(
+            control_base + GPGPU_REG_RESET_GENERATION)) {
+        return -4;
+    }
+    result = gpu_check_seqno(fence->seqno);
+    if (result > 0) {
+        fence->status = 0;
+        return 0;
+    }
+    if (result < 0) {
+        fence->status = result;
+        return result;
+    }
+    return 1;
+}
+
 static int gpu_timeout_recover(u64 seqno)
 {
     printk("GPU wait timeout seq=%lx status=%x error=%x\n",
@@ -528,16 +573,25 @@ static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
 {
     int result = gpu_check_seqno(seqno);
     TaskControlBlock *current;
+    GpuWaiter *slot = NULL;
 
     if (result) {
         return result > 0 ? 0 : result;
     }
     current = task_current();
-    if (task_scheduler_started() && current && !device.waiter) {
+    if (task_scheduler_started() && current) {
+        for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
+            if (!device.waiters[index].task) {
+                slot = &device.waiters[index];
+                break;
+            }
+        }
+    }
+    if (slot) {
         current->wait_result = 1;
-        device.waiter = current;
-        device.waiter_seqno = seqno;
-        device.waiter_deadline = r_mtime() + timeout_ticks;
+        slot->task = current;
+        slot->seqno = seqno;
+        slot->deadline = r_mtime() + timeout_ticks;
         if (task_block_current()) {
             result = current->wait_result;
             if (result == -3) {
@@ -551,8 +605,8 @@ static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
             result = gpu_check_seqno(seqno);
             return result > 0 ? 0 : result;
         }
-        if (device.waiter == current) {
-            device.waiter = NULL;
+        if (slot->task == current) {
+            slot->task = NULL;
         }
     }
 

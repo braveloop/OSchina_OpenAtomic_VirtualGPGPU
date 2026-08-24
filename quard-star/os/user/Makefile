@@ -11,7 +11,10 @@ LIB = ../lib
 
 .PHONY: all clean objdump_time objdump_write
 
-all: gpuwait write time
+all: gpuumd gpuwait write time
+
+gpuumd: gpuumd.c $(LIB)/*.c
+	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=gpuumd.map -o bin/gpuumd $^
 
 gpuwait: gpuwait.c $(LIB)/*.c
 	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=gpuwait.map -o bin/gpuwait $^
@@ -28,4 +31,5 @@ objdump_write:
 	${OBJDUMP} -d bin/write > write.txt
 
 clean:
-	rm -f bin/gpuwait bin/write bin/time gpuwait.map write.map time.map
+	rm -f bin/gpuumd bin/gpuwait bin/write bin/time \
+		gpuumd.map gpuwait.map write.map time.map
