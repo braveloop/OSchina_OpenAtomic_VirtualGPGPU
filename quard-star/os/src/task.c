@@ -104,9 +104,11 @@ void app_init(size_t app_id)
 {
     TrapContext* cx_ptr = (TrapContext *)tasks[app_id].trap_cx_ppn;
     reg_t sstatus = r_sstatus();
-    // 设置 sstatus 寄存器第8位即SPP位为0 表示为U模式
-    sstatus &= (0U << 8);
-    w_sstatus(sstatus);
+    /* Build the status restored by sret without changing the live kernel
+     * status.  SPP=0 returns to U-mode, SIE=0 keeps the restore window
+     * non-interruptible, and SPIE=1 enables interrupts after sret. */
+    sstatus &= ~(SSTATUS_SPP | SSTATUS_SIE);
+    sstatus |= SSTATUS_SPIE;
     // 设置程序入口地址
     cx_ptr->sepc = tasks[app_id].entry;
     // 

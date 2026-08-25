@@ -32,6 +32,10 @@
 #include "hw/acpi/aml-build.h"
 #include "qapi/qapi-visit-common.h"
 
+static GlobalProperty quard_star_compat[] = {
+    { TYPE_RISCV_CPU_BASE, "sstc", "false" },
+};
+
 
 static const MemMapEntry quard_star_memmap[] = {
     [QUARD_STAR_MROM]  = {        0x0,        0x8000 },   
@@ -87,6 +91,9 @@ static void quard_star_cpu_create(MachineState *machine)
                                 base_hartid, &error_abort);
         object_property_set_int(OBJECT(&s->soc[i]), "num-harts",
                                 hart_count, &error_abort);
+        object_property_set_int(OBJECT(&s->soc[i]), "resetvec",
+                                quard_star_memmap[QUARD_STAR_MROM].base,
+                                &error_abort);
         sysbus_realize(SYS_BUS_DEVICE(&s->soc[i]), &error_abort);
     }
 }
@@ -279,6 +286,8 @@ static void quard_star_machine_class_init(ObjectClass *oc, void *data)
     mc->cpu_index_to_instance_props = riscv_numa_cpu_index_to_props;
     mc->get_default_cpu_node_id = riscv_numa_get_default_cpu_node_id;
     mc->numa_mem_supported = true;
+    compat_props_add(mc->compat_props, quard_star_compat,
+                     G_N_ELEMENTS(quard_star_compat));
 }
 
 static const TypeInfo quard_star_machine_typeinfo = {

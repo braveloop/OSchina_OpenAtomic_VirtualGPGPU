@@ -75,6 +75,11 @@ void trap_handler()
 
 void trap_return()
 {
+    /* stvec is about to point at the user trampoline and satp will soon
+     * switch to the user page table.  A timer interrupt in that window
+     * would enter __alltraps before sscratch contains TRAPFRAME, corrupting
+     * the trap stack.  sret restores SIE from the saved SPIE bit. */
+    w_sstatus(r_sstatus() & ~SSTATUS_SIE);
     set_user_trap_entry();
     u64 trap_cx_ptr = TRAPFRAME;
     u64 user_satp = current_user_token();

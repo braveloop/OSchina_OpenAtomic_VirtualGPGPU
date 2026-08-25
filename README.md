@@ -17,7 +17,7 @@ QEMU 10.2.50 / quard-star
 │   └── GPGPU PCI device (vendor 1234, device 1337)
 │       ├── BAR0：控制寄存器和传统命令接口
 │       ├── BAR2：4 GiB 稀疏 VRAM
-│       ├── BAR4：command ring doorbell、fence、IRQ 和性能计数器
+│       ├── BAR4：command ring doorbell（fence/IRQ/计数器位于BAR0）
 │       ├── 两级GPU页表 + 16项context-tagged TLB
 │       ├── RV32I/M/F SIMT 解释器
 │       └── FP32 host fast-kernel 等价执行后端
@@ -42,14 +42,14 @@ OpenSBI 1.2 → timeros
 ```text
 QemuCamp_RV64OS_GPGPU/
 ├── README.md                       # 项目总览、目录索引和快速复现入口
-├── .gitignore                      # 忽略编辑器配置、日志、模型和编译产物
+├── .gitignore                      # 忽略本地docs、编辑器配置、日志、模型和编译产物
 ├── rvosgpgpu.sh                    # deps/build/run/all 统一入口
 ├── build-rvosgpgpu.sh              # 构建 QEMU、固件、timeros 并运行门禁测试
 ├── run-rvosgpgpu.sh                # 启动完整模型，校验输出、吞吐和内存
 ├── install-deps-ubuntu24.sh         # Ubuntu 24.04 / WSL 依赖安装
 │
 ├── shared/
-│   └── gpgpu_abi.h                 # QEMU、timeros、Linux 参考栈的唯一 ABI 真源
+│   └── gpgpu_abi.h                 # QEMU设备与timeros KMD的唯一wire ABI真源
 │
 ├── camp-rvosgpgpu/                 # QEMU 10.2.50 与 GPGPU 设备模型
 │   ├── hw/riscv/quard_star.c        # quard-star 机器、地址空间和 PCIe 接线
@@ -87,7 +87,7 @@ QemuCamp_RV64OS_GPGPU/
 │       ├── src/
 │       │   ├── pci_ecam.c            # ECAM 配置空间访问
 │       │   ├── pci_enumerate.c       # 设备发现、BAR 分配、Bus Master 使能
-│       │   ├── gpu_vm.c              # GPU 可见地址与 CPU 映射
+│       │   ├── gpu_vm.c              # Sv39下ECAM/PLIC/BAR的CPU MMIO映射
 │       │   ├── gpgpu_runtime.c       # ring、fence、DMA、IRQ、reset
 │       │   ├── gpgpu_umd.c           # UAPI对象、所有权校验和UMD syscall
 │       │   ├── gpu_kernels.c         # kernel 镜像注册与命令封装
@@ -120,7 +120,6 @@ QemuCamp_RV64OS_GPGPU/
 │   ├── SHA256SUMS                   # 不可变模型资产校验
 │   └── README.md                    # 模型准备说明
 │
-├── scripts/                         # 构建、模型转换和回归辅助脚本
 └── docs/                            # P00～P21 设计、移植、验证与复现文档
 ```
 
@@ -139,7 +138,7 @@ QemuCamp_RV64OS_GPGPU/
 
 - **BAR0 1 MiB**：控制寄存器、同步命令和兼容路径。
 - **BAR2 4 GiB**：稀疏 VRAM 地址空间；只在实际访问时提交 host 页面。
-- **BAR4 64 KiB**：64 项 command ring、doorbell、IRQ、fence、RAS 和性能计数器。
+- **BAR4 64 KiB**：只承载command ring doorbell；ring/fence/IRQ/RAS/性能和GPU VM寄存器均位于BAR0。
 - command descriptor 固定为 64 字节；设备使用 acquire/release 顺序消费
   producer/consumer index，支持同步和异步提交。
 - 支持最大 16 MiB 单次 DMA、seqno fence、完成状态和错误状态回传。
@@ -198,8 +197,8 @@ Gated MLP 等融合边界。
 
 其中融合实现不是跳过模型计算：它在 QEMU 设备后端执行与 RV32 kernel 数值
 语义等价的 FP32 循环，减少解释器指令、ring 命令数和中间 VRAM 往返。每层
-Transformer 的主要提交由 25 条降至 10 条；Gated MLP 融合把上投影、门投影、
-SiLU、逐元素乘和下投影放入同一设备命令，避免中间张量反复落入显存。
+Transformer 的主要提交由 25 条降至 10 条；Gated MLP 融合把gate/up两次投影、
+SiLU和逐元素乘放入同一设备命令，避免中间张量反复落入显存；down projection与残差相加仍是独立的第10条命令。
 
 ### 3.5 Qwen2-0.5B 完整推理
 
@@ -219,10 +218,7 @@ SiLU、逐元素乘和下投影放入同一设备命令，避免中间张量反�
   FP32 reduction 的累加顺序不变。
 - 编译使用 `-O3 -fno-fast-math -ffp-contract=off`，在提高 host 执行效率的
   同时维持与 oracle 可比较的严格 FP32 语义。
-- 2026-08-24多次完整回归中，固定问题decode约
-  5.8∼6.1 tokens/s，无预置答案问题约5.6∼6.3 tokens/s；相对早期
-  约1.4 tokens/s的实现提升约4倍。具体环境、
-  原始日志和解释见 [P20 吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
+- 宿主空闲、资源充足的受控回归曾达到约6.1–6.6 tokens/s；最近一次完整联合门禁的两题纯decode为4.953/5.570 tokens/s，同一WSL配额下的高负载样本也曾降至约2.4–2.7。吞吐不是固定功能门槛，必须结合本次日志、宿主资源和固定token解释；详见[P20 吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
 
 ### 3.7 可观测性与验证
 
