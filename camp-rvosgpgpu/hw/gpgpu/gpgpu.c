@@ -446,6 +446,14 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->perf.vm_faults & 0xffffffff;
         case GPGPU_REG_PERF_VM_FAULT_HI:
             return s->perf.vm_faults >> 32;
+        case GPGPU_REG_PERF_TLB_CTX_INV_LO:
+            return s->perf.tlb_context_invalidates & 0xffffffff;
+        case GPGPU_REG_PERF_TLB_CTX_INV_HI:
+            return s->perf.tlb_context_invalidates >> 32;
+        case GPGPU_REG_PERF_TLB_RANGE_INV_LO:
+            return s->perf.tlb_range_invalidates & 0xffffffff;
+        case GPGPU_REG_PERF_TLB_RANGE_INV_HI:
+            return s->perf.tlb_range_invalidates >> 32;
         case GPGPU_REG_VM_CONTEXT_SELECT:
             return s->vm_context_select;
         case GPGPU_REG_VM_ROOT_LO:
@@ -464,6 +472,10 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->vm_fault_context;
         case GPGPU_REG_VM_FAULT_ACCESS:
             return s->vm_fault_access;
+        case GPGPU_REG_VM_INVALIDATE_START:
+            return s->vm_invalidate_start;
+        case GPGPU_REG_VM_INVALIDATE_PAGES:
+            return s->vm_invalidate_pages;
         case GPGPU_REG_IRQ_ENABLE:
             return s->irq_enable;
         case GPGPU_REG_IRQ_STATUS:
@@ -614,7 +626,26 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
         case GPGPU_REG_VM_INVALIDATE:
             if (val & GPGPU_VM_INVALIDATE_CONTEXT) {
                 gpgpu_vm_invalidate(s, s->vm_context_select);
+            } else if (val & GPGPU_VM_INVALIDATE_RANGE) {
+                uint64_t end = (uint64_t)s->vm_invalidate_start +
+                    (uint64_t)s->vm_invalidate_pages * GPGPU_VM_PAGE_SIZE;
+
+                if (!s->vm_invalidate_pages ||
+                    (s->vm_invalidate_start & GPGPU_VM_PAGE_MASK) ||
+                    end > (1ULL << 32)) {
+                    gpgpu_raise_error(s, GPGPU_ERR_BAD_ABI);
+                } else {
+                    gpgpu_vm_invalidate_range(s, s->vm_context_select,
+                                              s->vm_invalidate_start,
+                                              s->vm_invalidate_pages);
+                }
             }
+            break;
+        case GPGPU_REG_VM_INVALIDATE_START:
+            s->vm_invalidate_start = val;
+            break;
+        case GPGPU_REG_VM_INVALIDATE_PAGES:
+            s->vm_invalidate_pages = val;
             break;
         case GPGPU_REG_IRQ_ENABLE:
             s->irq_enable = val&0xffffffff;
@@ -1015,6 +1046,8 @@ static void gpgpu_reset(DeviceState *dev)
     s->vm_fault_addr = 0;
     s->vm_fault_context = 0;
     s->vm_fault_access = 0;
+    s->vm_invalidate_start = 0;
+    s->vm_invalidate_pages = 0;
     s->tlb_clock = 0;
     s->kernel_failed = false;
     s->reset_generation++;

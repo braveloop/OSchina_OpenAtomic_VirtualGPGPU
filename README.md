@@ -18,7 +18,7 @@ QEMU 10.2.50 / quard-star
 │       ├── BAR0：控制寄存器和传统命令接口
 │       ├── BAR2：4 GiB 稀疏 VRAM
 │       ├── BAR4：command ring doorbell（fence/IRQ/计数器位于BAR0）
-│       ├── 两级GPU页表 + 16项context-tagged TLB
+│       ├── 两级GPU页表 + 16项context-tagged TLB + range invalidate
 │       ├── RV32I/M/F SIMT 解释器
 │       └── FP32 host fast-kernel 等价执行后端
 └── PLIC IRQ 15
@@ -28,7 +28,8 @@ OpenSBI 1.2 → timeros
               ├── PCI ECAM 枚举、BAR 探测与映射
               ├── VRAM 双 arena 分配器与 DMA
               ├── 64 项 command ring、seqno fence、超时与 reset
-              ├── context 0系统页表与context 1..8 UMD地址空间
+              ├── context 0系统页表与context 1..8 GPUVA区间空间
+              ├── reservation/BO/VMA + 异步原子VM_BIND
               ├── Blocked/IRQ wake GPU 等待路径
               ├── RV32 基础算子与 Qwen 融合算子
               └── Qwen2-0.5B FP32 推理与逐 token argmax
@@ -79,7 +80,9 @@ QemuCamp_RV64OS_GPGPU/
 │       │   ├── gpgpu_abi.h          # 构建时校验/转接共享 ABI
 │       │   ├── gpgpu.h              # timeros GPGPU KMD 接口
 │       │   ├── gpgpu_uapi.h         # context/memory/stream/event 用户 ABI
+│       │   ├── gpuva.h               # GPUVA区间treap、VMA与split/merge接口
 │       │   ├── gpu_runtime.h        # timeros UMD 公开 API
+│       │   ├── spinlock.h            # IRQ-save KMD锁
 │       │   ├── pci.h / plic.h       # PCI ECAM 与 PLIC 接口
 │       │   ├── vram.h               # VRAM 分配和地址管理
 │       │   ├── weights.h / qwen.h   # 权重格式与 Qwen 运行时接口
@@ -90,6 +93,8 @@ QemuCamp_RV64OS_GPGPU/
 │       │   ├── gpu_vm.c              # Sv39下ECAM/PLIC/BAR的CPU MMIO映射
 │       │   ├── gpgpu_runtime.c       # ring、fence、DMA、IRQ、reset
 │       │   ├── gpgpu_umd.c           # UAPI对象、所有权校验和UMD syscall
+│       │   ├── gpuva.c                # hole/fixed reserve、map/unmap/protect
+│       │   ├── spinlock.c             # acquire/release锁与SIE保存恢复
 │       │   ├── gpu_kernels.c         # kernel 镜像注册与命令封装
 │       │   ├── gpu_selftest.c        # KMD/ABI/故障恢复自检
 │       │   ├── vram.c                # 双 arena VRAM 分配器
@@ -120,7 +125,7 @@ QemuCamp_RV64OS_GPGPU/
 │   ├── SHA256SUMS                   # 不可变模型资产校验
 │   └── README.md                    # 模型准备说明
 │
-└── docs/                            # P00～P21 设计、移植、验证与复现文档
+└── docs/                            # P00～P22 设计、移植、验证与复现文档
 ```
 
 ## 3. 已实现功能
@@ -144,11 +149,11 @@ QemuCamp_RV64OS_GPGPU/
 - 支持最大 16 MiB 单次 DMA、seqno fence、完成状态和错误状态回传。
 - 支持 hang 检测、watchdog、reset generation；reset 后旧 fence 会明确失败，
   不会被新一代提交误判为完成。
-- ABI v3统一使用32位GPU VA；L1/L2各256项、页大小64 KiB。所有RV32取指、
+- ABI v4统一使用32位GPU VA；L1/L2各256项、页大小64 KiB。所有RV32取指、
   load/store和浮点访存都经过页表，16项全相联TLB使用
   `context_id + generation + VPN`标签并检查R/W/X权限。
-- BAR0提供context root/generation/control/invalidate及fault
-  address/context/access寄存器；hit、miss、page walk和VM fault均有64位计数器。
+- BAR0提供context root/generation/control、context/range invalidate及fault
+  address/context/access寄存器；hit、miss、page walk、两类TLB失效和VM fault均有64位计数器。
 - PLIC 中断路径覆盖 claim、ACK、complete，并统计伪中断。
 - RV32 执行核心支持 RV32I、M、F 指令子集、线程/线程束 ID、active mask、
   分歧汇合、共享 barrier 和显存访问。
@@ -170,8 +175,14 @@ QemuCamp_RV64OS_GPGPU/
   显存分配回收、H2D/D2H、默认及显式 stream、event record/query/synchronize。
 - KMD建立`context_id=0`的4 GiB identity页表，Qwen和内核自测虽保留原地址
   数值但不再绕过MMU；UMD使用`context_id=1..8`独立root和从`0x40000000`
-  开始的GVA。map采用“预分配/冲突检查→发布PTE→generation+TLB失效”，
-  unmap在失效完成后才回收物理页。
+  开始的GPUVA空间。
+- GPUVA manager使用每context 256节点区间treap，支持first-fit空洞复用、固定地址、
+  VMA split/merge、部分unmap和R/W/X protect；VA reservation与物理BO独立创建和销毁。
+- 异步VM_BIND每批最多32项、每context队列深度4，携带输入/输出timeline fence。
+  KMD先在shadow VMA树完成全批校验和L2预分配，等待执行依赖后一次发布PTE、一次
+  范围TLB失效，最后signal输出fence；校验/分配失败不修改已发布页表。
+- GPUVM、VRAM页表/BO allocator和selector式VM MMIO均由IRQ-safe spinlock保护；
+  context销毁回收全部BO、L2和root页表页。
 - UMD 不开放裸 BAR、裸 command 或任意 kernel 地址；KMD 验证任务所有权，
   逐 Sv39 页安全复制用户请求，只允许登记的内置 RV32 kernel。
 - 异步 ring 在设备 BUSY 时仍可继续排队，只以 ring 空闲槽位限制提交。
@@ -223,8 +234,10 @@ SiLU和逐元素乘放入同一设备命令，避免中间张量反复落入显�
 ### 3.7 可观测性与验证
 
 - 17 项设备 QTests：BAR、MMIO、ring、DMA、RV32 执行、异常、reset 和计数器。
-- 9项KMD/ABI QTests：共享ABI、提交流程、fence、RAS、性能计数器，以及
-  context隔离、stale TLB、generation失效和只读page fault。
+- 10项KMD/ABI QTests：共享ABI、提交流程、fence、RAS、性能计数器，以及
+  context隔离、stale TLB、只读page fault和精确range invalidate。
+- 启动期执行10万次确定性GPUVA reserve/map/protect/unmap/split/merge随机门禁；
+  UMD覆盖重叠/越界、原子回滚、旧handle、bind/submit依赖和context销毁零泄漏。
 - guest 自检输出设备发现、模型 token、性能计数器、内存分类和故障统计。
 - 运行门禁同时检查模型资产哈希、QEMU/timeros 构建、测试数量、oracle token、
   challenge 真实解码、GPU fault、swap 和 scheduler IRQ wake。
@@ -274,9 +287,12 @@ TIMEROS_OUTPUT_TEXT=你好！有什么可以帮助你的吗？
 TIMEROS_CHALLENGE_TEXT=...
 RVOSGPGPU_MEMORY guest=1G fast_threads=8 peak_kib=... anon_kib=... file_kib=... swap_kib=0
 GPU VM SYSTEM PASS root=... contexts=9 page_kib=64
-GPU UMD PASS abi=3 vram=0000000100000000 stream=00000101 event_query=1 elements=32 value=32
-RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake umd=context-memory-stream-event spurious=0
-RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0
+GPUVA RANDOM PASS operations=100000 reserves=... releases=... splits=... merges=... nodes=1 reuse=0000000040000000
+GPU VM_BIND PASS batches=...5 publishes=...5 range_inv=...5 pt_pages=2 reuse=0000000040000000
+GPUVM DESTROY PASS context=1 pt_pages=0 bos=0 vmas=0
+GPU UMD PASS abi=4 vram=0000000100000000 stream=00000101 event_query=1 elements=32 value=32
+RVOSGPGPU_KMD_PASS ... gpuva=interval-tree vm_bind=atomic-range-invalidate ... spurious=0
+RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
 ```
 
 `TIMEROS_OUTPUT_TEXT` 是固定 oracle 回归；证明输出并非写死的关键是同时检查
@@ -287,11 +303,13 @@ RVOSGPGPU_RUN_PASS qtest=17/17 qwen_tokens=8 challenge=generated faults=0
 
 第一次复现建议从
 [P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)
-开始，再按其中阶段顺序阅读 P01～P21。各文档分别描述环境准备、QEMU 迁移、
+开始，再按其中阶段顺序阅读 P01～P22。各文档分别描述环境准备、QEMU 迁移、
 ABI、timeros KMD、RV32 算子、融合优化、Qwen 推理、测试和性能归因。
 
 GPU虚拟内存的ABI、两级页表、context-tagged TLB、map/unmap发布顺序和负向
 测试见[P21 GPU两级页表与Context-TLB复现](docs/移植-P21-GPU两级页表与Context-TLB复现.md)。
+GPUVA区间树、reservation/BO/VMA对象、异步VM_BIND、range invalidate、锁与资源
+回收见[P22 GPUVA与异步VM_BIND复现](docs/移植-P22-GPUVA与异步VM_BIND复现.md)。
 
 常用入口：
 
@@ -301,3 +319,5 @@ GPU虚拟内存的ABI、两级页表、context-tagged TLB、map/unmap发布顺�
 - [P15 GPGPU KMD 与算子优化](docs/移植-P15-GPGPU-KMD与算子优化.md)
 - [P16 KMD 与算子深度优化复现手册](docs/移植-P16-KMD与算子深度优化复现手册.md)
 - [P20 多问题真实性与吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)
+- [P21 GPU两级页表与Context-TLB复现](docs/移植-P21-GPU两级页表与Context-TLB复现.md)
+- [P22 GPUVA与异步VM_BIND复现](docs/移植-P22-GPUVA与异步VM_BIND复现.md)

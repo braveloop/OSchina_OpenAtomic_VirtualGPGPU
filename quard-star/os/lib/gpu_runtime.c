@@ -225,3 +225,125 @@ int tgpuEventSynchronize(TgpuContext context, TgpuEvent event)
 {
     return event_operation(TGPU_OP_EVENT_SYNCHRONIZE, context, event, 0);
 }
+
+int tgpuVaReserve(TgpuContext context, TgpuVaReservation *reservation,
+                  u64 *address, size_t size, size_t alignment, u32 flags)
+{
+    TgpuVaRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .flags = flags,
+        .size = size,
+        .alignment = alignment,
+        .address = address ? *address : 0,
+    };
+    int status;
+
+    if (!reservation || !address || !size) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_VA_RESERVE, &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *reservation = request.reservation;
+        *address = request.address;
+    }
+    return status;
+}
+
+int tgpuVaFree(TgpuContext context, TgpuVaReservation reservation)
+{
+    TgpuVaRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .reservation = reservation,
+    };
+
+    return call_gpu(TGPU_OP_VA_FREE, &request, sizeof(request));
+}
+
+int tgpuMemCreate(TgpuContext context, TgpuMemory *memory, size_t size)
+{
+    TgpuMemoryCreateRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .size = size,
+    };
+    int status;
+
+    if (!memory || !size) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_MEM_CREATE, &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *memory = request.memory;
+    }
+    return status;
+}
+
+int tgpuMemDestroy(TgpuContext context, TgpuMemory memory)
+{
+    TgpuMemoryCreateRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .memory = memory,
+    };
+
+    return call_gpu(TGPU_OP_MEM_DESTROY, &request, sizeof(request));
+}
+
+int tgpuVmBind(TgpuContext context, const TgpuVmBindOp *operations,
+               u32 operation_count, u32 flags, TgpuVmFence input_fence,
+               TgpuVmFence *output_fence)
+{
+    TgpuVmBindRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .operation_count = operation_count,
+        .flags = flags,
+        .operations = (u64)operations,
+        .input_fence = input_fence,
+    };
+    int status;
+
+    if (!operations || !operation_count || !output_fence) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_VM_BIND, &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *output_fence = request.output_fence;
+    }
+    return status;
+}
+
+static int vm_fence_operation(TgpuOperation operation, TgpuContext context,
+                              TgpuVmFence fence)
+{
+    TgpuVmFenceRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .fence = fence,
+    };
+
+    return call_gpu(operation, &request, sizeof(request));
+}
+
+int tgpuVmBindQuery(TgpuContext context, TgpuVmFence fence)
+{
+    return vm_fence_operation(TGPU_OP_VM_BIND_QUERY, context, fence);
+}
+
+int tgpuVmBindWait(TgpuContext context, TgpuVmFence fence)
+{
+    return vm_fence_operation(TGPU_OP_VM_BIND_WAIT, context, fence);
+}
+
+int tgpuVmGetStats(TgpuContext context, TgpuVmStats *stats)
+{
+    if (!stats) {
+        return TGPU_ERROR_INVALID;
+    }
+    memset(stats, 0, sizeof(*stats));
+    stats->version = TGPU_UAPI_VERSION;
+    stats->context = context;
+    return call_gpu(TGPU_OP_VM_STATS, stats, sizeof(*stats));
+}

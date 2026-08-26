@@ -57,6 +57,7 @@ SRCS_C = \
 	stack.c \
 	address.c \
 	task.c \
+	spinlock.c \
 	assert.c \
 	vsprintf.c \
 	printf.c \
@@ -65,6 +66,7 @@ SRCS_C = \
 	pci_enumerate.c \
 	plic.c \
 	gpu_vm.c \
+	gpuva.c \
 	gpu_selftest.c \
 	gpgpu_runtime.c \
 	gpgpu_umd.c \

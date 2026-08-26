@@ -11,6 +11,172 @@ typedef struct {
     u32 c;
 } VecAddArgs;
 
+static int run_vm_bind_test(TgpuContext context)
+{
+    const u64 page = 64ULL * 1024;
+    TgpuVaReservation reservation, overlap, reused;
+    TgpuMemory memory;
+    TgpuVmFence fence1, fence2, fence3, fence4, fence5;
+    TgpuVmStats stats;
+    TgpuVmBindOp operations[2];
+    const u32 grid[3] = { 1, 1, 1 };
+    const u32 block[3] = { 1, 1, 1 };
+    u64 address = 0;
+    u64 fixed;
+
+    if (tgpuVaReserve(context, &reservation, &address, 4 * page, page, 0) !=
+            TGPU_SUCCESS ||
+        tgpuMemCreate(context, &memory, 4 * page) != TGPU_SUCCESS) {
+        return -10;
+    }
+    fixed = address;
+    if (tgpuVaReserve(context, &overlap, &fixed, page, page,
+                      TGPU_VA_FIXED) != TGPU_ERROR_BUSY) {
+        return -11;
+    }
+    fixed = page;
+    if (tgpuVaReserve(context, &overlap, &fixed, page, page,
+                      TGPU_VA_FIXED) != TGPU_ERROR_INVALID) {
+        return -19;
+    }
+
+    memset(operations, 0, sizeof(operations));
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_MAP,
+        .memory = memory,
+        .permissions = TGPU_VM_READ | TGPU_VM_WRITE,
+        .va = address,
+        .size = 4 * page,
+    };
+    operations[1] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_PROTECT,
+        .permissions = TGPU_VM_READ,
+        .va = address + page,
+        .size = 2 * page,
+    };
+    if (tgpuVmBind(context, operations, 2, TGPU_VM_BIND_ASYNC, 0,
+                   &fence1) != TGPU_SUCCESS ||
+        tgpuVmBindWait(context, fence1) != TGPU_SUCCESS ||
+        tgpuVmGetStats(context, &stats) != TGPU_SUCCESS ||
+        stats.vma_count != 3 || stats.bo_count != 1 ||
+        stats.page_table_publishes != 1 || stats.range_invalidates != 1) {
+        return -12;
+    }
+
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_MAP,
+        .memory = memory,
+        .permissions = TGPU_VM_READ,
+        .va = address + 4 * page,
+        .size = page,
+    };
+    if (tgpuVmBind(context, operations, 1, TGPU_VM_BIND_ASYNC, fence1,
+                   &fence2) != TGPU_ERROR_INVALID ||
+        tgpuVmGetStats(context, &stats) != TGPU_SUCCESS ||
+        stats.bind_submitted != 1 || stats.page_table_publishes != 1 ||
+        stats.range_invalidates != 1) {
+        return -20;
+    }
+
+    /* Operation 2 conflicts.  Operation 1 only mutates the shadow tree, so
+     * rejection must leave both metadata and PTE publication counters intact. */
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_PROTECT,
+        .permissions = TGPU_VM_READ,
+        .va = address,
+        .size = page,
+    };
+    operations[1] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_MAP,
+        .memory = memory,
+        .permissions = TGPU_VM_READ,
+        .va = address,
+        .size = page,
+    };
+    if (tgpuVmBind(context, operations, 2, TGPU_VM_BIND_ASYNC, fence1,
+                   &fence2) != TGPU_ERROR_BUSY ||
+        tgpuVmGetStats(context, &stats) != TGPU_SUCCESS ||
+        stats.bind_submitted != 1 || stats.page_table_publishes != 1) {
+        return -13;
+    }
+
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_UNMAP,
+        .va = address + page,
+        .size = 2 * page,
+    };
+    if (tgpuVmBind(context, operations, 1, TGPU_VM_BIND_ASYNC, fence1,
+                   &fence2) != TGPU_SUCCESS ||
+        tgpuVmBindWait(context, fence2) != TGPU_SUCCESS ||
+        tgpuMemDestroy(context, memory) != TGPU_ERROR_BUSY) {
+        return -14;
+    }
+
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_MAP,
+        .memory = memory,
+        .permissions = TGPU_VM_READ | TGPU_VM_WRITE,
+        .va = address + page,
+        .size = 2 * page,
+        .memory_offset = page,
+    };
+    if (tgpuVmBind(context, operations, 1, TGPU_VM_BIND_ASYNC, fence2,
+                   &fence3) != TGPU_SUCCESS ||
+        tgpuVmBindWait(context, fence3) != TGPU_SUCCESS ||
+        tgpuVmGetStats(context, &stats) != TGPU_SUCCESS ||
+        stats.vma_count != 1) {
+        return -15;
+    }
+
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_PROTECT,
+        .permissions = TGPU_VM_READ,
+        .va = address + 2 * page,
+        .size = page,
+    };
+    if (tgpuVmBind(context, operations, 1, TGPU_VM_BIND_ASYNC, fence3,
+                   &fence4) != TGPU_SUCCESS ||
+        /* The launch UAPI has no input-fence field.  It must therefore
+         * reject execution until userspace explicitly consumes fence4. */
+        tgpuLaunchKernel(context, TGPU_STREAM_DEFAULT,
+                         GPU_KERNEL_VEC_ADD, memory, 0,
+                         grid, block, 0) != TGPU_ERROR_NOT_READY ||
+        tgpuVmBindWait(context, fence4) != TGPU_SUCCESS) {
+        return -16;
+    }
+
+    operations[0] = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_UNMAP,
+        .va = address,
+        .size = 4 * page,
+    };
+    if (tgpuVmBind(context, operations, 1, TGPU_VM_BIND_ASYNC, fence4,
+                   &fence5) != TGPU_SUCCESS ||
+        tgpuVmBindWait(context, fence5) != TGPU_SUCCESS ||
+        tgpuMemDestroy(context, memory) != TGPU_SUCCESS ||
+        tgpuMemDestroy(context, memory) != TGPU_ERROR_INVALID ||
+        tgpuVaFree(context, reservation) != TGPU_SUCCESS ||
+        tgpuVaFree(context, reservation) != TGPU_ERROR_INVALID) {
+        return -17;
+    }
+
+    fixed = address;
+    if (tgpuVaReserve(context, &reused, &fixed, page, page,
+                      TGPU_VA_FIXED) != TGPU_SUCCESS || fixed != address ||
+        tgpuVaFree(context, reused) != TGPU_SUCCESS ||
+        tgpuVmGetStats(context, &stats) != TGPU_SUCCESS ||
+        stats.vma_count || stats.bo_count || stats.pending_binds ||
+        stats.bind_submitted != 5 || stats.bind_completed != 5 ||
+        stats.page_table_publishes != 5 || stats.range_invalidates != 5) {
+        return -18;
+    }
+    printf("GPU VM_BIND PASS batches=%lx publishes=%lx range_inv=%lx "
+           "pt_pages=%d reuse=%lx\n", stats.bind_completed,
+           stats.page_table_publishes, stats.range_invalidates,
+           stats.page_table_pages, address);
+    return 0;
+}
+
 static int run_umd_test(void)
 {
     TgpuDeviceProperties properties;
@@ -39,7 +205,11 @@ static int run_umd_test(void)
         tgpuGetDeviceProperties(&properties) != TGPU_SUCCESS ||
         properties.abi_version == 0 ||
         !properties.async_engine ||
-        tgpuContextCreate(&context) != TGPU_SUCCESS ||
+        !(properties.capabilities & TGPU_CAP_ASYNC_VM_BIND) ||
+        tgpuContextCreate(&context) != TGPU_SUCCESS) {
+        return -1;
+    }
+    if (run_vm_bind_test(context) != 0 ||
         tgpuStreamCreate(context, &stream) != TGPU_SUCCESS ||
         tgpuEventCreate(context, &event) != TGPU_SUCCESS ||
         tgpuMalloc(context, &a_memory, &a_pointer, sizeof(a)) !=

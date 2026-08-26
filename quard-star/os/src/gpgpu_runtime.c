@@ -5,6 +5,7 @@
 #include <timeros/gpgpu.h>
 #include <timeros/vram.h>
 #include <timeros/plic.h>
+#include <timeros/spinlock.h>
 
 #define GPU_MAX_WAITERS 8U
 
@@ -60,15 +61,19 @@ static u64 system_vm_root = VRAM_ALLOC_FAIL;
 static u32 system_vm_generation = 1;
 static u64 system_l2[GPGPU_VM_TABLE_ENTRIES]
     __attribute__((aligned(16)));
+static TimerSpinLock vm_mmio_lock = TIMER_SPINLOCK_INITIALIZER;
 
 int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
                            bool enable)
 {
+    reg_t flags;
+
     if (context_id >= GPGPU_VM_MAX_CONTEXTS || !generation ||
         (root & (GPGPU_VM_TABLE_ALIGN - 1)) || root >= vram_size ||
         sizeof(u64) * GPGPU_VM_TABLE_ENTRIES > vram_size - root) {
         return -1;
     }
+    flags = spin_lock_irqsave(&vm_mmio_lock);
     mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
     mmio_write32(control_base + GPGPU_REG_VM_ROOT_LO, (u32)root);
     mmio_write32(control_base + GPGPU_REG_VM_ROOT_HI, (u32)(root >> 32));
@@ -78,18 +83,46 @@ int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
     mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE,
                  GPGPU_VM_INVALIDATE_CONTEXT);
     mmio_mb();
+    spin_unlock_irqrestore(&vm_mmio_lock, flags);
     return 0;
 }
 
 void gpu_vm_context_invalidate(u32 context_id)
 {
+    reg_t flags;
+
     if (context_id >= GPGPU_VM_MAX_CONTEXTS) {
         return;
     }
+    flags = spin_lock_irqsave(&vm_mmio_lock);
     mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
     mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE,
                  GPGPU_VM_INVALIDATE_CONTEXT);
     mmio_mb();
+    spin_unlock_irqrestore(&vm_mmio_lock, flags);
+}
+
+int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count)
+{
+    reg_t flags;
+
+    if (context_id >= GPGPU_VM_MAX_CONTEXTS || !page_count ||
+        va_start >= (1ULL << 32) || (va_start & GPGPU_VM_PAGE_MASK) ||
+        (u64)page_count > ((1ULL << 32) - va_start) /
+                          GPGPU_VM_PAGE_SIZE) {
+        return -1;
+    }
+    flags = spin_lock_irqsave(&vm_mmio_lock);
+    mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
+    mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE_START,
+                 (u32)va_start);
+    mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE_PAGES, page_count);
+    mmio_release();
+    mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE,
+                 GPGPU_VM_INVALIDATE_RANGE);
+    mmio_mb();
+    spin_unlock_irqrestore(&vm_mmio_lock, flags);
+    return 0;
 }
 
 int gpu_vm_system_init(void)
@@ -370,6 +403,7 @@ void gpu_handle_timer_tick(void)
             task_wake(task);
         }
     }
+    gpu_umd_progress();
 }
 
 static void check_window(u64 offset, size_t size)
@@ -813,6 +847,9 @@ void gpu_dump_stats(void)
            read_seqno(GPGPU_REG_PERF_TLB_MISS_LO),
            read_seqno(GPGPU_REG_PERF_PAGE_WALK_LO),
            read_seqno(GPGPU_REG_PERF_VM_FAULT_LO));
+    printk("GPU VM PERF ctx_inv=%lx range_inv=%lx\n",
+           read_seqno(GPGPU_REG_PERF_TLB_CTX_INV_LO),
+           read_seqno(GPGPU_REG_PERF_TLB_RANGE_INV_LO));
 }
 
 void gpu_inject_hang_next(void)

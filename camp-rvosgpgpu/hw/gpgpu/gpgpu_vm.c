@@ -38,6 +38,24 @@ void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id)
             s->tlb[i].valid = false;
         }
     }
+    s->perf.tlb_context_invalidates++;
+}
+
+void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
+                               uint32_t va_start, uint32_t page_count)
+{
+    uint32_t first_vpn = va_start >> GPGPU_VM_PAGE_SHIFT;
+    uint32_t last_vpn = first_vpn + page_count;
+
+    for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
+        GPGPUTLBEntry *entry = &s->tlb[i];
+
+        if (entry->valid && entry->context_id == context_id &&
+            entry->vpn >= first_vpn && entry->vpn < last_vpn) {
+            entry->valid = false;
+        }
+    }
+    s->perf.tlb_range_invalidates++;
 }
 
 static bool read_pte(GPGPUState *s, uint64_t address, uint64_t *pte)

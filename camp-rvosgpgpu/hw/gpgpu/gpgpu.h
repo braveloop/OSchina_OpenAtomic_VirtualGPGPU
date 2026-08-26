@@ -274,6 +274,8 @@ typedef struct GPGPUPerfState {
     uint64_t tlb_misses;
     uint64_t page_walks;
     uint64_t vm_faults;
+    uint64_t tlb_context_invalidates;
+    uint64_t tlb_range_invalidates;
 } GPGPUPerfState;
 
 /*
@@ -375,6 +377,8 @@ struct GPGPUState {
     uint64_t vm_fault_addr;
     uint32_t vm_fault_context;
     uint32_t vm_fault_access;
+    uint32_t vm_invalidate_start;
+    uint32_t vm_invalidate_pages;
     uint64_t tlb_clock;
 
     /*-- SIMT 执行上下文 (CTRL 设备) --*/
@@ -391,5 +395,7 @@ bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
 void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
                     uint32_t access);
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id);
+void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
+                               uint32_t va_start, uint32_t page_count);
 
 #endif /* HW_GPGPU_H */

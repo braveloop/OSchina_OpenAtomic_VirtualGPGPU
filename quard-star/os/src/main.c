@@ -55,6 +55,7 @@ void os_main()
       panic("gpu system VM init failed");
    }
    vram_selftest();
+   gpuva_selftest();
    gpu_kernel_table_selftest();
    test_vec_add();
    test_float_ops();

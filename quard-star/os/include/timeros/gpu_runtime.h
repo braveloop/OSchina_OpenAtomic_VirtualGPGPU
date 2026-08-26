@@ -27,5 +27,16 @@ int tgpuEventRecord(TgpuContext context, TgpuEvent event,
                     TgpuStream stream);
 int tgpuEventQuery(TgpuContext context, TgpuEvent event);
 int tgpuEventSynchronize(TgpuContext context, TgpuEvent event);
+int tgpuVaReserve(TgpuContext context, TgpuVaReservation *reservation,
+                  u64 *address, size_t size, size_t alignment, u32 flags);
+int tgpuVaFree(TgpuContext context, TgpuVaReservation reservation);
+int tgpuMemCreate(TgpuContext context, TgpuMemory *memory, size_t size);
+int tgpuMemDestroy(TgpuContext context, TgpuMemory memory);
+int tgpuVmBind(TgpuContext context, const TgpuVmBindOp *operations,
+               u32 operation_count, u32 flags, TgpuVmFence input_fence,
+               TgpuVmFence *output_fence);
+int tgpuVmBindQuery(TgpuContext context, TgpuVmFence fence);
+int tgpuVmBindWait(TgpuContext context, TgpuVmFence fence);
+int tgpuVmGetStats(TgpuContext context, TgpuVmStats *stats);
 
 #endif

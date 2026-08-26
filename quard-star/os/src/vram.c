@@ -1,5 +1,6 @@
 #include <timeros/os.h>
 #include <timeros/vram.h>
+#include <timeros/spinlock.h>
 
 typedef struct {
     u64 next;
@@ -9,15 +10,21 @@ typedef struct {
 static VramArena control_arena;
 static VramArena device_arena;
 
-#define VRAM_FREE_EXTENTS 64
+#define VRAM_FREE_EXTENTS 512
+#define VRAM_CTRL_FREE_EXTENTS 4096
 typedef struct {
     u64 offset;
     u64 size;
 } VramExtent;
 
 static VramExtent free_extents[VRAM_FREE_EXTENTS];
+static VramExtent control_free_extents[VRAM_CTRL_FREE_EXTENTS];
 static u32 free_extent_count;
+static u32 control_free_extent_count;
 static u64 device_start;
+static u64 device_live_bytes;
+static u64 control_live_bytes;
+static TimerSpinLock vram_lock = TIMER_SPINLOCK_INITIALIZER;
 
 static u64 align_up_u64(u64 value, u64 alignment)
 {
@@ -44,6 +51,81 @@ static u64 arena_alloc(VramArena *arena, u64 size, u64 alignment)
     return offset;
 }
 
+static u64 extent_alloc(VramExtent *extents, u32 *count, u32 limit,
+                        u64 size, u64 alignment)
+{
+    for (u32 index = 0; index < *count; index++) {
+        u64 start = align_up_u64(extents[index].offset, alignment);
+        u64 prefix;
+        u64 suffix;
+
+        if (start == VRAM_ALLOC_FAIL || start < extents[index].offset) {
+            continue;
+        }
+        prefix = start - extents[index].offset;
+        if (prefix > extents[index].size ||
+            size > extents[index].size - prefix) {
+            continue;
+        }
+        suffix = extents[index].size - prefix - size;
+        if (prefix && suffix) {
+            if (*count == limit) {
+                continue;
+            }
+            extents[*count] = (VramExtent) {
+                .offset = start + size,
+                .size = suffix,
+            };
+            (*count)++;
+            extents[index].size = prefix;
+        } else if (prefix) {
+            extents[index].size = prefix;
+        } else if (suffix) {
+            extents[index].offset = start + size;
+            extents[index].size = suffix;
+        } else {
+            extents[index] = extents[--(*count)];
+        }
+        return start;
+    }
+    return VRAM_ALLOC_FAIL;
+}
+
+static int extent_free(VramExtent *extents, u32 *count, u32 limit,
+                       u64 offset, u64 size)
+{
+    for (u32 index = 0; index < *count; index++) {
+        u64 begin = extents[index].offset;
+        u64 end = begin + extents[index].size;
+
+        if (offset < end && begin < offset + size) {
+            return -1;
+        }
+    }
+    if (*count == limit) {
+        return -1;
+    }
+    extents[(*count)++] = (VramExtent) { .offset = offset, .size = size };
+    for (u32 left = 0; left < *count; left++) {
+        for (u32 right = left + 1; right < *count; right++) {
+            u64 left_end = extents[left].offset + extents[left].size;
+            u64 right_end = extents[right].offset + extents[right].size;
+
+            if (left_end == extents[right].offset) {
+                extents[left].size += extents[right].size;
+            } else if (right_end == extents[left].offset) {
+                extents[left].offset = extents[right].offset;
+                extents[left].size += extents[right].size;
+            } else {
+                continue;
+            }
+            extents[right] = extents[--(*count)];
+            right = left;
+        }
+    }
+    return 0;
+}
+
 int vram_init(u64 vram_size, u64 zone_b_start)
 {
     zone_b_start = align_up_u64(zone_b_start, VRAM_DEV_ALIGN);
@@ -61,89 +143,114 @@ int vram_init(u64 vram_size, u64 zone_b_start)
     device_arena.end = vram_size;
     device_start = zone_b_start;
     free_extent_count = 0;
+    control_free_extent_count = 0;
+    device_live_bytes = 0;
+    control_live_bytes = 0;
     return 0;
 }
 
 u64 vram_alloc_ctrl(size_t size)
 {
-    return arena_alloc(&control_arena, size, 16);
+    return vram_alloc_ctrl_aligned(size, 16);
 }
 
 u64 vram_alloc_ctrl_aligned(size_t size, u64 alignment)
 {
-    return arena_alloc(&control_arena, size, alignment);
+    reg_t flags = spin_lock_irqsave(&vram_lock);
+    u64 offset = extent_alloc(control_free_extents,
+                              &control_free_extent_count,
+                              VRAM_CTRL_FREE_EXTENTS, size, alignment);
+
+    if (offset == VRAM_ALLOC_FAIL) {
+        offset = arena_alloc(&control_arena, size, alignment);
+    }
+    if (offset != VRAM_ALLOC_FAIL) {
+        control_live_bytes += size;
+    }
+    spin_unlock_irqrestore(&vram_lock, flags);
+    return offset;
+}
+
+int vram_free_ctrl(u64 offset, size_t size)
+{
+    reg_t flags = spin_lock_irqsave(&vram_lock);
+    int status;
+
+    if (!size || offset < 2ULL * 1024 * 1024 ||
+        offset > control_arena.next || size > control_arena.next - offset ||
+        size > control_live_bytes) {
+        spin_unlock_irqrestore(&vram_lock, flags);
+        return -1;
+    }
+    status = extent_free(control_free_extents, &control_free_extent_count,
+                         VRAM_CTRL_FREE_EXTENTS, offset, size);
+    if (!status) {
+        control_live_bytes -= size;
+    }
+    spin_unlock_irqrestore(&vram_lock, flags);
+    return status;
 }
 
 u64 vram_alloc(size_t size)
 {
     u64 rounded = align_up_u64(size, VRAM_DEV_ALIGN);
+    reg_t flags;
+    u64 offset;
 
     if (rounded == VRAM_ALLOC_FAIL) {
         return VRAM_ALLOC_FAIL;
     }
-    for (u32 index = 0; index < free_extent_count; index++) {
-        if (free_extents[index].size >= rounded) {
-            u64 offset = free_extents[index].offset;
-
-            free_extents[index].offset += rounded;
-            free_extents[index].size -= rounded;
-            if (!free_extents[index].size) {
-                free_extents[index] =
-                    free_extents[--free_extent_count];
-            }
-            return offset;
-        }
+    flags = spin_lock_irqsave(&vram_lock);
+    offset = extent_alloc(free_extents, &free_extent_count,
+                          VRAM_FREE_EXTENTS, rounded, VRAM_DEV_ALIGN);
+    if (offset == VRAM_ALLOC_FAIL) {
+        offset = arena_alloc(&device_arena, rounded, VRAM_DEV_ALIGN);
     }
-    return arena_alloc(&device_arena, rounded, VRAM_DEV_ALIGN);
+    if (offset != VRAM_ALLOC_FAIL) {
+        device_live_bytes += rounded;
+    }
+    spin_unlock_irqrestore(&vram_lock, flags);
+    return offset;
 }
 
 int vram_free(u64 offset, size_t size)
 {
     u64 rounded = align_up_u64(size, VRAM_DEV_ALIGN);
+    reg_t flags = spin_lock_irqsave(&vram_lock);
+    int status;
 
     if ((offset & (VRAM_DEV_ALIGN - 1)) || !size ||
         rounded == VRAM_ALLOC_FAIL || offset < device_start ||
-        offset > device_arena.next || rounded > device_arena.next - offset) {
+        offset > device_arena.next || rounded > device_arena.next - offset ||
+        rounded > device_live_bytes) {
+        spin_unlock_irqrestore(&vram_lock, flags);
         return -1;
     }
-    for (u32 index = 0; index < free_extent_count; index++) {
-        u64 begin = free_extents[index].offset;
-        u64 end = begin + free_extents[index].size;
-
-        if (offset < end && begin < offset + rounded) {
-            return -1;
-        }
+    status = extent_free(free_extents, &free_extent_count,
+                         VRAM_FREE_EXTENTS, offset, rounded);
+    if (!status) {
+        device_live_bytes -= rounded;
     }
-    if (free_extent_count == VRAM_FREE_EXTENTS) {
-        return -1;
-    }
-    free_extents[free_extent_count++] = (VramExtent) {
-        .offset = offset,
-        .size = rounded,
-    };
+    spin_unlock_irqrestore(&vram_lock, flags);
+    return status;
+}
 
-    /* The table is intentionally small; repeated merging keeps metadata
-     * bounded and makes cudaFree-like reuse deterministic. */
-    for (u32 left = 0; left < free_extent_count; left++) {
-        for (u32 right = left + 1; right < free_extent_count; right++) {
-            u64 left_end = free_extents[left].offset +
-                           free_extents[left].size;
-            u64 right_end = free_extents[right].offset +
-                            free_extents[right].size;
+u64 vram_device_live_bytes(void)
+{
+    reg_t flags = spin_lock_irqsave(&vram_lock);
+    u64 value = device_live_bytes;
 
-            if (left_end == free_extents[right].offset) {
-                free_extents[left].size += free_extents[right].size;
-            } else if (right_end == free_extents[left].offset) {
-                free_extents[left].offset = free_extents[right].offset;
-                free_extents[left].size += free_extents[right].size;
-            } else {
-                continue;
-            }
-            free_extents[right] = free_extents[--free_extent_count];
-            right = left;
-        }
-    }
-    return 0;
+    spin_unlock_irqrestore(&vram_lock, flags);
+    return value;
+}
+
+u64 vram_control_live_bytes(void)
+{
+    reg_t flags = spin_lock_irqsave(&vram_lock);
+    u64 value = control_live_bytes;
+
+    spin_unlock_irqrestore(&vram_lock, flags);
+    return value;
 }
 
 void vram_selftest(void)

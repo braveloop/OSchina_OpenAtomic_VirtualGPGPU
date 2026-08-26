@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          1U
+#define TGPU_UAPI_VERSION          2U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -25,6 +25,8 @@ typedef u32 TgpuContext;
 typedef u32 TgpuMemory;
 typedef u32 TgpuStream;
 typedef u32 TgpuEvent;
+typedef u32 TgpuVaReservation;
+typedef u64 TgpuVmFence;
 
 typedef enum {
     TGPU_OP_DEVICE_GET = 0,
@@ -43,7 +45,34 @@ typedef enum {
     TGPU_OP_EVENT_RECORD,
     TGPU_OP_EVENT_QUERY,
     TGPU_OP_EVENT_SYNCHRONIZE,
+    TGPU_OP_VA_RESERVE,
+    TGPU_OP_VA_FREE,
+    TGPU_OP_MEM_CREATE,
+    TGPU_OP_MEM_DESTROY,
+    TGPU_OP_VM_BIND,
+    TGPU_OP_VM_BIND_QUERY,
+    TGPU_OP_VM_BIND_WAIT,
+    TGPU_OP_VM_STATS,
 } TgpuOperation;
+
+#define TGPU_CAP_GPUVA             (1U << 0)
+#define TGPU_CAP_ASYNC_VM_BIND     (1U << 1)
+#define TGPU_CAP_RANGE_TLB_INV     (1U << 2)
+#define TGPU_CAP_VM_PROTECT        (1U << 3)
+#define TGPU_VA_FIXED              (1U << 0)
+#define TGPU_VM_BIND_ASYNC         (1U << 0)
+#define TGPU_VM_READ               (1U << 0)
+#define TGPU_VM_WRITE              (1U << 1)
+#define TGPU_VM_EXEC               (1U << 2)
+#define TGPU_VM_PERMISSION_MASK    (TGPU_VM_READ | TGPU_VM_WRITE | \
+                                    TGPU_VM_EXEC)
+#define TGPU_VM_BIND_MAX_OPS       32U
+
+typedef enum {
+    TGPU_VM_BIND_MAP = 1,
+    TGPU_VM_BIND_UNMAP,
+    TGPU_VM_BIND_PROTECT,
+} TgpuVmBindOpcode;
 
 typedef enum {
     TGPU_MEMCPY_HOST_TO_DEVICE = 1,
@@ -59,7 +88,11 @@ typedef struct {
     u32 max_shared_memory;
     u32 ring_entries;
     u32 async_engine;
-    u32 reserved[5];
+    u32 vm_bind_max_ops;
+    u32 gpu_page_size;
+    u32 gpu_va_bits;
+    u32 capabilities;
+    u32 reserved;
 } TgpuDeviceProperties;
 
 typedef struct {
@@ -112,6 +145,64 @@ typedef struct {
     TgpuStream stream;
 } TgpuEventRequest;
 
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuVaReservation reservation;
+    u32 flags;
+    u64 size;
+    u64 alignment;
+    u64 address;
+} TgpuVaRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuMemory memory;
+    u32 flags;
+    u64 size;
+} TgpuMemoryCreateRequest;
+
+typedef struct {
+    u32 opcode;
+    u32 flags;
+    TgpuMemory memory;
+    u32 permissions;
+    u64 va;
+    u64 size;
+    u64 memory_offset;
+} TgpuVmBindOp;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 operation_count;
+    u32 flags;
+    u64 operations;
+    TgpuVmFence input_fence;
+    TgpuVmFence output_fence;
+} TgpuVmBindRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuVmFence fence;
+} TgpuVmFenceRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 vma_count;
+    u32 bo_count;
+    u32 page_table_pages;
+    u32 pending_binds;
+    u64 bind_submitted;
+    u64 bind_completed;
+    u64 page_table_publishes;
+    u64 range_invalidates;
+    u64 reserved;
+} TgpuVmStats;
+
 _Static_assert(sizeof(TgpuDeviceProperties) == 56,
                "TgpuDeviceProperties UAPI size changed");
 _Static_assert(sizeof(TgpuContextRequest) == 8,
@@ -126,5 +217,17 @@ _Static_assert(sizeof(TgpuLaunchRequest) == 56,
                "TgpuLaunchRequest UAPI size changed");
 _Static_assert(sizeof(TgpuEventRequest) == 16,
                "TgpuEventRequest UAPI size changed");
+_Static_assert(sizeof(TgpuVaRequest) == 40,
+               "TgpuVaRequest UAPI size changed");
+_Static_assert(sizeof(TgpuMemoryCreateRequest) == 24,
+               "TgpuMemoryCreateRequest UAPI size changed");
+_Static_assert(sizeof(TgpuVmBindOp) == 40,
+               "TgpuVmBindOp UAPI size changed");
+_Static_assert(sizeof(TgpuVmBindRequest) == 40,
+               "TgpuVmBindRequest UAPI size changed");
+_Static_assert(sizeof(TgpuVmFenceRequest) == 16,
+               "TgpuVmFenceRequest UAPI size changed");
+_Static_assert(sizeof(TgpuVmStats) == 64,
+               "TgpuVmStats UAPI size changed");
 
 #endif

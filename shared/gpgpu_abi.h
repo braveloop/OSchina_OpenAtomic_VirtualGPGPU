@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           3U
+#define GPGPU_ABI_VERSION           4U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -98,6 +98,10 @@
 #define GPGPU_REG_PERF_PAGE_WALK_HI      0x0668
 #define GPGPU_REG_PERF_VM_FAULT_LO       0x066c
 #define GPGPU_REG_PERF_VM_FAULT_HI       0x0670
+#define GPGPU_REG_PERF_TLB_CTX_INV_LO    0x0674
+#define GPGPU_REG_PERF_TLB_CTX_INV_HI    0x0678
+#define GPGPU_REG_PERF_TLB_RANGE_INV_LO  0x067c
+#define GPGPU_REG_PERF_TLB_RANGE_INV_HI  0x0680
 
 /* GPU VM context programming window.  CONTEXT_SELECT chooses one of the
  * hardware slots before ROOT/GENERATION/CONTROL are accessed. */
@@ -111,6 +115,8 @@
 #define GPGPU_REG_VM_FAULT_ADDR_HI       0x071c
 #define GPGPU_REG_VM_FAULT_CONTEXT       0x0720
 #define GPGPU_REG_VM_FAULT_ACCESS        0x0724
+#define GPGPU_REG_VM_INVALIDATE_START    0x0728
+#define GPGPU_REG_VM_INVALIDATE_PAGES    0x072c
 
 #define GPGPU_REG_THREAD_ID_X       0x1000
 #define GPGPU_REG_THREAD_ID_Y       0x1004
@@ -187,6 +193,7 @@
 #define GPGPU_VM_PTE_ADDR_MASK      (~0xfffULL)
 #define GPGPU_VM_CONTROL_ENABLE     (1U << 0)
 #define GPGPU_VM_INVALIDATE_CONTEXT (1U << 0)
+#define GPGPU_VM_INVALIDATE_RANGE   (1U << 1)
 #define GPGPU_VM_ACCESS_READ        GPGPU_VM_PTE_READ
 #define GPGPU_VM_ACCESS_WRITE       GPGPU_VM_PTE_WRITE
 #define GPGPU_VM_ACCESS_EXEC        GPGPU_VM_PTE_EXEC
