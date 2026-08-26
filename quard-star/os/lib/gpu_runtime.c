@@ -52,6 +52,17 @@ int tgpuContextDestroy(TgpuContext context)
     return call_gpu(TGPU_OP_CONTEXT_DESTROY, &request, sizeof(request));
 }
 
+int tgpuContextSynchronize(TgpuContext context)
+{
+    TgpuDeviceSynchronizeRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+    };
+
+    return call_gpu(TGPU_OP_DEVICE_SYNCHRONIZE,
+                    &request, sizeof(request));
+}
+
 int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
                u64 *device_ptr, size_t size)
 {

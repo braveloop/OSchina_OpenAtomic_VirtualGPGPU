@@ -649,6 +649,11 @@ int gpu_query_fence(GpuFence *fence)
     return 1;
 }
 
+u32 gpu_reset_generation(void)
+{
+    return mmio_read32(control_base + GPGPU_REG_RESET_GENERATION);
+}
+
 static int gpu_timeout_recover(u64 seqno)
 {
     printk("GPU wait timeout seq=%lx status=%x error=%x\n",

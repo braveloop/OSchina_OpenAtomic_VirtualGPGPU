@@ -13,6 +13,7 @@
 #define TGPU_MAX_STREAMS 8U
 #define TGPU_MAX_EVENTS 16U
 #define TGPU_VM_BIND_QUEUE_DEPTH 4U
+#define TGPU_DEVICE_SYNC_MAX_FENCES (TGPU_MAX_STREAMS + 1U)
 #define TGPU_HANDLE_INDEX_MASK 0xffU
 #define TGPU_DMA_BOUNCE_SIZE 4096U
 
@@ -84,9 +85,17 @@ typedef struct {
     bool kernel_mapped[GPU_KERNEL_COUNT];
 } TgpuKmdContext;
 
+typedef struct {
+    GpuFence fences[TGPU_DEVICE_SYNC_MAX_FENCES];
+    u32 fence_count;
+    TgpuVmFence vm_fence;
+    u32 reset_generation;
+} TgpuDeviceSyncSnapshot;
+
 typedef union {
     TgpuDeviceProperties properties;
     TgpuContextRequest context;
+    TgpuDeviceSynchronizeRequest device_sync;
     TgpuMemoryRequest memory;
     TgpuMemcpyRequest memcpy;
     TgpuStreamRequest stream;
@@ -108,6 +117,7 @@ static u64 zero_vm_table[GPGPU_VM_TABLE_ENTRIES]
 static TimerSpinLock contexts_lock = TIMER_SPINLOCK_INITIALIZER;
 
 static u32 next_generation(u32 generation);
+static int vm_fence_wait(TgpuKmdContext *context, TgpuVmFence fence);
 
 static u64 align_up_vm(u64 value)
 {
@@ -397,36 +407,121 @@ static TgpuKmdEvent *get_event(TgpuKmdContext *context, TgpuEvent handle)
 
 static int wait_optional_fence(GpuFence *fence)
 {
+    int status;
+
     if (!fence || !fence->seqno) {
         return TGPU_SUCCESS;
     }
-    return gpu_wait_fence(fence, TGPU_TIMEOUT_DEFAULT);
+    status = gpu_wait_fence(fence, TGPU_TIMEOUT_DEFAULT);
+    if (status == 0) {
+        return TGPU_SUCCESS;
+    }
+    if (status == -3) {
+        return TGPU_ERROR_TIMEOUT;
+    }
+    if (status == -4) {
+        return TGPU_ERROR_STALE;
+    }
+    return TGPU_ERROR_EXECUTION;
 }
 
 static int query_optional_fence(GpuFence *fence)
 {
+    int status;
+
     if (!fence || !fence->seqno) {
         return TGPU_SUCCESS;
     }
-    return gpu_query_fence(fence);
+    status = gpu_query_fence(fence);
+    if (status == 0) {
+        return TGPU_SUCCESS;
+    }
+    if (status == 1) {
+        return TGPU_ERROR_NOT_READY;
+    }
+    if (status == -4) {
+        return TGPU_ERROR_STALE;
+    }
+    return TGPU_ERROR_EXECUTION;
 }
 
-static int synchronize_context(TgpuKmdContext *context)
+static int device_sync_snapshot(TgpuKmdContext *context,
+                                TgpuDeviceSyncSnapshot *snapshot)
 {
-    int status = wait_optional_fence(&context->default_fence);
+    reg_t flags;
+
+    if (!context || !snapshot) {
+        return TGPU_ERROR_INVALID;
+    }
+    memset(snapshot, 0, sizeof(*snapshot));
+    flags = spin_lock_irqsave(&context->vm_lock);
+    if (!context->active || context->owner != task_current()) {
+        spin_unlock_irqrestore(&context->vm_lock, flags);
+        return TGPU_ERROR_INVALID;
+    }
+    snapshot->reset_generation = gpu_reset_generation();
+    if (context->default_fence.seqno) {
+        snapshot->fences[snapshot->fence_count++] =
+            context->default_fence;
+    }
+    for (u32 index = 0; index < TGPU_MAX_STREAMS; index++) {
+        if (context->streams[index].active &&
+            context->streams[index].fence.seqno) {
+            snapshot->fences[snapshot->fence_count++] =
+                context->streams[index].fence;
+        }
+    }
+    snapshot->vm_fence = context->bind_submitted;
+    spin_unlock_irqrestore(&context->vm_lock, flags);
+    return TGPU_SUCCESS;
+}
+
+static int wait_device_sync_snapshot(TgpuKmdContext *context,
+                                     TgpuDeviceSyncSnapshot *snapshot)
+{
+    int first_error = TGPU_SUCCESS;
+
+    for (u32 index = 0; index < snapshot->fence_count; index++) {
+        int status = wait_optional_fence(&snapshot->fences[index]);
+
+        if (first_error == TGPU_SUCCESS && status != TGPU_SUCCESS) {
+            first_error = status;
+        }
+    }
+    if (snapshot->vm_fence) {
+        int status = vm_fence_wait(context, snapshot->vm_fence);
+
+        if (first_error == TGPU_SUCCESS && status != TGPU_SUCCESS) {
+            first_error = status;
+        }
+    }
+    if (first_error == TGPU_SUCCESS &&
+        snapshot->reset_generation != gpu_reset_generation()) {
+        first_error = TGPU_ERROR_STALE;
+    }
+    return first_error;
+}
+
+static int synchronize_context_info(TgpuKmdContext *context,
+                                    TgpuDeviceSynchronizeRequest *request)
+{
+    TgpuDeviceSyncSnapshot snapshot;
+    int status = device_sync_snapshot(context, &snapshot);
 
     if (status != TGPU_SUCCESS) {
         return status;
     }
-    for (u32 index = 0; index < TGPU_MAX_STREAMS; index++) {
-        if (context->streams[index].active) {
-            status = wait_optional_fence(&context->streams[index].fence);
-            if (status != TGPU_SUCCESS) {
-                return status;
-            }
-        }
+    if (request) {
+        request->stream_fence_count = snapshot.fence_count;
+        request->reset_generation = snapshot.reset_generation;
+        request->vm_fence = snapshot.vm_fence;
     }
-    return TGPU_SUCCESS;
+    return wait_device_sync_snapshot(context, &snapshot);
+}
+
+static int synchronize_context(TgpuKmdContext *context)
+{
+    return synchronize_context_info(context, NULL);
 }
 
 static int reservation_create(TgpuKmdContext *context, u64 *address,
@@ -1194,10 +1289,12 @@ static int memory_copy(TgpuMemcpyRequest *request)
 static int stream_create(TgpuStreamRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
+    reg_t flags;
 
     if (!context) {
         return TGPU_ERROR_INVALID;
     }
+    flags = spin_lock_irqsave(&context->vm_lock);
     for (u32 index = 0; index < TGPU_MAX_STREAMS; index++) {
         TgpuKmdStream *stream = &context->streams[index];
 
@@ -1206,30 +1303,56 @@ static int stream_create(TgpuStreamRequest *request)
             memset(&stream->fence, 0, sizeof(stream->fence));
             stream->active = true;
             request->stream = make_handle(index, stream->generation);
+            spin_unlock_irqrestore(&context->vm_lock, flags);
             return TGPU_SUCCESS;
         }
     }
+    spin_unlock_irqrestore(&context->vm_lock, flags);
     return TGPU_ERROR_NO_MEMORY;
 }
 
 static int stream_destroy(TgpuStreamRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
-    GpuFence *fence = get_stream_fence(context, request->stream);
+    GpuFence snapshot;
     u32 index;
     u32 generation;
+    reg_t flags;
     int status;
 
-    if (!fence || request->stream == TGPU_STREAM_DEFAULT ||
+    if (!context || request->stream == TGPU_STREAM_DEFAULT ||
         decode_handle(request->stream, TGPU_MAX_STREAMS,
                       &index, &generation) != 0) {
         return TGPU_ERROR_INVALID;
     }
-    status = wait_optional_fence(fence);
-    if (status == TGPU_SUCCESS) {
-        context->streams[index].active = false;
+    for (;;) {
+        flags = spin_lock_irqsave(&context->vm_lock);
+        if (!context->streams[index].active ||
+            context->streams[index].generation != generation) {
+            spin_unlock_irqrestore(&context->vm_lock, flags);
+            return TGPU_ERROR_INVALID;
+        }
+        snapshot = context->streams[index].fence;
+        spin_unlock_irqrestore(&context->vm_lock, flags);
+        status = wait_optional_fence(&snapshot);
+        if (status != TGPU_SUCCESS) {
+            return status;
+        }
+        flags = spin_lock_irqsave(&context->vm_lock);
+        if (!context->streams[index].active ||
+            context->streams[index].generation != generation) {
+            spin_unlock_irqrestore(&context->vm_lock, flags);
+            return TGPU_ERROR_INVALID;
+        }
+        if (context->streams[index].fence.seqno == snapshot.seqno &&
+            context->streams[index].fence.generation ==
+                snapshot.generation) {
+            context->streams[index].active = false;
+            spin_unlock_irqrestore(&context->vm_lock, flags);
+            return TGPU_SUCCESS;
+        }
+        spin_unlock_irqrestore(&context->vm_lock, flags);
     }
-    return status;
 }
 
 static int kernel_offset(u32 kernel_id, u64 *offset)
@@ -1278,7 +1401,7 @@ static int kernel_launch(TgpuLaunchRequest *request)
     }
     flags = spin_lock_irqsave(&context->vm_lock);
     /* EXEC must explicitly depend on the VM_BIND output fence.  The compact
-     * timeros UAPI enforces this by rejecting submit while a bind is pending. */
+     * RVOS UAPI enforces this by rejecting submit while a bind is pending. */
     if (context->bind_count ||
         context->bind_acknowledged != context->bind_submitted) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
@@ -1407,6 +1530,8 @@ static size_t operation_size(u32 operation)
         return sizeof(TgpuVmFenceRequest);
     case TGPU_OP_VM_STATS:
         return sizeof(TgpuVmStats);
+    case TGPU_OP_DEVICE_SYNCHRONIZE:
+        return sizeof(TgpuDeviceSynchronizeRequest);
     default:
         return 0;
     }
@@ -1438,7 +1563,7 @@ int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
         request.properties.gpu_va_bits = 32;
         request.properties.capabilities = TGPU_CAP_GPUVA |
             TGPU_CAP_ASYNC_VM_BIND | TGPU_CAP_RANGE_TLB_INV |
-            TGPU_CAP_VM_PROTECT;
+            TGPU_CAP_VM_PROTECT | TGPU_CAP_DEVICE_SYNC;
         request.properties.reserved = 0;
         status = TGPU_SUCCESS;
         break;
@@ -1534,6 +1659,11 @@ int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
         break;
     case TGPU_OP_VM_STATS:
         status = vm_stats_request(&request.vm_stats);
+        break;
+    case TGPU_OP_DEVICE_SYNCHRONIZE:
+        status = synchronize_context_info(
+            get_context(request.device_sync.context),
+            &request.device_sync);
         break;
     default:
         status = TGPU_ERROR_INVALID;

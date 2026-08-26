@@ -131,6 +131,19 @@ until tr -d '\r' < "$SERIAL" |
     fi
     sleep 1
 done
+cuda_facade_deadline=$((SECONDS + 15))
+until tr -d '\r' < "$SERIAL" |
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=3 streams=2 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* grid=1x1x1 block=32x1x1 value=32$'; do
+    if grep -q '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
+        echo 'ERROR: tgpu CUDA-style facade test failed' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$cuda_facade_deadline" ]; then
+        echo 'ERROR: timed out waiting for tgpu CUDA-style facade gate' >&2
+        exit 1
+    fi
+    sleep 1
+done
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPUVA RANDOM PASS operations=100000 .*nodes=1 reuse=0*40000000$'
 tr -d '\r' < "$SERIAL" |

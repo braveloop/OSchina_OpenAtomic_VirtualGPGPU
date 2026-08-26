@@ -32,6 +32,7 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
                      GpuFence *fence);
 int gpu_wait_fence(GpuFence *fence, u64 timeout_spins);
 int gpu_query_fence(GpuFence *fence);
+u32 gpu_reset_generation(void);
 int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
                  bool to_vram, u64 timeout_spins);
 void gpu_handle_irq(void);

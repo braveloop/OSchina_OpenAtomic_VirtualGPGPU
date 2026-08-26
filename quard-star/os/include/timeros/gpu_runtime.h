@@ -7,6 +7,7 @@ int tgpuInit(void);
 int tgpuGetDeviceProperties(TgpuDeviceProperties *properties);
 int tgpuContextCreate(TgpuContext *context);
 int tgpuContextDestroy(TgpuContext context);
+int tgpuContextSynchronize(TgpuContext context);
 int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
                u64 *device_ptr, size_t size);
 int tgpuFree(TgpuContext context, TgpuMemory memory);

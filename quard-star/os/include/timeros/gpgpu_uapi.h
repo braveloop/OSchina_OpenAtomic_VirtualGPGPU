@@ -4,12 +4,12 @@
 #include <timeros/types.h>
 
 /*
- * Stable timeros user-mode runtime ABI.
+ * Stable RVOS user-mode runtime ABI.
  *
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          2U
+#define TGPU_UAPI_VERSION          3U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -19,6 +19,8 @@
 #define TGPU_ERROR_TIMEOUT        -3
 #define TGPU_ERROR_STALE          -4
 #define TGPU_ERROR_NO_MEMORY      -5
+#define TGPU_ERROR_EXECUTION      -6
+#define TGPU_ERROR_NOT_SUPPORTED  -7
 #define TGPU_ERROR_NOT_READY       1
 
 typedef u32 TgpuContext;
@@ -53,12 +55,14 @@ typedef enum {
     TGPU_OP_VM_BIND_QUERY,
     TGPU_OP_VM_BIND_WAIT,
     TGPU_OP_VM_STATS,
+    TGPU_OP_DEVICE_SYNCHRONIZE,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
 #define TGPU_CAP_ASYNC_VM_BIND     (1U << 1)
 #define TGPU_CAP_RANGE_TLB_INV     (1U << 2)
 #define TGPU_CAP_VM_PROTECT        (1U << 3)
+#define TGPU_CAP_DEVICE_SYNC       (1U << 4)
 #define TGPU_VA_FIXED              (1U << 0)
 #define TGPU_VM_BIND_ASYNC         (1U << 0)
 #define TGPU_VM_READ               (1U << 0)
@@ -99,6 +103,19 @@ typedef struct {
     u32 version;
     TgpuContext context;
 } TgpuContextRequest;
+
+/*
+ * DEVICE_SYNCHRONIZE captures these values at syscall entry.  The output
+ * fields are diagnostic: correctness depends on the KMD-owned snapshot, not
+ * on user memory remaining unchanged while the wait sleeps.
+ */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 stream_fence_count;
+    u32 reset_generation;
+    TgpuVmFence vm_fence;
+} TgpuDeviceSynchronizeRequest;
 
 typedef struct {
     u32 version;
@@ -207,6 +224,8 @@ _Static_assert(sizeof(TgpuDeviceProperties) == 56,
                "TgpuDeviceProperties UAPI size changed");
 _Static_assert(sizeof(TgpuContextRequest) == 8,
                "TgpuContextRequest UAPI size changed");
+_Static_assert(sizeof(TgpuDeviceSynchronizeRequest) == 24,
+               "TgpuDeviceSynchronizeRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemoryRequest) == 32,
                "TgpuMemoryRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpyRequest) == 40,
