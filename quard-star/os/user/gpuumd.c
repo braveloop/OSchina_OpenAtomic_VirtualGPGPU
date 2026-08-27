@@ -1,7 +1,7 @@
-#include <timeros/gpu_runtime.h>
-#include <timeros/gpu_kernels.h>
-#include <timeros/syscall.h>
-#include <timeros/string.h>
+#include <rvos/gpu_runtime.h>
+#include <rvos/gpu_kernels.h>
+#include <rvos/syscall.h>
+#include <rvos/string.h>
 
 #define VECTOR_COUNT 32U
 

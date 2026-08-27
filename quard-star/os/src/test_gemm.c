@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/gpu_kernels.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/gpu_kernels.h>
 
 typedef struct {
     u32 a;

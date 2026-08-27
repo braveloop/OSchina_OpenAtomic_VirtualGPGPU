@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/vram.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/vram.h>
 
 extern const u8 _binary_vec_add_bin_start[];
 extern const u8 _binary_vec_add_bin_end[];

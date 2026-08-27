@@ -25,6 +25,9 @@
 
 static void gpgpu_kernel_complete(void *opaque);
 static void gpgpu_ring_async_tick(void *opaque);
+static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
+                               uint64_t vram_offset, uint32_t size,
+                               bool from_vram);
 
 /* Long enough for the guest to leave the submitting syscall and block, while
  * remaining negligible compared with a complete model run. */
@@ -103,6 +106,7 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     uint64_t offset;
     GPGPUCommand command;
     int result;
+    bool is_dma;
 
     if (s->ring.head == s->ring.tail) {
         return false;
@@ -123,12 +127,19 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     command.shared_mem_size = le32_to_cpu(command.shared_mem_size);
     command.flags = le32_to_cpu(command.flags);
 
+    is_dma = command.opcode == GPGPU_CMD_DMA;
     if (command.version != GPGPU_CMD_VERSION ||
-        command.opcode != GPGPU_CMD_DISPATCH ||
+        (command.opcode != GPGPU_CMD_DISPATCH && !is_dma) ||
         (command.flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
         !(command.flags & GPGPU_CMD_FLAG_VM) ||
         (command.flags & GPGPU_CMD_CONTEXT_MASK) >= GPGPU_VM_MAX_CONTEXTS ||
-        !command.seqno || command.seqno <= s->ring.last_seq) {
+        !command.seqno || command.seqno <= s->ring.last_seq ||
+        (!is_dma && (command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM)) ||
+        (is_dma && ((command.kernel_addr & 3) ||
+                    (command.kernel_args & 3) ||
+                    !command.grid_dim[0] ||
+                    (command.grid_dim[0] & 3) ||
+                    command.grid_dim[0] > GPGPU_DMA_MAX_BYTES))) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -138,16 +149,18 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     }
 
     s->ring.last_seq = command.seqno;
-    s->kernel.kernel_addr = command.kernel_addr;
-    s->kernel.kernel_args = command.kernel_args;
-    memcpy(s->kernel.grid_dim, command.grid_dim,
-           sizeof(s->kernel.grid_dim));
-    memcpy(s->kernel.block_dim, command.block_dim,
-           sizeof(s->kernel.block_dim));
-    s->kernel.shared_mem_size = command.shared_mem_size;
-    s->kernel.context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
+    if (!is_dma) {
+        s->kernel.kernel_addr = command.kernel_addr;
+        s->kernel.kernel_args = command.kernel_args;
+        memcpy(s->kernel.grid_dim, command.grid_dim,
+               sizeof(s->kernel.grid_dim));
+        memcpy(s->kernel.block_dim, command.block_dim,
+               sizeof(s->kernel.block_dim));
+        s->kernel.shared_mem_size = command.shared_mem_size;
+        s->kernel.context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
+    }
 
-    if (!gpgpu_dispatch_validate(s)) {
+    if (!is_dma && !gpgpu_dispatch_validate(s)) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -167,18 +180,30 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     s->global_status &= ~GPGPU_STATUS_READY;
     s->global_status |= GPGPU_STATUS_BUSY;
     s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
-    result = gpgpu_execute_current(s);
+    if (is_dma) {
+        result = gpgpu_dma_transfer(
+            s, command.kernel_addr, command.kernel_args,
+            command.grid_dim[0],
+            command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
+        s->perf.commands++;
+    } else {
+        result = gpgpu_execute_current(s);
+    }
     s->ring.head++;
     if (result < 0) {
         s->ring.fault_seq = command.seqno;
         s->global_status &= ~GPGPU_STATUS_BUSY;
         s->global_status |= GPGPU_STATUS_READY;
-        gpgpu_raise_error(s, GPGPU_ERR_KERNEL_FAULT);
+        gpgpu_raise_error(s, is_dma ? GPGPU_ERR_DMA_FAULT
+                                    : GPGPU_ERR_KERNEL_FAULT);
         return false;
     }
 
     s->ring.completed_seq = command.seqno;
     s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
+    if (is_dma) {
+        s->irq_status |= GPGPU_IRQ_DMA_DONE;
+    }
     if (s->ring.head == s->ring.tail) {
         s->global_status &= ~GPGPU_STATUS_BUSY;
         s->global_status |= GPGPU_STATUS_READY;
@@ -222,42 +247,23 @@ static void gpgpu_ring_async_tick(void *opaque)
     }
 }
 
-static void gpgpu_dma_start(GPGPUState *s, uint32_t ctrl)
+static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
+                               uint64_t vram_offset, uint32_t size,
+                               bool from_vram)
 {
     const uint32_t chunk_size = 64 * KiB;
-    uint64_t guest_addr;
-    uint64_t vram_offset;
     uint8_t *buffer;
     uint32_t done = 0;
-    bool from_vram = ctrl & GPGPU_DMA_DIR_FROM_VRAM;
     MemTxResult tx_result = MEMTX_OK;
 
-    if (!(s->global_ctrl & GPGPU_CTRL_ENABLE)) {
-        gpgpu_raise_error(s, GPGPU_ERR_DISABLED | GPGPU_ERR_DMA_FAULT);
-        return;
-    }
-    if ((s->dma.status & GPGPU_DMA_BUSY) || !s->dma.size ||
-        s->dma.size > GPGPU_DMA_MAX_BYTES) {
-        s->dma.status = GPGPU_DMA_ERROR;
-        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT);
-        return;
-    }
-
-    guest_addr = from_vram ? s->dma.dst_addr : s->dma.src_addr;
-    vram_offset = from_vram ? s->dma.src_addr : s->dma.dst_addr;
     if (vram_offset > s->vram_size ||
-        s->dma.size > s->vram_size - vram_offset) {
-        s->dma.status = GPGPU_DMA_ERROR;
-        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT | GPGPU_ERR_VRAM_FAULT);
-        return;
+        size > s->vram_size - vram_offset) {
+        return false;
     }
 
-    buffer = g_malloc(MIN(s->dma.size, chunk_size));
-    s->dma.ctrl = ctrl;
-    s->dma.status = GPGPU_DMA_BUSY;
-    s->irq_status &= ~GPGPU_IRQ_DMA_DONE;
-    while (done < s->dma.size) {
-        uint32_t bytes = MIN(s->dma.size - done, chunk_size);
+    buffer = g_malloc(MIN(size, chunk_size));
+    while (done < size) {
+        uint32_t bytes = MIN(size - done, chunk_size);
 
         if (from_vram) {
             memcpy(buffer, s->vram_ptr + vram_offset + done, bytes);
@@ -278,16 +284,45 @@ static void gpgpu_dma_start(GPGPUState *s, uint32_t ctrl)
     g_free(buffer);
 
     if (tx_result != MEMTX_OK) {
+        return false;
+    }
+    if (from_vram) {
+        s->perf.dma_from_vram_bytes += size;
+    } else {
+        s->perf.dma_to_vram_bytes += size;
+    }
+    return true;
+}
+
+static void gpgpu_dma_start(GPGPUState *s, uint32_t ctrl)
+{
+    uint64_t guest_addr;
+    uint64_t vram_offset;
+    bool from_vram = ctrl & GPGPU_DMA_DIR_FROM_VRAM;
+
+    if (!(s->global_ctrl & GPGPU_CTRL_ENABLE)) {
+        gpgpu_raise_error(s, GPGPU_ERR_DISABLED | GPGPU_ERR_DMA_FAULT);
+        return;
+    }
+    if ((s->dma.status & GPGPU_DMA_BUSY) || !s->dma.size ||
+        s->dma.size > GPGPU_DMA_MAX_BYTES) {
+        s->dma.status = GPGPU_DMA_ERROR;
+        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT);
+        return;
+    }
+
+    guest_addr = from_vram ? s->dma.dst_addr : s->dma.src_addr;
+    vram_offset = from_vram ? s->dma.src_addr : s->dma.dst_addr;
+    s->dma.ctrl = ctrl;
+    s->dma.status = GPGPU_DMA_BUSY;
+    s->irq_status &= ~GPGPU_IRQ_DMA_DONE;
+    if (!gpgpu_dma_transfer(s, guest_addr, vram_offset, s->dma.size,
+                            from_vram)) {
         s->dma.status = GPGPU_DMA_ERROR;
         gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT);
         return;
     }
     s->dma.status = GPGPU_DMA_COMPLETE;
-    if (from_vram) {
-        s->perf.dma_from_vram_bytes += s->dma.size;
-    } else {
-        s->perf.dma_to_vram_bytes += s->dma.size;
-    }
     if (ctrl & GPGPU_DMA_IRQ_ENABLE) {
         s->irq_status |= GPGPU_IRQ_DMA_DONE;
         gpgpu_update_intx(s);

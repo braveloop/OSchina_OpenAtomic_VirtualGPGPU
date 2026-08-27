@@ -1,6 +1,6 @@
-#include <timeros/assert.h>
-#include <timeros/types.h>
-#include <timeros/stdio.h>
+#include <rvos/assert.h>
+#include <rvos/types.h>
+#include <rvos/stdio.h>
 
 // 强制阻塞
 static void spin(char *name)

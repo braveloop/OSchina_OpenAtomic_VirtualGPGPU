@@ -1,4 +1,4 @@
-#include <timeros/os.h>
+#include <rvos/os.h>
 
 void uart_puts(char *s)
 {

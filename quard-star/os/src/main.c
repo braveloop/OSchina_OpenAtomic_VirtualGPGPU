@@ -1,11 +1,11 @@
-#include <timeros/os.h>
-#include <timeros/pci.h>
-#include <timeros/gpgpu.h>
-#include <timeros/gpu_kernels.h>
-#include <timeros/vram.h>
-#include <timeros/weights.h>
-#include <timeros/qwen.h>
-#include <timeros/plic.h>
+#include <rvos/os.h>
+#include <rvos/pci.h>
+#include <rvos/gpgpu.h>
+#include <rvos/gpu_kernels.h>
+#include <rvos/vram.h>
+#include <rvos/weights.h>
+#include <rvos/qwen.h>
+#include <rvos/plic.h>
 extern int sbi_console_getchar(void);
 
 PciDevice g_gpu;
@@ -13,7 +13,7 @@ bool g_gpu_found = false;
 
 void os_main()
 {
-   printk("hello timer os!\n");
+   printk("hello RVOS!\n");
 
    // 内存分配器初始化
    frame_alloctor_init();
@@ -53,6 +53,9 @@ void os_main()
    }
    if (gpu_vm_system_init() != 0) {
       panic("gpu system VM init failed");
+   }
+   if (gpu_umd_init() != 0) {
+      panic("gpu UMD DMA pool init failed");
    }
    vram_selftest();
    gpuva_selftest();

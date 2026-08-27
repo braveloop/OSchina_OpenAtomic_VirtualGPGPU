@@ -1,7 +1,7 @@
-#ifndef TOS_GPUVA_H
-#define TOS_GPUVA_H
+#ifndef RVOS_GPUVA_H
+#define RVOS_GPUVA_H
 
-#include <timeros/gpgpu_uapi.h>
+#include <rvos/gpgpu_uapi.h>
 
 #define TGPU_MAX_VMAS 256U
 

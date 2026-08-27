@@ -1,4 +1,4 @@
-#include <timeros/os.h>
+#include <rvos/os.h>
 
 
 /* 设置下次时钟中断的cnt值 */

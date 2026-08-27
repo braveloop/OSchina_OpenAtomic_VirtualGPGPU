@@ -1,7 +1,7 @@
-#ifndef TOS_PLIC_H
-#define TOS_PLIC_H
+#ifndef RVOS_PLIC_H
+#define RVOS_PLIC_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 #define PLIC_BASE            0x0c000000UL
 #define PLIC_SIZE            0x00210000UL

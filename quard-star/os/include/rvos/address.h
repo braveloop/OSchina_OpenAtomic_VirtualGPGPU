@@ -1,7 +1,7 @@
-#ifndef TOS_ADDRESS_H
-#define TOS_ADDRESS_H
+#ifndef RVOS_ADDRESS_H
+#define RVOS_ADDRESS_H
 
-#include <timeros/os.h>
+#include <rvos/os.h>
 
 #define PAGE_SIZE 0x1000      // 4kb  一页的大小
 #define PAGE_SIZE_BITS   0xc  // 12   页内偏移地址长度

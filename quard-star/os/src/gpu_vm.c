@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/pci.h>
-#include <timeros/plic.h>
+#include <rvos/os.h>
+#include <rvos/pci.h>
+#include <rvos/plic.h>
 
 extern PageTable kernel_pagetable;
 

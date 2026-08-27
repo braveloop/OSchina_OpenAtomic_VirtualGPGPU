@@ -1,7 +1,7 @@
-#include <timeros/os.h>
-#include <timeros/stdio.h>
-#include <timeros/address.h>
-#include <timeros/gpgpu.h>
+#include <rvos/os.h>
+#include <rvos/stdio.h>
+#include <rvos/address.h>
+#include <rvos/gpgpu.h>
 
 char * translated_byte_buffer(const char* data , size_t len)
 {

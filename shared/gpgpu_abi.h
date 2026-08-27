@@ -1,13 +1,13 @@
 /*
- * timeros <-> QEMU GPGPU wire ABI.
+ * RVOS <-> QEMU GPGPU wire ABI.
  *
  * Keep this header freestanding: it is consumed by both the device model and
- * timeros.  No QEMU or timeros private types belong here.
+ * RVOS.  No QEMU or RVOS private types belong here.
  */
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           4U
+#define GPGPU_ABI_VERSION           5U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -169,10 +169,13 @@
 #define GPGPU_PERF_RESET            (1U << 0)
 #define GPGPU_CMD_VERSION           1U
 #define GPGPU_CMD_DISPATCH          1U
+#define GPGPU_CMD_DMA               2U
 #define GPGPU_CMD_SIZE              64U
 #define GPGPU_CMD_FLAG_VM           (1U << 31)
+#define GPGPU_CMD_FLAG_DMA_FROM_VRAM (1U << 30)
 #define GPGPU_CMD_CONTEXT_MASK      0xffU
 #define GPGPU_CMD_FLAG_VALID_MASK   (GPGPU_CMD_FLAG_VM | \
+                                     GPGPU_CMD_FLAG_DMA_FROM_VRAM | \
                                      GPGPU_CMD_CONTEXT_MASK)
 
 /* Two-level 32-bit GPU VA: L1[31:24], L2[23:16], page offset[15:0].
@@ -236,6 +239,12 @@ typedef struct GPGPUCommand {
     uint32_t shared_mem_size;
     uint32_t flags;
 } GPGPUCommand;
+
+/* GPGPU_CMD_DMA reuses the fixed 64-byte descriptor without changing its
+ * layout: kernel_addr is the guest-physical staging address, kernel_args is
+ * the physical VRAM offset, grid_dim[0] is the byte count, and
+ * DMA_FROM_VRAM selects D2H instead of H2D.  Only the KMD can manufacture
+ * this descriptor, so user mode never supplies a guest physical address. */
 
 typedef struct GPGPUQKVArgs {
     uint32_t input;

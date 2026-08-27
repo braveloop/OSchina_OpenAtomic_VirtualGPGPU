@@ -1,4 +1,4 @@
-#include <timeros/pci.h>
+#include <rvos/pci.h>
 
 static inline volatile void *ecam_addr(u8 bus, u8 dev, u8 func, u16 off)
 {

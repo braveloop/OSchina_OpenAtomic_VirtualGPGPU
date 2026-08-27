@@ -1,5 +1,5 @@
-#ifndef TOS_TYPES_H__
-#define TOS_TYPES_H__
+#ifndef RVOS_TYPES_H__
+#define RVOS_TYPES_H__
 
 // 定义无符号整型
 typedef unsigned char uint8_t;

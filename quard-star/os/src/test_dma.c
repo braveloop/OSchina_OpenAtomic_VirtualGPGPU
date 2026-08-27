@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/vram.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/vram.h>
 
 #define DMA_TEST_ORDER 12U
 #define DMA_TEST_MAX   (16U * 1024U * 1024U)

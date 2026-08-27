@@ -1,11 +1,12 @@
-#include <timeros/tgpu_runtime_api.h>
-#include <timeros/string.h>
+#include <rvos/tgpu_runtime_api.h>
+#include <rvos/string.h>
 
 /* Access the explicit-context implementation hidden by facade macros. */
 #undef tgpuGetDeviceProperties
 #undef tgpuMalloc
 #undef tgpuFree
 #undef tgpuMemcpy
+#undef tgpuMemcpyAsync
 #undef tgpuStreamCreate
 #undef tgpuStreamDestroy
 #undef tgpuStreamQuery
@@ -286,6 +287,69 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
         status = tgpuMemcpy(runtime_context, allocation->memory, offset,
                             destination, size,
                             TGPU_MEMCPY_DEVICE_TO_HOST);
+        return remember_error(status);
+    }
+    return remember_error(kind == tgpuMemcpyDeviceToDevice
+        ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
+}
+
+tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
+                                   size_t size, tgpuMemcpyKind kind,
+                                   tgpuStream_t stream)
+{
+    TgpuRuntimeAllocation *allocation;
+    u64 offset;
+    tgpuError_t status;
+
+    if (!destination || !source || !size) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    status = ensure_context();
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    if (kind == tgpuMemcpyDefault) {
+        bool destination_device =
+            find_allocation(destination, size, false) != NULL;
+        bool source_device = find_allocation(source, size, false) != NULL;
+
+        kind = destination_device && !source_device
+             ? tgpuMemcpyHostToDevice :
+               !destination_device && source_device
+             ? tgpuMemcpyDeviceToHost :
+               !destination_device && !source_device
+             ? tgpuMemcpyHostToHost : tgpuMemcpyDeviceToDevice;
+    }
+    if (kind == tgpuMemcpyHostToHost) {
+        /* NVIDIA likewise defines H2H Async as host-synchronous.  Validate
+         * the stream handle without requiring it to be idle. */
+        status = tgpuStreamQuery(runtime_context, stream);
+        if (status != tgpuSuccess && status != tgpuErrorNotReady) {
+            return remember_error(status);
+        }
+        memcpy(destination, source, size);
+        return remember_error(tgpuSuccess);
+    }
+    if (kind == tgpuMemcpyHostToDevice) {
+        allocation = find_allocation(destination, size, false);
+        if (!allocation) {
+            return remember_error(tgpuErrorInvalidValue);
+        }
+        offset = (u64)destination - allocation->address;
+        status = tgpuMemcpyAsync(runtime_context, allocation->memory,
+                                 offset, (void *)source, size,
+                                 TGPU_MEMCPY_HOST_TO_DEVICE, stream);
+        return remember_error(status);
+    }
+    if (kind == tgpuMemcpyDeviceToHost) {
+        allocation = find_allocation(source, size, false);
+        if (!allocation) {
+            return remember_error(tgpuErrorInvalidValue);
+        }
+        offset = (u64)source - allocation->address;
+        status = tgpuMemcpyAsync(runtime_context, allocation->memory,
+                                 offset, destination, size,
+                                 TGPU_MEMCPY_DEVICE_TO_HOST, stream);
         return remember_error(status);
     }
     return remember_error(kind == tgpuMemcpyDeviceToDevice

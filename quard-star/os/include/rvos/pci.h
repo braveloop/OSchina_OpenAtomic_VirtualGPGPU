@@ -1,7 +1,7 @@
-#ifndef TOS_PCI_H
-#define TOS_PCI_H
+#ifndef RVOS_PCI_H
+#define RVOS_PCI_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 #define PCIE_ECAM_BASE 0x30000000UL
 #define PCIE_MMIO_BASE 0x40000000UL

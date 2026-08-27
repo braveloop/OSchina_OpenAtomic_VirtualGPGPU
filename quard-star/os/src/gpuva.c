@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/gpuva.h>
-#include <timeros/gpgpu_abi.h>
+#include <rvos/os.h>
+#include <rvos/gpuva.h>
+#include <rvos/gpgpu_abi.h>
 
 #define GPUVA_BASE  0x40000000ULL
 #define GPUVA_LIMIT (1ULL << 32)

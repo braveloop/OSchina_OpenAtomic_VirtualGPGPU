@@ -1,6 +1,6 @@
-#include <timeros/types.h>
-#include <timeros/syscall.h>
-#include <timeros/string.h>
+#include <rvos/types.h>
+#include <rvos/syscall.h>
+#include <rvos/string.h>
 
 int main(void)
 {

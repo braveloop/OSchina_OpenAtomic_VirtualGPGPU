@@ -1,7 +1,7 @@
-#include <timeros/os.h>
-#include <timeros/pci.h>
-#include <timeros/mmio.h>
-#include <timeros/gpgpu_abi.h>
+#include <rvos/os.h>
+#include <rvos/pci.h>
+#include <rvos/mmio.h>
+#include <rvos/gpgpu_abi.h>
 
 void gpu_selftest(void)
 {

@@ -1,4 +1,4 @@
-#include <timeros/os.h>
+#include <rvos/os.h>
 uint64_t syscall(size_t id, reg_t arg1, reg_t arg2, reg_t arg3) {
 
     register uintptr_t a0 asm ("a0") = (uintptr_t)(arg1);

@@ -361,7 +361,7 @@ struct GPGPUState {
     QEMUTimer *kernel_timer;        /* 内核执行完成定时器 */
     bool kernel_failed;
 
-    /*-- timeros command ring (VRAM descriptors + BAR4 doorbell) --*/
+    /*-- RVOS command ring (VRAM descriptors + BAR4 doorbell) --*/
     GPGPURingState ring;
     QEMUTimer *ring_timer;
     uint32_t reset_generation;

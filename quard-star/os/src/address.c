@@ -1,4 +1,4 @@
-#include <timeros/os.h>
+#include <rvos/os.h>
 
 PhysAddr phys_addr_from_size_t(uint64_t v) {
     PhysAddr addr;

@@ -1,5 +1,5 @@
-#include <timeros/os.h>
-#include <timeros/pci.h>
+#include <rvos/os.h>
+#include <rvos/pci.h>
 
 static u64 align_up_u64(u64 value, u64 alignment)
 {

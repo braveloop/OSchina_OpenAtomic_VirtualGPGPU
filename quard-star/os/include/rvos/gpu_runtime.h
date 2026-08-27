@@ -1,7 +1,7 @@
-#ifndef TOS_GPU_RUNTIME_H
-#define TOS_GPU_RUNTIME_H
+#ifndef RVOS_GPU_RUNTIME_H
+#define RVOS_GPU_RUNTIME_H
 
-#include <timeros/gpgpu_uapi.h>
+#include <rvos/gpgpu_uapi.h>
 
 int tgpuInit(void);
 int tgpuGetDeviceProperties(TgpuDeviceProperties *properties);
@@ -14,6 +14,9 @@ int tgpuFree(TgpuContext context, TgpuMemory memory);
 int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
                size_t memory_offset, void *host, size_t size,
                TgpuMemcpyKind kind);
+int tgpuMemcpyAsync(TgpuContext context, TgpuMemory memory,
+                    size_t memory_offset, void *host, size_t size,
+                    TgpuMemcpyKind kind, TgpuStream stream);
 int tgpuStreamCreate(TgpuContext context, TgpuStream *stream);
 int tgpuStreamDestroy(TgpuContext context, TgpuStream stream);
 int tgpuStreamQuery(TgpuContext context, TgpuStream stream);

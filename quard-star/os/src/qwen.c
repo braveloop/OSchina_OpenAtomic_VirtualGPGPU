@@ -1,10 +1,10 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/gpgpu_abi.h>
-#include <timeros/gpu_kernels.h>
-#include <timeros/qwen.h>
-#include <timeros/vram.h>
-#include <timeros/weights.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/gpgpu_abi.h>
+#include <rvos/gpu_kernels.h>
+#include <rvos/qwen.h>
+#include <rvos/vram.h>
+#include <rvos/weights.h>
 
 #define QWEN_HIDDEN 896U
 #define QWEN_INTERMEDIATE 4864U

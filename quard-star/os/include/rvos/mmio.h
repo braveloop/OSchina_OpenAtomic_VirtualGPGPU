@@ -1,7 +1,7 @@
-#ifndef TOS_MMIO_H
-#define TOS_MMIO_H
+#ifndef RVOS_MMIO_H
+#define RVOS_MMIO_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 static inline u32 mmio_read32(u64 address)
 {

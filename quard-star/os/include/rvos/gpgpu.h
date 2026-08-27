@@ -1,8 +1,8 @@
-#ifndef TOS_GPGPU_H
-#define TOS_GPGPU_H
+#ifndef RVOS_GPGPU_H
+#define RVOS_GPGPU_H
 
-#include <timeros/types.h>
-#include <timeros/gpgpu_abi.h>
+#include <rvos/types.h>
+#include <rvos/gpgpu_abi.h>
 
 #define GPU_CONTROL_WINDOW_SIZE (16UL * 1024 * 1024)
 #define GPU_TIMEOUT_SPINS 100000000ULL
@@ -22,6 +22,7 @@ void gpu_vm_context_invalidate(u32 context_id);
 int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count);
 void gpu_umd_vm_restore(void);
 void gpu_umd_progress(void);
+int gpu_umd_init(void);
 void gpuva_selftest(void);
 void gpu_upload(u64 offset, const void *source, size_t size);
 void gpu_download(void *destination, u64 offset, size_t size);
@@ -30,6 +31,8 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
 int gpu_wait_done(u64 timeout_spins);
 int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
                      GpuFence *fence);
+int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
+                   bool from_vram, u32 context_id, GpuFence *fence);
 int gpu_wait_fence(GpuFence *fence, u64 timeout_spins);
 int gpu_query_fence(GpuFence *fence);
 u32 gpu_reset_generation(void);

@@ -1,7 +1,7 @@
-#ifndef TOS_STACK_H__
-#define TOS_STACK_H__
+#ifndef RVOS_STACK_H__
+#define RVOS_STACK_H__
 
-#include <timeros/os.h>
+#include <rvos/os.h>
 
 #define MAX_SIZE 10000
 

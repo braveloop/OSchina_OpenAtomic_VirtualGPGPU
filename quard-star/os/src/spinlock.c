@@ -1,7 +1,7 @@
-#include <timeros/riscv.h>
-#include <timeros/spinlock.h>
+#include <rvos/riscv.h>
+#include <rvos/spinlock.h>
 
-reg_t spin_lock_irqsave(TimerSpinLock *lock)
+reg_t spin_lock_irqsave(RvosSpinLock *lock)
 {
     reg_t flags = r_sstatus();
 
@@ -14,7 +14,7 @@ reg_t spin_lock_irqsave(TimerSpinLock *lock)
     return flags;
 }
 
-void spin_unlock_irqrestore(TimerSpinLock *lock, reg_t flags)
+void spin_unlock_irqrestore(RvosSpinLock *lock, reg_t flags)
 {
     __atomic_store_n(&lock->locked, 0, __ATOMIC_RELEASE);
     if (flags & SSTATUS_SIE) {

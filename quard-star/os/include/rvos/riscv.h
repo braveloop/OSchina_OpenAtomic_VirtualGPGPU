@@ -1,5 +1,5 @@
-#ifndef TOS_RISCV_H__
-#define TOS_RISCV_H__
+#ifndef RVOS_RISCV_H__
+#define RVOS_RISCV_H__
 
 #include "os.h"
 

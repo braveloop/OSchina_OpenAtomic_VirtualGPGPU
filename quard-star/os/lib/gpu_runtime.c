@@ -1,7 +1,7 @@
-#include <timeros/gpu_runtime.h>
-#include <timeros/gpu_kernels.h>
-#include <timeros/syscall.h>
-#include <timeros/string.h>
+#include <rvos/gpu_runtime.h>
+#include <rvos/gpu_kernels.h>
+#include <rvos/syscall.h>
+#include <rvos/string.h>
 
 static int call_gpu(TgpuOperation operation, void *request, size_t size)
 {
@@ -113,6 +113,27 @@ int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
         return TGPU_ERROR_INVALID;
     }
     return call_gpu(TGPU_OP_MEMCPY, &request, sizeof(request));
+}
+
+int tgpuMemcpyAsync(TgpuContext context, TgpuMemory memory,
+                    size_t memory_offset, void *host, size_t size,
+                    TgpuMemcpyKind kind, TgpuStream stream)
+{
+    TgpuMemcpyAsyncRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .memory = memory,
+        .kind = kind,
+        .stream = stream,
+        .memory_offset = memory_offset,
+        .user_ptr = (u64)host,
+        .size = size,
+    };
+
+    if (!host || !size) {
+        return TGPU_ERROR_INVALID;
+    }
+    return call_gpu(TGPU_OP_MEMCPY_ASYNC, &request, sizeof(request));
 }
 
 int tgpuStreamCreate(TgpuContext context, TgpuStream *stream)

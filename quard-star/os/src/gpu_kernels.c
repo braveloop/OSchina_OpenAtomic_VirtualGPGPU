@@ -1,5 +1,5 @@
-#include <timeros/os.h>
-#include <timeros/gpu_kernels.h>
+#include <rvos/os.h>
+#include <rvos/gpu_kernels.h>
 
 #define GPU_KERNEL_LIST(KERNEL) \
     KERNEL(argmax) \

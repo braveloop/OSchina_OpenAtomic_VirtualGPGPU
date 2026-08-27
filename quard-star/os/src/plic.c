@@ -1,8 +1,8 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/mmio.h>
-#include <timeros/pci.h>
-#include <timeros/plic.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/mmio.h>
+#include <rvos/pci.h>
+#include <rvos/plic.h>
 
 static volatile u64 external_events;
 static volatile u64 spurious_events;

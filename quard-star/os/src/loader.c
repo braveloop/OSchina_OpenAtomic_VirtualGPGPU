@@ -1,5 +1,5 @@
-#include <timeros/loader.h>
-#include <timeros/address.h>
+#include <rvos/loader.h>
+#include <rvos/address.h>
 extern u64 _num_app[];
 
 // 获取加载的app数量

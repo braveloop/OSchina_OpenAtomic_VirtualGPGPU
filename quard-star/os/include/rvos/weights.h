@@ -1,7 +1,7 @@
-#ifndef TOS_WEIGHTS_H
-#define TOS_WEIGHTS_H
+#ifndef RVOS_WEIGHTS_H
+#define RVOS_WEIGHTS_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 #define WEIGHTS_EXPECTED_BASE 0x10000000ULL
 #define WEIGHTS_EXPECTED_SIZE 2520669696ULL

@@ -1,11 +1,11 @@
-#include <timeros/os.h>
-#include <timeros/pci.h>
-#include <timeros/mmio.h>
-#include <timeros/gpgpu_abi.h>
-#include <timeros/gpgpu.h>
-#include <timeros/vram.h>
-#include <timeros/plic.h>
-#include <timeros/spinlock.h>
+#include <rvos/os.h>
+#include <rvos/pci.h>
+#include <rvos/mmio.h>
+#include <rvos/gpgpu_abi.h>
+#include <rvos/gpgpu.h>
+#include <rvos/vram.h>
+#include <rvos/plic.h>
+#include <rvos/spinlock.h>
 
 #define GPU_MAX_WAITERS 8U
 
@@ -61,7 +61,7 @@ static u64 system_vm_root = VRAM_ALLOC_FAIL;
 static u32 system_vm_generation = 1;
 static u64 system_l2[GPGPU_VM_TABLE_ENTRIES]
     __attribute__((aligned(16)));
-static TimerSpinLock vm_mmio_lock = TIMER_SPINLOCK_INITIALIZER;
+static RvosSpinLock vm_mmio_lock = RVOS_SPINLOCK_INITIALIZER;
 
 int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
                            bool enable)
@@ -462,11 +462,27 @@ void gpu_download(void *destination, u64 offset, size_t size)
 
 static int validate_command(const GPGPUCommand *command)
 {
-    if (!command || command->version != GPGPU_CMD_VERSION ||
-        command->opcode != GPGPU_CMD_DISPATCH ||
+    bool is_dma;
+
+    if (!command) {
+        return -1;
+    }
+    is_dma = command->opcode == GPGPU_CMD_DMA;
+    if (command->version != GPGPU_CMD_VERSION ||
+        (command->opcode != GPGPU_CMD_DISPATCH && !is_dma) ||
         (command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
         ((command->flags & GPGPU_CMD_CONTEXT_MASK) >=
-         GPGPU_VM_MAX_CONTEXTS) ||
+         GPGPU_VM_MAX_CONTEXTS)) {
+        return -1;
+    }
+    if (is_dma) {
+        return (command->kernel_addr & 3) ||
+               (command->kernel_args & 3) ||
+               !command->grid_dim[0] ||
+               (command->grid_dim[0] & 3) ||
+               command->grid_dim[0] > GPGPU_DMA_MAX_BYTES ? -1 : 0;
+    }
+    if ((command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
         command->kernel_addr > 0xffffffffULL ||
         command->kernel_args > 0xffffffffULL ||
         !product3_at_most(command->grid_dim, GPGPU_MAX_GRID_BLOCKS) ||
@@ -528,6 +544,27 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
     mmio_release();
     mmio_write32(doorbell_base + GPGPU_DOORBELL_SUBMIT, ring_tail);
     return 0;
+}
+
+int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
+                   bool from_vram, u32 context_id, GpuFence *fence)
+{
+    GPGPUCommand command;
+
+    if (context_id >= GPGPU_VM_MAX_CONTEXTS || !fence) {
+        return -1;
+    }
+    memset(&command, 0, sizeof(command));
+    command.version = GPGPU_CMD_VERSION;
+    command.opcode = GPGPU_CMD_DMA;
+    command.kernel_addr = guest_pa;
+    command.kernel_args = vram_offset;
+    command.grid_dim[0] = length;
+    command.flags = GPGPU_CMD_FLAG_VM | context_id;
+    if (from_vram) {
+        command.flags |= GPGPU_CMD_FLAG_DMA_FROM_VRAM;
+    }
+    return gpu_submit_batch(&command, 1, fence);
 }
 
 int gpu_launch(u64 kernel_offset, u64 args_offset,

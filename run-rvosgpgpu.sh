@@ -120,20 +120,20 @@ until tr -d '\r' < "$SERIAL" |
 done
 umd_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU UMD PASS abi=4 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=5 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -q '^GPU UMD FAIL' "$SERIAL"; then
-        echo 'ERROR: timeros UMD end-to-end test failed' >&2
+        echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1
     fi
     if [ "$SECONDS" -ge "$umd_deadline" ]; then
-        echo 'ERROR: timed out waiting for timeros UMD gate' >&2
+        echo 'ERROR: timed out waiting for RVOS UMD gate' >&2
         exit 1
     fi
     sleep 1
 done
 cuda_facade_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=3 streams=2 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* grid=1x1x1 block=32x1x1 value=32$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=4 streams=2 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) grid=1x1x1 block=32x1x1 value=32$'; do
     if grep -q '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1
@@ -164,7 +164,7 @@ tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU STATS .*submitted=0*1a0b completed=0*1a0a '
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU PERF .*commands=0*1a0a fast=0*19bc rv32=0*4e .*errors=0+ .*mlp_fused=0*288 vram_saved=0*3018000 tlb_hit=0*[1-9a-f][0-9a-f]* tlb_miss=0*[1-9a-f][0-9a-f]* walk=0*[1-9a-f][0-9a-f]* vm_fault=0+$'
-printf 'TIMEROS_OUTPUT_IDS=%s\n' "$(cat "$TOKENS")"
+printf 'RVOS_OUTPUT_IDS=%s\n' "$(cat "$TOKENS")"
 if [ ! -x "$ROOT/.venv-tokenizer/bin/python" ] || [ ! -d "$TOKENIZER" ]; then
     echo 'ERROR: local tokenizer unavailable; refusing to print hard-coded text' >&2
     exit 1
@@ -176,8 +176,8 @@ from transformers import AutoTokenizer
 ids = [int(value) for value in Path(sys.argv[1]).read_text().split()]
 challenge_ids = [int(value) for value in Path(sys.argv[2]).read_text().split()]
 tokenizer = AutoTokenizer.from_pretrained(sys.argv[3], local_files_only=True)
-print("TIMEROS_OUTPUT_TEXT=" + tokenizer.decode(ids, skip_special_tokens=True))
-print("TIMEROS_CHALLENGE_TEXT=" +
+print("RVOS_OUTPUT_TEXT=" + tokenizer.decode(ids, skip_special_tokens=True))
+print("RVOS_CHALLENGE_TEXT=" +
       tokenizer.decode(challenge_ids, skip_special_tokens=True))
 PY
 printf 'RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake gpuva=interval-tree vm_bind=atomic-range-invalidate umd=context-memory-stream-event spurious=0\n'

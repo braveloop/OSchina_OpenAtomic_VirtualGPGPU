@@ -1,7 +1,7 @@
-#include <timeros/tgpu_runtime_api.h>
-#include <timeros/gpu_kernels.h>
-#include <timeros/syscall.h>
-#include <timeros/stdio.h>
+#include <rvos/tgpu_runtime_api.h>
+#include <rvos/gpu_kernels.h>
+#include <rvos/syscall.h>
+#include <rvos/stdio.h>
 
 #define CUDA_FACADE_ELEMENTS 32U
 
@@ -40,6 +40,7 @@ static int run_cuda_facade_test(void)
     const size_t page = 64U * 1024U;
     int device_count;
     int device;
+    int async_query;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
         device_count != 1) {
@@ -52,7 +53,8 @@ static int run_cuda_facade_test(void)
         return -103;
     }
     if (tgpuGetDeviceProperties(&properties, 0) != tgpuSuccess ||
-        !(properties.capabilities & TGPU_CAP_DEVICE_SYNC)) {
+        !(properties.capabilities & TGPU_CAP_DEVICE_SYNC) ||
+        !(properties.capabilities & TGPU_CAP_ASYNC_MEMCPY)) {
         return -104;
     }
     if (tgpuGetCurrentContext(&context) != tgpuSuccess) {
@@ -99,10 +101,10 @@ static int run_cuda_facade_test(void)
             tgpuSuccess ||
         tgpuMemcpy(c1_device, c1, bytes, tgpuMemcpyHostToDevice) !=
             tgpuSuccess ||
-        tgpuMemcpy(args0_device, &args0, sizeof(args0),
-                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
-        tgpuMemcpy(args1_device, &args1, sizeof(args1),
-                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuMemcpyAsync(args0_device, &args0, sizeof(args0),
+                        tgpuMemcpyHostToDevice, stream0) != tgpuSuccess ||
+        tgpuMemcpyAsync(args1_device, &args1, sizeof(args1),
+                        tgpuMemcpyHostToDevice, stream1) != tgpuSuccess ||
         tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args0_device,
                              TGPU_GRID(1, 1, 1),
                              TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
@@ -110,16 +112,23 @@ static int run_cuda_facade_test(void)
         tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args1_device,
                              TGPU_GRID(1, 1, 1),
                              TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
-                             0, stream1) != tgpuSuccess ||
-        tgpuDeviceSynchronize() != tgpuSuccess) {
+                             0, stream1) != tgpuSuccess) {
         return -3;
     }
 
-    if (tgpuMemcpy(c0, c0_device, bytes, tgpuMemcpyDeviceToHost) !=
+    if (tgpuMemcpyAsync(c0, c0_device, bytes,
+                        tgpuMemcpyDeviceToHost, stream0) !=
             tgpuSuccess ||
-        tgpuMemcpy(c1, c1_device, bytes, tgpuMemcpyDeviceToHost) !=
+        tgpuMemcpyAsync(c1, c1_device, bytes,
+                        tgpuMemcpyDeviceToHost, stream1) !=
             tgpuSuccess) {
         return -4;
+    }
+    async_query = tgpuStreamQuery(stream0);
+    if ((async_query != tgpuSuccess &&
+         async_query != tgpuErrorNotReady) ||
+        tgpuDeviceSynchronize() != tgpuSuccess) {
+        return -12;
     }
     for (u32 index = 0; index < CUDA_FACADE_ELEMENTS; index++) {
         if (c0[index] != CUDA_FACADE_ELEMENTS ||
@@ -175,6 +184,14 @@ static int run_cuda_facade_test(void)
         return -9;
     }
 
+    if (tgpuMemcpyAsync(c0_device, c0, bytes,
+                        tgpuMemcpyHostToDevice,
+                        (tgpuStream_t)0xffffffffU) !=
+            tgpuErrorInvalidValue) {
+        return -13;
+    }
+    (void)tgpuGetLastError();
+
     if (tgpuStreamDestroy(stream1) != tgpuSuccess ||
         tgpuStreamDestroy(stream0) != tgpuSuccess ||
         tgpuFree(args1_device) != tgpuSuccess ||
@@ -194,9 +211,11 @@ static int run_cuda_facade_test(void)
     }
 
     printf("TGPU CUDA FACADE PASS uapi=%d streams=%d vm_fence=%lx "
-           "generation=%d grid=%dx%dx%d block=%dx%dx%d value=%d\n",
+           "generation=%d async_bytes=%d async_query=%d "
+           "grid=%dx%dx%d block=%dx%dx%d value=%d\n",
            TGPU_UAPI_VERSION, sync_info.stream_fence_count,
            sync_info.vm_fence, sync_info.reset_generation,
+           (int)(2 * sizeof(args0) + 2 * bytes), async_query,
            1, 1, 1, CUDA_FACADE_ELEMENTS, 1, 1, c0[0]);
     return 0;
 }

@@ -1,5 +1,5 @@
-#include <timeros/types.h>
-#include <timeros/sbi.h>
+#include <rvos/types.h>
+#include <rvos/sbi.h>
 struct sbiret sbi_ecall(int ext, int fid, unsigned long arg0,
 			unsigned long arg1, unsigned long arg2,
 			unsigned long arg3, unsigned long arg4,

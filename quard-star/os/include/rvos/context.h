@@ -1,5 +1,5 @@
-#ifndef TOS_CONTEXT_H__
-#define TOS_CONTEXT_H__
+#ifndef RVOS_CONTEXT_H__
+#define RVOS_CONTEXT_H__
 
 #include "os.h"
 

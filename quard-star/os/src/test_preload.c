@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/weights.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/weights.h>
 
 extern const u8 _binary_memcpy_dev_bin_start[];
 extern const u8 _binary_memcpy_dev_bin_end[];

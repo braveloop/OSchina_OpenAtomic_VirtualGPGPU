@@ -9,7 +9,7 @@
  * macros at the bottom present current-device, device-pointer, stream and
  * event calls that are familiar to CUDA Runtime users.
  */
-#include <timeros/gpu_runtime.h>
+#include <rvos/gpu_runtime.h>
 
 typedef int tgpuError_t;
 typedef TgpuStream tgpuStream_t;
@@ -60,6 +60,9 @@ tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size);
 tgpuError_t tgpuRuntimeFree(void *device_pointer);
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
                               size_t size, tgpuMemcpyKind kind);
+tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
+                                   size_t size, tgpuMemcpyKind kind,
+                                   tgpuStream_t stream);
 
 tgpuError_t tgpuRuntimeStreamCreate(tgpuStream_t *stream);
 tgpuError_t tgpuRuntimeStreamDestroy(tgpuStream_t stream);
@@ -104,6 +107,9 @@ tgpuError_t tgpuPeekAtLastError(void);
 #define tgpuMemcpy(destination, source, size, kind) \
     tgpuRuntimeMemcpy((void *)(destination), (const void *)(source), \
                       (size), (kind))
+#define tgpuMemcpyAsync(destination, source, size, kind, stream) \
+    tgpuRuntimeMemcpyAsync((void *)(destination), \
+                           (const void *)(source), (size), (kind), (stream))
 #define tgpuStreamCreate(stream) \
     tgpuRuntimeStreamCreate((stream))
 #define tgpuStreamDestroy(stream) \

@@ -1,4 +1,4 @@
-#include <timeros/string.h>
+#include <rvos/string.h>
 //计算字符串的长度 
 size_t strlen(const char *str)
 {

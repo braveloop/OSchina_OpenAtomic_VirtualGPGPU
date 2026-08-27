@@ -131,7 +131,7 @@ static void qtest_vm_bootstrap_bars(QPCIDevice *pdev, QPCIBar bar0,
     const uint64_t root = 0x00e00000;
     const uint64_t l2 = 0x00e01000;
 
-    /* QTests model the timeros system context: the first 16 MiB is identity
+    /* QTests model the RVOS system context: the first 16 MiB is identity
      * mapped, including the test kernels, data and page-table pages. */
     qtest_vram_write64(pdev, bar2, root,
                        l2 | GPGPU_VM_PTE_VALID);
@@ -677,6 +677,31 @@ static void ring_write_command(QPCIDevice *pdev, QPCIBar bar2,
     qpci_io_writel(pdev, bar2, offset + 60, GPGPU_CMD_FLAG_VM);
 }
 
+static void ring_write_dma_command(QPCIDevice *pdev, QPCIBar bar2,
+                                   uint64_t base, uint32_t index,
+                                   uint64_t seqno, uint64_t guest_pa,
+                                   uint64_t vram_offset, uint32_t bytes,
+                                   bool from_vram)
+{
+    uint64_t offset = base + (uint64_t)index * GPGPU_CMD_SIZE;
+
+    qpci_io_writel(pdev, bar2, offset + 0, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, offset + 4, GPGPU_CMD_DMA);
+    qpci_io_writel(pdev, bar2, offset + 8, seqno);
+    qpci_io_writel(pdev, bar2, offset + 12, seqno >> 32);
+    qpci_io_writel(pdev, bar2, offset + 16, guest_pa);
+    qpci_io_writel(pdev, bar2, offset + 20, guest_pa >> 32);
+    qpci_io_writel(pdev, bar2, offset + 24, vram_offset);
+    qpci_io_writel(pdev, bar2, offset + 28, vram_offset >> 32);
+    qpci_io_writel(pdev, bar2, offset + 32, bytes);
+    for (uint32_t word = 9; word < 15; word++) {
+        qpci_io_writel(pdev, bar2, offset + word * 4, 0);
+    }
+    qpci_io_writel(pdev, bar2, offset + 60,
+                   GPGPU_CMD_FLAG_VM |
+                   (from_vram ? GPGPU_CMD_FLAG_DMA_FROM_VRAM : 0));
+}
+
 static uint64_t perf_read(QPCIDevice *pdev, QPCIBar bar0,
                           uint32_t low_register)
 {
@@ -763,6 +788,12 @@ static void gpgpu_test_async_command_ring(void *obj, void *data,
     QPCIDevice *pdev = &gpgpu->dev;
     QPCIBar bar0, bar2, bar4;
     const uint64_t ring_base = 0x8800;
+    const uint64_t vram_offset = 0xa000;
+    uint32_t source[4] = { 0x11223344, 0x55667788,
+                           0x99aabbcc, 0xddeeff00 };
+    uint32_t destination[4] = { 0 };
+    uint64_t source_pa = guest_alloc(alloc, sizeof(source));
+    uint64_t destination_pa = guest_alloc(alloc, sizeof(destination));
     uint32_t status;
 
     qpci_device_enable(pdev);
@@ -798,6 +829,31 @@ static void gpgpu_test_async_command_ring(void *obj, void *data,
     status = qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS);
     g_assert_cmphex(status & (GPGPU_STATUS_READY | GPGPU_STATUS_BUSY), ==,
                     GPGPU_STATUS_READY);
+
+    qtest_memwrite(pdev->bus->qts, source_pa, source, sizeof(source));
+    ring_write_dma_command(pdev, bar2, ring_base, 1, 2, source_pa,
+                           vram_offset, sizeof(source), false);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 2);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 2);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 1);
+    qtest_clock_step(pdev->bus->qts, 20000000);
+    for (uint32_t index = 0; index < G_N_ELEMENTS(source); index++) {
+        g_assert_cmphex(qpci_io_readl(pdev, bar2,
+                                     vram_offset + index * 4), ==,
+                        source[index]);
+    }
+
+    ring_write_dma_command(pdev, bar2, ring_base, 2, 3, destination_pa,
+                           vram_offset, sizeof(destination), true);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 3);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 3);
+    qtest_clock_step(pdev->bus->qts, 20000000);
+    qtest_memread(pdev->bus->qts, destination_pa, destination,
+                  sizeof(destination));
+    g_assert_cmpmem(destination, sizeof(destination),
+                    source, sizeof(source));
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 3);
 
     qpci_iounmap(pdev, bar0);
     qpci_iounmap(pdev, bar2);

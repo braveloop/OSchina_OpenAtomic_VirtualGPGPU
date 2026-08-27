@@ -1,5 +1,5 @@
-#ifndef TOS_SBI_H__
-#define TOS_SBI_H__
+#ifndef RVOS_SBI_H__
+#define RVOS_SBI_H__
 
 enum sbi_ext_id {
 	SBI_EXT_0_1_SET_TIMER = 0x0,

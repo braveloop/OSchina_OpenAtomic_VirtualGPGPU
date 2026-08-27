@@ -1,6 +1,6 @@
 
-#include <timeros/os.h>
-#include <timeros/syscall.h>
+#include <rvos/os.h>
+#include <rvos/syscall.h>
 static char out_buf[1000]; // buffer for vprintf()
 static int vprintf(const char* s, va_list vl)
 {

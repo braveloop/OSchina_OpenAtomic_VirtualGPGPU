@@ -1,7 +1,7 @@
-#ifndef TOS_GPGPU_UAPI_H
-#define TOS_GPGPU_UAPI_H
+#ifndef RVOS_GPGPU_UAPI_H
+#define RVOS_GPGPU_UAPI_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 /*
  * Stable RVOS user-mode runtime ABI.
@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          3U
+#define TGPU_UAPI_VERSION          4U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -56,6 +56,7 @@ typedef enum {
     TGPU_OP_VM_BIND_WAIT,
     TGPU_OP_VM_STATS,
     TGPU_OP_DEVICE_SYNCHRONIZE,
+    TGPU_OP_MEMCPY_ASYNC,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -63,6 +64,7 @@ typedef enum {
 #define TGPU_CAP_RANGE_TLB_INV     (1U << 2)
 #define TGPU_CAP_VM_PROTECT        (1U << 3)
 #define TGPU_CAP_DEVICE_SYNC       (1U << 4)
+#define TGPU_CAP_ASYNC_MEMCPY      (1U << 5)
 #define TGPU_VA_FIXED              (1U << 0)
 #define TGPU_VM_BIND_ASYNC         (1U << 0)
 #define TGPU_VM_READ               (1U << 0)
@@ -135,6 +137,22 @@ typedef struct {
     u64 user_ptr;
     u64 size;
 } TgpuMemcpyRequest;
+
+/* MEMCPY_ASYNC is stream ordered.  fence_seqno is written by the KMD for
+ * diagnostics; completion and deferred D2H errors are consumed through
+ * stream/event/device synchronization rather than by trusting this value. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuMemory memory;
+    u32 kind;
+    TgpuStream stream;
+    u32 reserved;
+    u64 memory_offset;
+    u64 user_ptr;
+    u64 size;
+    u64 fence_seqno;
+} TgpuMemcpyAsyncRequest;
 
 typedef struct {
     u32 version;
@@ -230,6 +248,8 @@ _Static_assert(sizeof(TgpuMemoryRequest) == 32,
                "TgpuMemoryRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpyRequest) == 40,
                "TgpuMemcpyRequest UAPI size changed");
+_Static_assert(sizeof(TgpuMemcpyAsyncRequest) == 56,
+               "TgpuMemcpyAsyncRequest UAPI size changed");
 _Static_assert(sizeof(TgpuStreamRequest) == 16,
                "TgpuStreamRequest UAPI size changed");
 _Static_assert(sizeof(TgpuLaunchRequest) == 56,

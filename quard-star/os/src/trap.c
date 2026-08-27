@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/gpgpu.h>
-#include <timeros/plic.h>
+#include <rvos/os.h>
+#include <rvos/gpgpu.h>
+#include <rvos/plic.h>
 
 void __attribute__((interrupt("supervisor"), aligned(4))) trap_from_kernel()
 {

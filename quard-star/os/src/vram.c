@@ -1,6 +1,6 @@
-#include <timeros/os.h>
-#include <timeros/vram.h>
-#include <timeros/spinlock.h>
+#include <rvos/os.h>
+#include <rvos/vram.h>
+#include <rvos/spinlock.h>
 
 typedef struct {
     u64 next;
@@ -24,7 +24,7 @@ static u32 control_free_extent_count;
 static u64 device_start;
 static u64 device_live_bytes;
 static u64 control_live_bytes;
-static TimerSpinLock vram_lock = TIMER_SPINLOCK_INITIALIZER;
+static RvosSpinLock vram_lock = RVOS_SPINLOCK_INITIALIZER;
 
 static u64 align_up_u64(u64 value, u64 alignment)
 {

@@ -1,7 +1,7 @@
-#ifndef TOS_VRAM_H
-#define TOS_VRAM_H
+#ifndef RVOS_VRAM_H
+#define RVOS_VRAM_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 #define VRAM_CTRL_SIZE (16ULL * 1024 * 1024)
 #define VRAM_DEV_ALIGN (64ULL * 1024)

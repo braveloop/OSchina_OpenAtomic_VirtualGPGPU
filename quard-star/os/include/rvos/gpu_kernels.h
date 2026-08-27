@@ -1,7 +1,7 @@
-#ifndef TOS_GPU_KERNELS_H
-#define TOS_GPU_KERNELS_H
+#ifndef RVOS_GPU_KERNELS_H
+#define RVOS_GPU_KERNELS_H
 
-#include <timeros/types.h>
+#include <rvos/types.h>
 
 typedef enum {
     GPU_KERNEL_ARGMAX,
