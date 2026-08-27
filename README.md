@@ -1,156 +1,253 @@
-# QemuCamp RV64OS GPGPU
+<div align="center">
 
-这是一个运行在 QEMU RISC-V `quard-star` 平台上的可验证 GPGPU 全栈原型。项目以
-自研 **RVOS** 为实际 guest OS，在不依赖 Linux GPU 驱动和 CUDA Runtime 的条件下，
-贯通：
+# 🚀 RVOS GPGPU
+
+## 从自研 RVOS、原生 KMD 到两级 GPU 页表、SIMT 算子与 Qwen 推理的可验证全栈实现
+
+简体中文
+
+**适合操作系统、GPU 驱动、异构计算、体系结构与 AI Infra 学习和研究**
+
+[![License](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
+[![Status](https://img.shields.io/badge/Status-Active-success.svg)]()
+[![Platform](https://img.shields.io/badge/Platform-RISC--V%20RV64-orange.svg)]()
+[![Device](https://img.shields.io/badge/Device-QEMU%20GPGPU-8a2be2.svg)]()
+[![KMD](https://img.shields.io/badge/KMD-RVOS%20Native-0a7f5a.svg)]()
+[![QTest](https://img.shields.io/badge/QTest-17%2F17%20%7C%2010%2F10-brightgreen.svg)]()
+[![Gitee Stars](https://gitee.com/bravexyz/qemucamp-rvos-gpgpu/badge/star.svg?theme=dark)](https://gitee.com/bravexyz/qemucamp-rvos-gpgpu/stargazers)
+
+[🌟 项目亮点](#-项目亮点) · [🧩 项目矩阵](#-项目矩阵) · [📊 验证结果](#-验证结果) · [🚀 快速开始](#-快速开始) · [📖 复现文档](#-复现文档)
+
+---
+
+## 为什么做这个项目
+
+</div>
+
+GPU 软件栈通常被拆成硬件、KMD、UMD、Runtime 和算子多个黑盒。只学习 CUDA API，难以看清
+一次 kernel launch 如何经过地址翻译、命令提交、中断完成和故障恢复；只写一个 QEMU 设备，
+又无法回答操作系统如何安全地把 GPU 暴露给用户程序。
+
+RVOS GPGPU 选择从系统边界重新构建这条链路：在 QEMU 中实现 PCI GPGPU，在自研 RVOS 中
+实现原生 KMD 与 UMD，以两级 GPU 页表隔离 context，通过 command ring、doorbell、fence、
+IRQ 和 reset generation 完成异步执行，最终让 RV32 SIMT 算子和 Qwen2-0.5B FP32 推理运行在
+同一套可观测协议上。
+
+项目借鉴 Linux DRM、NVIDIA UVM/CUDA 和 AMDGPU 的工程原则，但不复制厂商私有寄存器、页表
+格式或二进制 ABI。目标是得到一套能够逐层阅读、修改、构建、注入故障和量化验证的 GPGPU
+教学与研究平台。
+
+<div align="center">
+
+**打开 GPU 软件栈黑盒，从一次 MMIO 写入追踪到一个真实 token**
+
+</div>
+
+---
+
+## ✨ 项目亮点
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+### 🧠 RVOS 原生 KMD
+
+在非 Linux guest 中实现 PCI ECAM、BAR 分配、Sv39 MMIO、INTx→PLIC、DMA、ring、fence、
+IRQ、watchdog 和 reset，不依赖 DRM、`libcuda.so` 或 ROCm。
+
+</td>
+<td width="50%" valign="top">
+
+### 🗺️ 独立 GPUVM
+
+每个 context 拥有 32 位两级 GPU 页表、GPUVA 空间和 16 项 context-tagged TLB；支持
+R/W/X 权限、page fault、range invalidate 与销毁零泄漏。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### ⚙️ 原子异步 VM_BIND
+
+VA reservation、物理 BO 与 VMA 映射分离；支持 fixed reserve、空洞复用、split/merge、
+partial unmap、protect、shadow transaction、in/out fence 和失败整批回滚。
+
+</td>
+<td width="50%" valign="top">
+
+### 🔄 CUDA 风格异构门面
+
+提供 `tgpuMalloc`、`tgpuMemcpy`、stream/event、`tgpuDim3`、grid/block launch 和
+`tgpuDeviceSynchronize`，同时保留显式 context/BO API 作为 KMD 精确测试接口。
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### 🧵 RV32 SIMT 与算子栈
+
+实现 RV32I/M/F warp/lane 解释器、active mask、min-PC 分歧调度和 warp shuffle，运行
+GEMM、RMSNorm、RoPE、Softmax、Attention、Gated MLP 等算子。
+
+</td>
+<td width="50%" valign="top">
+
+### 🤖 Qwen 端到端推理
+
+贯通 24 层 Qwen2-0.5B-Instruct FP32 decode、device-side KV cache、真实 LM head 与设备
+argmax；融合后每层命令由 25 条降至 10 条。
+
+</td>
+</tr>
+</table>
+
+---
+
+## 📦 技术栈
+
+<div align="center">
+
+[![RISC-V](https://img.shields.io/badge/RISC--V-RV64%20OS%20%7C%20RV32IMF%20SIMT-bf1e2e)]()
+[![QEMU](https://img.shields.io/badge/QEMU-10.2.50-ffcc00)]()
+[![C](https://img.shields.io/badge/C-KMD%20%7C%20UMD%20%7C%20Runtime-555555)]()
+[![PCIe](https://img.shields.io/badge/PCIe-ECAM%20%7C%20BAR%20%7C%20INTx-0077b6)]()
+[![GPUVM](https://img.shields.io/badge/GPUVM-L1%2FL2%20%7C%20TLB%20%7C%20VM__BIND-8a2be2)]()
+[![AI](https://img.shields.io/badge/AI-Qwen2--0.5B%20FP32-76b900)]()
+
+</div>
+
+---
+
+## 🧩 项目矩阵
+
+<table>
+<tr>
+<td width="33%" align="center" valign="top">
+
+### [QEMU GPGPU](camp-rvosgpgpu/hw/gpgpu/)
+
+PCI 设备、BAR0/BAR2/BAR4、command ring、DMA、IRQ、GPU MMU/TLB、RV32 SIMT 和
+FP32 fast-kernel 后端。
+
+</td>
+<td width="33%" align="center" valign="top">
+
+### [RVOS KMD](quard-star/os/src/gpgpu_runtime.c)
+
+设备初始化、ring/doorbell、fence、PLIC IRQ、Blocked→Ready 唤醒、watchdog、reset 和
+性能计数器。
+
+</td>
+<td width="33%" align="center" valign="top">
+
+### [GPUVM / UAPI](quard-star/os/src/gpgpu_umd.c)
+
+context、BO、GPUVA、两级页表、VMA treap、异步 VM_BIND、stream/event、用户复制和
+所有权校验。
+
+</td>
+</tr>
+<tr>
+<td width="33%" align="center" valign="top">
+
+### [tgpu Runtime](quard-star/os/include/timeros/tgpu_runtime_api.h)
+
+CUDA 风格 current device/context、device pointer、malloc/free/memcpy、dim3、stream、
+event、device synchronize 与错误接口。
+
+</td>
+<td width="33%" align="center" valign="top">
+
+### [SIMT 与算子](quard-star/os/gpu-kernels/)
+
+RV32 汇编 kernel、warp/lane 执行、基础算子、Transformer 融合算子和逐层性能归因。
+
+</td>
+<td width="33%" align="center" valign="top">
+
+### [Qwen 与复现文档](docs/移植-P00-项目二从零复现总入口.md)
+
+模型资产、24 层 decode、数值 oracle、多问题真实性测试，以及 P00–P23 全链路复现手册。
+
+</td>
+</tr>
+</table>
+
+<details>
+<summary>📁 根目录与构建入口</summary>
+
+| 路径 | 职责 |
+|---|---|
+| `shared/gpgpu_abi.h` | QEMU设备与RVOS KMD共用的wire ABI唯一真源 |
+| `camp-rvosgpgpu/` | QEMU 10.2.50、quard-star平台、GPGPU设备与QTest |
+| `quard-star/` | ROM Loader、OpenSBI、RVOS、KMD/UMD、算子与用户程序 |
+| `linux-gpgpu-reference/` | Linux协议、算子和数值参考，不是最终运行路径 |
+| `model-assets/` | Qwen FP32权重、sincos和tokenizer资产 |
+| `docs/` | P00–P23设计、源码和完整复现文档 |
+| `rvosgpgpu.sh` | `deps/build/run/all`统一入口 |
+| `build-rvosgpgpu.sh` | 构建QEMU/RVOS并执行17+10项QTest |
+| `run-rvosgpgpu.sh` | 整机启动、Qwen生成、内存统计与硬断言 |
+
+</details>
+
+---
+
+## 🏗️ 系统链路
 
 ```text
-ROM Loader → OpenSBI → RVOS → UMD → RVOS KMD → PCIe/MMIO
-           → GPGPU 两级页表/context TLB → command ring
-           → RV32 SIMT/fast kernel → IRQ/fence
-           → Qwen2-0.5B FP32 decode
+ROM Loader → OpenSBI → RVOS → tgpu UMD → RVOS KMD
+           → PCIe ECAM / BAR / DMA → command ring → BAR4 doorbell
+           → context_id → L1/L2 GPU page walk → context-tagged TLB
+           → RV32 SIMT / fast kernel → fence → INTx → PLIC → task wakeup
+           → Qwen2-0.5B FP32 decode → LM head → device argmax
 ```
 
-项目重点不是模拟某一款 NVIDIA 或 AMD GPU 的寄存器，而是把现代 GPGPU 驱动中最关键的
-对象、同步、地址空间、错误恢复和性能归因机制，收敛为一套可以从源码重建、逐层测试的
-RVOS 原生实现。
+### KMD 控制面
 
-## 1. 核心成果
+RVOS KMD 不是简单的 MMIO wrapper，而是负责以下安全与生命周期合同：
 
-### 1.1 从设备模型到模型推理的完整闭环
+- 枚举 PCI 设备、探测并分配 BAR、开启 Memory Space 与 Bus Master；
+- 校验 task owner、opaque handle generation、GPUVA 范围、R/W/X 权限和整数溢出；
+- 发布 64 字节 descriptor，维护单调 ring head/tail 和 seqno fence；
+- 通过 BAR4 doorbell 通知设备，由 PLIC IRQ 唤醒 Blocked 任务；
+- 传播 illegal command、page fault、timeout 和 reset 错误；
+- context 销毁时回收 VMA、BO、L2 和 root 页表页。
 
-- 在 QEMU 10.2.50 中实现 PCI GPGPU 设备，包含 BAR/MMIO、4 GiB 稀疏 VRAM、
-  PCI DMA、INTx、command ring、doorbell、fence、watchdog、reset 和性能计数器。
-- RVOS 原生实现 PCI ECAM 枚举、BAR 分配、Sv39 MMIO 映射、PLIC IRQ、KMD、
-  UAPI 和轻量 UMD，不依赖 Linux DRM、`libcuda.so` 或 ROCm。
-- RV32 SIMT 解释器执行基础 kernel；FP32 fast-kernel 后端执行数值等价的模型热点，
-  最终运行 Qwen2-0.5B-Instruct 的 24 层 Transformer 和设备端 argmax。
+### GPUVA 与异步 VM_BIND
 
-### 1.2 具有工程语义的提交与恢复路径
-
-命令不是通过“写寄存器后一直轮询”完成，而是沿以下路径流动：
+GPGPU 使用独立于 CPU Sv39 的 32 位两级地址空间：
 
 ```text
-UMD request
-  → KMD检查任务所有权、handle代际和GPUVA权限
-  → 填写64字节descriptor并发布ring tail
-  → BAR4 doorbell
-  → 设备异步消费64项VRAM ring
-  → GPU页表翻译并执行DMA/kernel
-  → 先写completion和error，再推进fence
-  → INTx → PLIC → RVOS ISR
-  → Blocked任务按seqno转回Ready
+GPUVA[31:24] → L1 PDE → GPUVA[23:16] → L2 PTE → 64 KiB physical VRAM page
 ```
 
-ring 的 head/tail 使用单调序号；descriptor 发布与消费使用 acquire/release 顺序；
-超时触发 reset generation 更新，旧 fence 会返回明确错误，不能错误匹配新一代提交。
-这条路径同时覆盖正常完成、ring wrap、非法命令、page fault、hang、reset 和伪中断。
-BAR0 的 64 位计数器分别记录命令类型、DMA 字节、doorbell、执行时间、融合次数、
-TLB hit/miss/page walk、范围失效和 VM fault，使协议、算子与地址翻译开销可以分层归因。
+L1/L2 各 256 项；leaf PTE 携带 `VALID/LEAF/R/W/X`。TLB 以
+`{context_id, generation, VPN}` 标记，避免不同 context 或 reset 代际错误复用翻译。
 
-### 1.3 KMD 管理的 GPUVA、两级页表和异步 VM_BIND
+一次 VM_BIND batch 最多包含 32 个 MAP/UNMAP/PROTECT 操作。KMD 先在 shadow VMA 树验证
+整批操作并预分配页表页，成功后一次发布 PTE、合并范围并执行一次 TLB invalidate；任何
+操作失败都不会改变已发布地址空间。
 
-地址管理不再把 VRAM offset 直接暴露给普通用户任务：
+### 提交、同步与恢复
 
-- 每个 context 拥有独立 GPUVA 空间、两级页表和代际号；系统 context 为 0，
-  用户 context 为 1–8。
-- GPGPU 使用独立于 CPU Sv39 的 32 位两级页表：`L1[31:24] → L2[23:16]
-  → page offset[15:0]`。L1/L2 各 256 项；L1 PDE 保存 `VALID + L2 table base`，
-  L2 leaf PTE 保存 `VALID/LEAF/R/W/X + physical VRAM page`，数据页为 64 KiB。
-- 16 项全相联 GPU TLB 使用
-  `{context_id, generation, VPN}` 标签，并检查 R/W/X 权限。
-- 取指、kernel args、RV32 load/store 以及 fast-kernel 参数访问统一经过 GPUVM；
-  DMA offset 只保留为 KMD 受控的数据搬运和页表后端。
-- GPUVA manager 使用区间 treap 管理 reservation 和 VMA，支持 first-fit 空洞复用、
-  fixed reserve、VMA split/merge、部分 unmap 和 protect。
-- VA reservation、物理 BO、VMA mapping 三种生命周期相互独立，避免“释放虚拟地址
-  等于立刻销毁物理对象”的耦合。
-- 一批 VM_BIND 最多包含 32 项 map/unmap/protect，并携带输入、输出 timeline fence。
-  KMD 先在 shadow VMA 树中完成整批验证和页表页预分配，成功后才一次发布 PTE、
-  合并失效范围并执行一次 range TLB invalidate；失败时不改变已发布地址空间。
-- GPUVM、页表页/BO allocator 和 selector 式 VM MMIO 窗口均使用 IRQ-safe spinlock；
-  context 销毁时回收 VMA、BO、L2 和 root 页表页。
+`tgpuDeviceSynchronize()`在KMD锁内捕获调用前的default stream、全部活动stream、最新
+VM_BIND fence 和 reset generation，随后释放锁等待。它不会因其他线程继续提交而无限延长，
+并返回本次快照观察到的首个异步执行错误。
 
-这里借鉴的是 DRM GPUVM、异步 VM_BIND、NVIDIA UVM TLB batching 和 AMDGPU VMID
-背后的工程原则，不是复制这些驱动的 ABI 或硬件页表格式。
+watchdog 触发 reset 后 generation 递增，旧 fence 返回 stale，不能与新一代相同 seqno
+错误匹配。compute fence等待使用RVOS scheduler的`Running → Blocked → IRQ wake → Ready`
+路径；异步VM_BIND的软件timeline也被纳入同一个DeviceSynchronize入口水位。
 
-### 1.4 SIMT、算子与 Transformer 图优化
+---
 
-设备侧包含 RV32I/M/F warp/lane 解释执行、active mask、min-PC 分歧调度、
-shuffle 和线程/线程块索引。基础 kernel 覆盖 GEMM、RMSNorm、RoPE、Softmax、
-QK/PV attention、SiLU、逐元素运算、embedding 和 argmax。
+## 💻 异构编程模型
 
-Qwen 热点进一步形成 18 个 FP32 fast-kernel ABI，其中主要融合边界包括：
-
-- GEMM + bias/residual；
-- SwiGLU 与 gated MLP；
-- Q/K/V projection；
-- KV append；
-- attention decode。
-
-一次 decoder layer 的设备命令经历 `25 → 15 → 12 → 10` 的收敛过程，最终较基础图
-减少 60% 提交；Gated MLP 融合避免 `50,429,952` 字节中间 VRAM 流量。fast-kernel
-并未使用预置 token 或跳过模型层，而是在设备后端读取相同 VRAM 权重和参数，保持严格
-FP32 累加顺序，再由真实 LM head 与 argmax 生成 token。
-BAR2 使用 `MAP_NORESERVE` 保留稀疏地址空间，模型权重以文件后备映射直接进入 VRAM；
-fast-kernel 使用常驻 worker pool，避免每条模型命令反复创建线程或复制完整权重。
-
-## 2. 以 KMD 为核心的系统架构
-
-RVOS KMD 是整个项目的控制面，而不是一层简单的 MMIO 包装。它负责五类关键工作：
-
-1. **设备生命周期**：完成 PCI ECAM 枚举、BAR size probe 与分配、Bus Master 使能、
-   BAR 映射、PLIC IRQ 注册、设备初始化和 reset 后重新建链。
-2. **GPU 内存管理**：维护 context、VA reservation、BO、VMA 和页表页；把 UMD 的
-   GPUVA 请求转换成 L1/L2 PTE 更新，并负责权限、引用计数、锁和销毁顺序。
-3. **提交与同步**：校验 descriptor，向 64 项 command ring 发布命令，通过 BAR4
-   doorbell 通知设备，以 seqno fence、stream/event 和 IRQ wake 表达完成依赖。
-4. **隔离与安全**：校验任务所有权、opaque handle 代际、GPUVA 范围与 R/W/X 权限；
-   普通 UMD 不能访问裸 BAR、任意物理 VRAM offset 或未注册 kernel 地址。
-5. **故障恢复与观测**：传播 page fault、非法命令和 timeout，维护 reset generation，
-   让旧 fence 明确失败，并读取命令、DMA、TLB、VM fault、IRQ 和融合算子计数器。
-
-CPU 与 GPU 地址翻译由 KMD 清晰分工：RVOS 的 Sv39 页表只负责 CPU 访问 ECAM、PLIC
-和 PCI BAR；GPGPU 两级页表负责设备取指、kernel args、RV32 load/store 及 fast-kernel
-访存。KMD 创建和发布页表，QEMU GPGPU 执行 page walk，TLB 以 context 和 generation
-隔离翻译缓存，VM_BIND 后由 KMD 发起精确的范围失效。
-
-QEMU 设备和 RVOS KMD 共同包含同一份 `shared/gpgpu_abi.h`。该文件是寄存器、
-descriptor、opcode、错误码、GPGPU 两级页表格式和 fast-kernel ID 的唯一 wire ABI
-真源，避免设备和驱动各自维护一套“看起来相同”的常量。
-
-## 3. CPU–GPU 异构编程模型
-
-RVOS CPU 是控制端：创建 context、管理内存对象、准备 kernel args 并提交命令；
-GPGPU 是执行端：通过独立 GPUVA 读取指令、参数和数据。CPU Sv39 虚拟地址不能直接作为
-GPU 指针，GPUVA 也不能由普通 RVOS 用户程序直接解引用，数据所有权必须经过 KMD 转换。
-
-### 3.1 CPU 和 GPU 如何交换数据
-
-RVOS KMD 只把 BAR2 前 16 MiB 控制窗口映射进 CPU Sv39，用于 command ring、GPU
-页表页和小型控制对象；普通用户任务拿不到该 BAR 地址。大块 BO 位于设备区，不建立
-CPU 普通内存映射，CPU 与 GPU 之间通过 KMD 管理的 PCI DMA 显式搬运。这样既避免把
-4 GiB BAR2 全部映入 RVOS，也把控制元数据访问和模型数据传输分成两条路径。
-
-一次普通异构计算按以下顺序完成：
-
-1. CPU 在 RVOS 用户地址空间准备输入和 kernel args。
-2. CUDA 风格门面中的 `tgpuMalloc()` 创建 VRAM BO、预留 GPUVA，并通过 VM_BIND 建立
-   两级页表映射；返回的 `device_ptr` 只能由 GPGPU 使用。旧的显式对象 API 仍可供底层
-   测试使用。
-3. `tgpuMemcpy(..., TGPU_MEMCPY_HOST_TO_DEVICE)` 先安全复制 RVOS 用户页，再由 KMD
-   通过 4 KiB bounce buffer 和 PCI DMA 写入 BO 的物理 VRAM。
-4. `tgpuLaunchKernel()` 把 GPUVA 参数、grid、block 和 stream 编入 command ring；
-   调用在命令发布后返回，实际完成状态由 stream fence 表示。
-5. GPGPU 以 `context_id` 选择 L1 root，经 L1/L2 page walk 或 context-tagged TLB
-   把 GPUVA 翻译为物理 VRAM，再执行 RV32 kernel 或等价 fast-kernel。
-6. 设备完成后先发布结果和错误码，再更新 fence 并触发 INTx；RVOS KMD 在 PLIC ISR
-   中唤醒等待任务。
-7. CPU 可通过 event/stream 等待某个完成点，也可调用 `tgpuDeviceSynchronize()` 等待
-   调用前已发布到当前 context 的全部 compute 与 VM_BIND 工作，随后用 Device-to-Host
-   `tgpuMemcpy()` 取回结果。
-
-新应用应包含 `timeros/tgpu_runtime_api.h`，使用 CUDA 风格门面：
+CPU 负责资源与提交，GPU 负责 device address space 中的执行。CPU Sv39 指针不能直接作为
+GPUVA，GPU device pointer 也不能被普通用户代码直接解引用；数据通过 KMD 管理的 DMA 在
+host memory 与 GPU global memory 之间移动。
 
 ```c
 #include <timeros/tgpu_runtime_api.h>
@@ -165,6 +262,7 @@ tgpuStreamCreate(&stream);
 tgpuMalloc(&input_dev, bytes);
 tgpuMalloc(&output_dev, bytes);
 tgpuMalloc(&args_dev, sizeof(args));
+
 tgpuMemcpy(input_dev, input, bytes, tgpuMemcpyHostToDevice);
 tgpuMemcpy(args_dev, &args, sizeof(args), tgpuMemcpyHostToDevice);
 
@@ -172,176 +270,180 @@ tgpuLaunchKernelById(kernel_id, args_dev,
                      TGPU_GRID(grid_x, grid_y, grid_z),
                      TGPU_BLOCK(block_x, block_y, block_z),
                      dynamic_shared_bytes, stream);
+
 tgpuDeviceSynchronize();
 tgpuMemcpy(output, output_dev, bytes, tgpuMemcpyDeviceToHost);
 ```
 
-`tgpuDim3`、`TGPU_GRID()` 和 `TGPU_BLOCK()` 表达 CUDA 风格的三维执行几何；kernel
-仍由本项目的数值 `kernel_id` 注册表选择，而不是 CUDA function pointer、PTX 或 SASS。
-旧的显式 context/BO UMD 调用序列如下，继续作为 KMD 精确测试接口：
+`tgpuDim3`、`TGPU_GRID()`和`TGPU_BLOCK()`表达三维执行几何。设备按照
+`grid → block → warp → lane`展开，一个warp为32 lane；kernel仍由本项目数值ID注册表选择，
+不执行PTX/SASS，也不把host function pointer伪装成GPU kernel。
 
-```c
-tgpuMalloc(context, &input_bo, &input_gva, bytes);
-tgpuMalloc(context, &output_bo, &output_gva, bytes);
-tgpuMemcpy(context, input_bo, 0, input, bytes,
-           TGPU_MEMCPY_HOST_TO_DEVICE);
+---
 
-tgpuLaunchKernel(context, stream, kernel_id, args_bo, 0,
-                 grid, block, dynamic_shared_bytes);
-tgpuEventRecord(context, done, stream);
-tgpuEventSynchronize(context, done);
+## 🧮 算子与模型优化
 
-tgpuMemcpy(context, output_bo, 0, output, bytes,
-           TGPU_MEMCPY_DEVICE_TO_HOST);
-```
+基础 kernel 覆盖向量运算、GEMM、RMSNorm、RoPE、Softmax、QK/PV attention、SiLU、
+embedding、argmax、shuffle 和 divergence。Qwen 热点进一步形成 18 个 FP32 fast-kernel
+ABI，主要融合边界包括：
 
-当前 `tgpuMemcpy()` 是同步接口：复制前会等待该 context 的默认 stream 和所有活动
-stream，然后按 4 KiB 分块搬运。因此它保证数据可见性，但还没有 pinned user pages、
-scatter/gather DMA、stream-ordered async memcpy 或计算/传输重叠。
+- GEMM + bias/residual；
+- SwiGLU 与 gated MLP；
+- Q/K/V projection；
+- KV append；
+- attention decode。
 
-### 3.2 与 CUDA 内存和同步概念的对应关系
+一次 decoder layer 的提交经历 `25 → 15 → 12 → 10` 条命令的收敛，最终减少 60%；
+Gated MLP 融合避免 `50,429,952 B` 中间 VRAM 流量。fast-kernel读取相同GPUVA权重与参数，
+保持FP32累加顺序；最终token仍来自真实LM head和device argmax。
 
-| CUDA 概念 | RVOS GPGPU 对应能力 | 当前语义与边界 |
-|---|---|---|
-| `cudaMalloc` | `tgpuMalloc` | 分配 GPU global memory；返回 GPUVA，CPU 不可直接解引用 |
-| CUDA Driver VMM | `tgpuVaReserve` + `tgpuMemCreate` + `tgpuVmBind` | VA、物理 BO、映射和权限分离，支持异步 batch 与 fence |
-| `cudaMemcpy` | `tgpuMemcpy` | 支持 H2D/D2H；当前为 context 同步后的 4 KiB bounce DMA |
-| CUDA stream | `TgpuStream` | 每个 stream 保存最后一次提交 fence；最多 8 个显式 stream 和一个默认 stream |
-| CUDA event | `TgpuEvent` | 支持 record/query/synchronize，用于等待某个 stream 完成点 |
-| `cudaStreamSynchronize` | `tgpuStreamSynchronize` | 等待指定 stream 的最后一个 seqno fence |
-| `cudaDeviceSynchronize` | `tgpuDeviceSynchronize()` | 快照并等待调用前当前 context 的默认流、所有活动显式流、已提交 VM_BIND fence 和 reset generation；通过 Blocked/IRQ wake 等待并返回首个异步错误 |
-| `cudaMallocManaged` | **尚未实现** | 没有 CPU/GPU 同指针、按需迁移、HMM、replayable page fault 或自动一致性 |
-| CUDA block shared memory | 仅有 launch 字段和 64 KiB 上限检查 | 尚未实现可由 RV32 load/store 访问的 per-block scratchpad，不能宣称等价于 `__shared__` |
+---
 
-`cudaMalloc` 本身分配的是 GPU global memory，并不分配 CUDA shared memory；shared
-memory 是 block 内线程协作使用的片上 scratchpad。当前项目的 `tgpuMalloc` 对应前者，
-而不是后者。GPGPU 两级页表解决的是独立 device global address space 和 context 隔离，
-也不等同于 `cudaMallocManaged` 的统一内存迁移机制。
+## 📊 验证结果
 
-### 3.3 Grid、Block、Thread 与 Warp
-
-`tgpuLaunchKernel()` 接收三维 `grid[3]`、三维 `block[3]` 和动态 shared-memory 字节数。
-设备按 `grid.z/y/x → block → warp → lane` 展开执行：
-
-- 每个 block 最多 1,024 个 thread；整个 grid 最多 1,048,576 个 block。
-- 每个 warp 固定为 32 个 lane；不足 32 个 thread 的最后一个 warp 使用 active mask。
-- RV32 kernel 通过自定义 `mhartid` 获取线性执行身份：高位为 linear block ID，
-  中间位为 warp ID，低 5 位为 lane ID。
-- 分支由每 lane PC 与 active mask 表示，解释器选择最小活动 PC 推进，支持分歧路径和
-  warp shuffle；这是一种可测试的软件 SIMT 模型，不是 NVIDIA 硬件 reconvergence。
-- ABI 虽保留三维 grid/block 几何，但当前汇编 kernel 主要使用线性 thread 身份，
-  尚未提供与 CUDA `threadIdx/blockIdx/blockDim/gridDim` 完全兼容的内建变量 ABI。
-- QEMU 当前按 block、warp 顺序解释执行，不模拟真实 SM 并发驻留、occupancy、warp
-  scheduler 或硬件抢占，因此几何语义可验证，墙钟性能不能解释为真实 GPU 并行度。
-
-## 4. 可验证结果
-
-以下结果均由构建或运行脚本中的硬断言检查，而不是 README 中的人工描述：
+以下结果由构建或运行脚本中的硬断言检查，不是人工填写的宣传数字：
 
 | 门禁 | 当前结果 | 证明的能力 |
 |---|---:|---|
-| GPGPU device QTest | 17/17，100/100 | BAR、MMIO、DMA、RV32、ring、IRQ、异常与 reset |
-| KMD/ABI QTest | 10/10 | 共享 ABI、两级页表、fence、RAS、context/TLB 隔离与 page fault |
-| GPUVA 随机状态机 | 100,000 次 | reserve/map/protect/unmap、split/merge 与空洞复用 |
-| VM_BIND 整机门禁 | 5 批/5 次发布/5 次范围失效 | 原子 batch、依赖 fence 和失效合并 |
-| context 销毁 | VMA=0、BO=0、PT page=0 | 跨对象生命周期无泄漏 |
-| Transformer 提交 | 25 → 10 条/层 | 融合后每层命令减少 60% |
-| 融合 MLP | 避免 50,429,952 B | 中间 gate/up/activation VRAM 流量归因 |
-| 完整推理 | 24 层、真实 token、GPU fault=0 | RVOS KMD 到设备 argmax 的端到端闭环 |
-| CUDA 风格 UMD 门面 | UAPI 3、2 streams、VM fence 已完成 | current device/context、pointer malloc/memcpy、dim3 launch、device synchronize 与 error API |
+| GPGPU device QTest | **17/17，100/100** | BAR、MMIO、DMA、RV32、ring、IRQ、异常与reset |
+| KMD/ABI QTest | **10/10** | 共享ABI、GPUVM、fence、RAS、context/TLB隔离与fault |
+| GPUVA随机状态机 | **100,000次** | reserve/map/protect/unmap、split/merge与空洞复用 |
+| VM_BIND整机门禁 | **5/5批** | 原子batch、依赖fence、一次发布和范围失效 |
+| context销毁 | **VMA=0、BO=0、PT page=0** | GPUVA、显存和页表生命周期无泄漏 |
+| CUDA风格门面 | **UAPI 3、2 streams** | pointer API、dim3 launch、VM fence与device sync |
+| Transformer提交 | **25 → 10条/层** | 融合后每层命令减少60% |
+| 完整推理 | **24层、GPU fault=0** | RVOS→KMD/UMD→GPGPU→argmax端到端闭环 |
 
-在宿主空闲且资源充足的受控扫描中，纯 decode 曾达到约 `6.1–6.6 tokens/s`；最近一次
-完整联合门禁的固定问题和无答案 oracle 问题分别为 `4.953`、`5.570 tokens/s`。
-同一 WSL 内存配额下的高负载样本可降至约 `2.4–2.7 tokens/s`，因此吞吐只作为带
-宿主状态的测量值，不作为功能正确性的固定门槛。详细计时公式、原始字段和内存分类见
-[P20 Qwen 多问题真实性与吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
+最近一次整机门禁：
 
-## 5. 关键源码入口
+```text
+TGPU CUDA FACADE PASS uapi=3 streams=2 vm_fence=0000000000000007 generation=2 grid=1x1x1 block=32x1x1 value=32
+RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
+```
 
-| 路径 | 作用 |
-|---|---|
-| `shared/gpgpu_abi.h` | 设备与 KMD 共用的 wire ABI |
-| `camp-rvosgpgpu/hw/gpgpu/` | PCI 设备、GPUVM/TLB、RV32 SIMT 与 fast-kernel |
-| `camp-rvosgpgpu/tests/qtest/gpgpu-test.c` | 设备与 KMD/ABI 门禁 |
-| `quard-star/os/src/gpgpu_runtime.c` | RVOS KMD 的 ring、DMA、fence、IRQ 和 reset |
-| `quard-star/os/src/gpgpu_umd.c` | context/BO/stream/event、UAPI 与 VM_BIND |
-| `quard-star/os/src/gpuva.c` | GPUVA reservation/VMA 区间 treap |
-| `quard-star/os/include/timeros/tgpu_runtime_api.h` | CUDA 风格 `tgpu*` 类型、dim3、内存、stream/event 与同步门面 |
-| `quard-star/os/lib/tgpu_runtime_api.c` | current context、device-pointer registry、门面到显式 UMD 的适配 |
-| `quard-star/os/user/tgpucuda.c` | 双 stream、VM_BIND、device sync、grid/block 和错误语义整机门禁 |
-| `quard-star/os/gpu-kernels/` | RV32 基础算子 |
-| `quard-star/os/src/qwen.c` | Qwen 24 层推理和融合图提交 |
-| `linux-gpgpu-reference/` | Linux 协议、算子与数值对照，不是最终运行路径 |
+受控空闲宿主上的纯decode历史观测约为`6.1–6.6 tokens/s`；完整联合门禁样本为
+`4.953/5.570 tokens/s`，高宿主负载时曾降至`2.4–2.7 tokens/s`。吞吐不是功能门槛，必须
+连同宿主内存、线程与日志口径解释，详见
+[P20 Qwen多问题真实性与吞吐复现](docs/移植-P20-Qwen多问题真实性与吞吐复现.md)。
 
-## 6. 构建与复现
+---
 
-推荐 WSL2/Ubuntu 24.04 或原生 Ubuntu 24.04。完整模型运行前建议至少有 4 GiB
-`MemAvailable`；BAR2 的 4 GiB 是稀疏虚拟地址范围，不等于启动时提交 4 GiB RAM。
+## 🚀 快速开始
+
+推荐使用WSL2 Ubuntu 24.04或原生Ubuntu 24.04。完整模型运行前建议至少有4 GiB
+`MemAvailable`和15 GiB磁盘；BAR2的4 GiB是稀疏虚拟地址范围，不等于启动时提交4 GiB RAM。
+
+### 一键构建与运行
 
 ```bash
 # 首次安装依赖
 ./rvosgpgpu.sh deps
 
-# 校验模型哈希、构建QEMU与RVOS、执行17/17和10/10门禁、运行完整推理
+# 校验模型、构建QEMU/RVOS、执行全部QTest并运行完整推理
 ./rvosgpgpu.sh all
+```
 
-# 也可分阶段执行
+<details>
+<summary>📖 分阶段执行与预期门禁</summary>
+
+```bash
+# 只构建QEMU、用户程序、RVOS和固件，并执行17+10项QTest
 ./rvosgpgpu.sh build
+
+# 启动整机，运行GPUVA、VM_BIND、tgpu门面和Qwen门禁
 ./rvosgpgpu.sh run
 ```
 
-从零理解和重建项目应先阅读
-[P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)，再按 P01–P23
-顺序推进。只研究关键机制时，可直接进入：
+预期尾标记：
 
-- [P05 QEMU GPGPU 设备与 QTest](docs/移植-P05-造GPU设备与17项QTest.md)
-- [P15 KMD 与算子优化](docs/移植-P15-GPGPU-KMD与算子优化.md)
-- [P16 KMD 与算子深度优化手册](docs/移植-P16-KMD与算子深度优化复现手册.md)
-- [P19 异步 ring 与调度器等待](docs/移植-P19-异步Ring与调度器等待复现.md)
-- [P21 GPU 两级页表与 context TLB](docs/移植-P21-GPU两级页表与Context-TLB复现.md)
-- [P22 GPUVA 与异步 VM_BIND](docs/移植-P22-GPUVA与异步VM_BIND复现.md)
-- [P23 CUDA API与RVOS能力对应审计](docs/移植-P23-CUDA-API与RVOS能力对应审计.md)
+```text
+GPGPU_TESTS_PASS 17/17
+GPGPU_KMD_TESTS_PASS 10/10
+TGPU CUDA FACADE PASS ...
+RVOSGPGPU_RUN_PASS ... faults=0
+```
 
-## 7. 工程边界
+</details>
 
-- 这是 QEMU 中的软件设备和 RVOS KMD，不代表真实 RTX/RDNA 硬件性能。
-- RV32 SIMT ISA、command descriptor、页表和 UAPI 均为项目自定义格式，不与
-  CUDA、NVIDIA RM/UVM、ROCm、HSA 或 AMDGPU ioctl 二进制兼容。
-- fast-kernel 是 QEMU 设备后端中的等价执行路径；真实 RV32 解释器仍由基础 kernel
-  和 QTest 覆盖，但完整大模型默认不会逐条解释全部 GEMM 指令。
-- RTX 4060 Laptop GPU 只适合作为 CUDA 数值 oracle 和 Nsight 性能基线，不替代
-  RVOS、QEMU GPGPU 或 RV32 kernel。
-- 当前实现验证的是单机、最多 8 个用户 context 的隔离和生命周期；未实现真实硬件
-  抢占、可恢复缺页、`cudaMallocManaged` 式统一内存、HMM/userptr、完整 block shared
-  memory、跨进程 dma-buf 或多 GPU 迁移。
+---
 
-## 8. 官方参考资料与本项目取舍
+## 📖 复现文档
 
-以下资料用于提取设计原则。项目没有宣称实现对应厂商的私有硬件协议或兼容 ABI。
+完整文档保存在`docs/`，从零学习应先进入
+[P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)，再按P01–P23顺序推进。
 
-### NVIDIA
+| 学习方向 | 推荐文档 |
+|---|---|
+| QEMU设备、BAR、ring与QTest | [P05 造GPU设备与17项QTest](docs/移植-P05-造GPU设备与17项QTest.md) |
+| KMD、UAPI与算子调用链 | [P16 KMD与算子深度优化复现手册](docs/移植-P16-KMD与算子深度优化复现手册.md) |
+| scheduler阻塞与IRQ唤醒 | [P19 异步Ring与调度器等待](docs/移植-P19-异步Ring与调度器等待复现.md) |
+| 两级GPU页表与TLB | [P21 GPU两级页表与Context TLB](docs/移植-P21-GPU两级页表与Context-TLB复现.md) |
+| GPUVA与异步VM_BIND | [P22 GPUVA与异步VM_BIND](docs/移植-P22-GPUVA与异步VM_BIND复现.md) |
+| CUDA风格API与能力边界 | [P23 CUDA API与RVOS能力对应审计](docs/移植-P23-CUDA-API与RVOS能力对应审计.md) |
 
-- [CUDA Programming Model](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html)：参考 grid/block/thread、SIMT 和 host/device 分层；本项目使用自定义 RV32 ISA。
-- [CUDA Runtime Memory Management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html)：核对 `cudaMalloc`、`cudaMallocManaged` 与 `cudaMemcpy` 的准确语义，避免把 global、managed 和 shared memory 混为一谈。
-- [CUDA Runtime Device Management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__DEVICE.html)：以 `cudaDeviceSynchronize` 对照 RVOS 的 stream/event fence 与内部 context wait。
-- [CUDA Asynchronous Execution](https://docs.nvidia.com/cuda/cuda-programming-guide/02-basics/asynchronous-execution.html)：参考 stream/event 和显式完成点；RVOS 使用自定义 UAPI 与 seqno fence。
-- [CUDA Virtual Memory Management](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html)：参考 VA reserve、physical create、map 和 access 分离。
-- [NVIDIA Open GPU Kernel Modules](https://github.com/NVIDIA/open-gpu-kernel-modules)：参考开源 KMD/UVM 的模块边界、fault 信息和对象生命周期。
-- [NVIDIA UVM TLB batching](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/uvm_tlb_batch.c)：参考聚合页表更新范围后批量失效；没有复制 NVIDIA invalidate 命令。
+---
 
-### AMD
+## ⚠️ 工程边界
 
-- [AMDGPU Ring Buffer](https://docs.kernel.org/gpu/amdgpu/ring-buffer.html)：参考 rptr/wptr、producer-consumer 和 doorbell 发布语义。
-- [AMDGPU Driver Core](https://docs.kernel.org/gpu/amdgpu/driver-core.html)：参考 KMD 中 queue、IB、BO、VM 和 interrupt 的职责划分。
-- [AMDGPU GPUVM source](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c)：参考 per-VM 页表、VMID、更新 fence、TLB flush 和 fault 边界。
-- [AMD HIP Programming Model](https://rocm.docs.amd.com/projects/HIP/en/latest/understand/programming_model.html)：用于交叉核对 wavefront、work-group 和 SIMT/SIMD 抽象边界。
+- 这是QEMU软件设备与RVOS KMD，不代表RTX或RDNA真实硬件性能。
+- RV32 SIMT ISA、command descriptor、GPU页表和UAPI均为项目自定义格式，不兼容
+  CUDA、NVIDIA RM/UVM、ROCm、HSA或AMDGPU ioctl二进制ABI。
+- fast-kernel是设备后端中的数值等价路径；基础kernel和QTest仍覆盖RV32解释器，但完整模型
+  默认不会逐条解释全部GEMM指令。
+- 当前`tgpuMemcpy`支持H2H/H2D/D2H与Default方向推断，D2D明确返回NOT_SUPPORTED；尚未实现
+  async memcpy、pinned pages、scatter/gather DMA和计算/传输重叠。
+- 尚未实现`cudaMallocManaged`式统一内存、可恢复缺页迁移、完整block shared scratchpad、
+  真实硬件抢占、跨进程dma-buf或多GPU/NCCL数据通路。
+- RTX 4060 Laptop GPU只作为CUDA数值oracle与Nsight性能基线，不替代RVOS、QEMU设备或
+  RV32 kernel。
 
-### Linux DRM、QEMU 与 RISC-V
+---
 
-- [DRM GPUVM implementation](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_gpuvm.c)：参考 GPUVA mapping 元数据和物理 BO 生命周期分离。
-- [DRM VM_BIND locking](https://docs.kernel.org/gpu/drm-vm-bind-locking.html)：参考 VM、VMA、BO 和 fence 的锁顺序与销毁约束。
-- [DRM Asynchronous VM_BIND](https://docs.kernel.org/6.15/gpu/drm-vm-bind-async.html)：参考 operation batch、输入依赖和输出完成 fence。
-- [Linux DMA fences](https://docs.kernel.org/driver-api/dma-buf.html)：参考异步工作完成、错误传播和资源生命周期语义。
-- [QEMU Device Emulation](https://www.qemu.org/docs/master/devel/index.html)：参考 QOM、MemoryRegion、PCI 设备生命周期和 QTest 方法。
-- [RISC-V ISA Specifications](https://github.com/riscv/riscv-isa-manual)：作为 RV32I/M/F 解释执行的指令语义来源。
-- [OpenSBI Documentation](https://github.com/riscv-software-src/opensbi/tree/master/docs)：作为 M-mode 固件、platform ops 与 supervisor 入口约定来源。
+## 🔗 官方参考资料
+
+项目只吸收以下资料中的设计原则；没有复制厂商私有ABI或宣称硬件兼容。
+
+### NVIDIA / CUDA
+
+- [CUDA Programming Model](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html)：grid/block/thread、SIMT与host/device分层。
+- [CUDA Runtime Memory Management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__MEMORY.html)：global、managed、shared memory与copy语义边界。
+- [CUDA Runtime Device Management](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__DEVICE.html)：DeviceSynchronize与异步错误返回语义。
+- [CUDA Virtual Memory Management](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/virtual-memory-management.html)：VA reserve、physical create、map与access分离。
+- [NVIDIA Open GPU Kernel Modules](https://github.com/NVIDIA/open-gpu-kernel-modules)：KMD/UVM模块边界、fault信息与对象生命周期。
+- [NVIDIA UVM TLB batching](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/uvm_tlb_batch.c)：聚合页表更新范围后批量失效。
+
+### AMD / Linux DRM
+
+- [AMDGPU Ring Buffer](https://docs.kernel.org/gpu/amdgpu/ring-buffer.html)：rptr/wptr、producer-consumer与doorbell发布。
+- [AMDGPU Driver Core](https://docs.kernel.org/gpu/amdgpu/driver-core.html)：queue、IB、BO、VM与interrupt职责划分。
+- [AMDGPU GPUVM](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c)：per-VM页表、VMID、更新fence与TLB flush。
+- [DRM GPUVM](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/drm_gpuvm.c)：GPUVA mapping元数据与BO生命周期分离。
+- [DRM VM_BIND Locking](https://docs.kernel.org/gpu/drm-vm-bind-locking.html)：VM、VMA、BO与fence的锁顺序。
+- [DRM Asynchronous VM_BIND](https://docs.kernel.org/6.15/gpu/drm-vm-bind-async.html)：operation batch、输入依赖和输出完成fence。
+- [Linux DMA Fence](https://docs.kernel.org/driver-api/dma-buf.html)：异步工作完成、错误传播和资源生命周期。
+
+### QEMU / RISC-V
+
+- [QEMU Device Emulation](https://www.qemu.org/docs/master/devel/index.html)：QOM、MemoryRegion、PCI设备生命周期与QTest。
+- [RISC-V ISA Specifications](https://github.com/riscv/riscv-isa-manual)：RV32I/M/F解释执行语义。
+- [OpenSBI Documentation](https://github.com/riscv-software-src/opensbi/tree/master/docs)：M-mode固件、platform ops与Supervisor入口。
+
+---
+
+## 📜 许可证
+
+本项目采用 [GNU Affero General Public License v3.0](LICENSE)。仓内引入或参考的第三方组件
+仍分别遵循其原始许可证。
+
+---
+
+<div align="center">
+
+## 🌟 学习、复现与改进
+
+如果这个项目帮助你理解GPU驱动、GPU虚拟内存或异构计算，欢迎在
+[Gitee仓库](https://gitee.com/bravexyz/qemucamp-rvos-gpgpu)中提出问题和改进建议。
+
+**从RVOS到GPGPU，从页表和ring到一个真实生成的token。**
+
+</div>
