@@ -62,6 +62,7 @@ static u32 system_vm_generation = 1;
 static u64 system_l2[GPGPU_VM_TABLE_ENTRIES]
     __attribute__((aligned(16)));
 static RvosSpinLock vm_mmio_lock = RVOS_SPINLOCK_INITIALIZER;
+static RvosSpinLock ring_submit_lock = RVOS_SPINLOCK_INITIALIZER;
 
 int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
                            bool enable)
@@ -467,7 +468,8 @@ static int validate_command(const GPGPUCommand *command)
     if (!command) {
         return -1;
     }
-    is_dma = command->opcode == GPGPU_CMD_DMA;
+    is_dma = command->opcode == GPGPU_CMD_DMA ||
+             command->opcode == GPGPU_CMD_DMA_2D;
     if (command->version != GPGPU_CMD_VERSION ||
         (command->opcode != GPGPU_CMD_DISPATCH && !is_dma) ||
         (command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
@@ -476,11 +478,15 @@ static int validate_command(const GPGPUCommand *command)
         return -1;
     }
     if (is_dma) {
-        return (command->kernel_addr & 3) ||
-               (command->kernel_args & 3) ||
-               !command->grid_dim[0] ||
-               (command->grid_dim[0] & 3) ||
-               command->grid_dim[0] > GPGPU_DMA_MAX_BYTES ? -1 : 0;
+        if (command->opcode == GPGPU_CMD_DMA) {
+            return !command->grid_dim[0] ||
+                   command->grid_dim[0] > GPGPU_DMA_MAX_BYTES ? -1 : 0;
+        }
+        return !command->grid_dim[0] || !command->grid_dim[1] ||
+               command->grid_dim[0] > command->grid_dim[2] ||
+               command->grid_dim[0] > command->block_dim[0] ||
+               (u64)command->grid_dim[0] * command->grid_dim[1] >
+                   GPGPU_DMA_MAX_BYTES ? -1 : 0;
     }
     if ((command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
         command->kernel_addr > 0xffffffffULL ||
@@ -496,8 +502,8 @@ static int validate_command(const GPGPUCommand *command)
     return 0;
 }
 
-int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
-                     GpuFence *fence)
+static int gpu_submit_batch_locked(const GPGPUCommand *commands, u32 count,
+                                   GpuFence *fence)
 {
     u32 head;
     u32 status;
@@ -544,6 +550,16 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
     mmio_release();
     mmio_write32(doorbell_base + GPGPU_DOORBELL_SUBMIT, ring_tail);
     return 0;
+}
+
+int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
+                     GpuFence *fence)
+{
+    reg_t flags = spin_lock_irqsave(&ring_submit_lock);
+    int status = gpu_submit_batch_locked(commands, count, fence);
+
+    spin_unlock_irqrestore(&ring_submit_lock, flags);
+    return status;
 }
 
 int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
@@ -693,8 +709,22 @@ u32 gpu_reset_generation(void)
 
 static int gpu_timeout_recover(u64 seqno)
 {
-    printk("GPU wait timeout seq=%lx status=%x error=%x\n",
+    int result = gpu_check_seqno(seqno);
+
+    /*
+     * The completion IRQ may land after the wait loop's deadline check but
+     * before recovery starts.  Re-read the monotonic completion timeline at
+     * the recovery boundary; otherwise an already completed fence can be
+     * turned into TGPU_ERROR_STALE by an unnecessary engine reset.
+     */
+    if (result) {
+        return result > 0 ? 0 : result;
+    }
+    printk("GPU wait timeout seq=%lx completed=%lx head=%d tail=%d "
+           "status=%x error=%x\n",
            seqno,
+           read_seqno(GPGPU_REG_COMPLETED_SEQ_LO),
+           mmio_read32(control_base + GPGPU_REG_RING_HEAD), ring_tail,
            mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS),
            mmio_read32(control_base + GPGPU_REG_ERROR_STATUS));
     device.failed++;

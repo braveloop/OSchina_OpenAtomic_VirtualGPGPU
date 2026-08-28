@@ -28,6 +28,10 @@ static void gpgpu_ring_async_tick(void *opaque);
 static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
                                uint64_t vram_offset, uint32_t size,
                                bool from_vram);
+static bool gpgpu_dma_transfer_2d(GPGPUState *s, uint64_t guest_addr,
+                                  uint64_t vram_offset, uint32_t width,
+                                  uint32_t height, uint32_t guest_pitch,
+                                  uint32_t vram_pitch, bool from_vram);
 
 /* Long enough for the guest to leave the submitting syscall and block, while
  * remaining negligible compared with a complete model run. */
@@ -127,7 +131,8 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     command.shared_mem_size = le32_to_cpu(command.shared_mem_size);
     command.flags = le32_to_cpu(command.flags);
 
-    is_dma = command.opcode == GPGPU_CMD_DMA;
+    is_dma = command.opcode == GPGPU_CMD_DMA ||
+             command.opcode == GPGPU_CMD_DMA_2D;
     if (command.version != GPGPU_CMD_VERSION ||
         (command.opcode != GPGPU_CMD_DISPATCH && !is_dma) ||
         (command.flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
@@ -135,11 +140,15 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
         (command.flags & GPGPU_CMD_CONTEXT_MASK) >= GPGPU_VM_MAX_CONTEXTS ||
         !command.seqno || command.seqno <= s->ring.last_seq ||
         (!is_dma && (command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM)) ||
-        (is_dma && ((command.kernel_addr & 3) ||
-                    (command.kernel_args & 3) ||
-                    !command.grid_dim[0] ||
-                    (command.grid_dim[0] & 3) ||
-                    command.grid_dim[0] > GPGPU_DMA_MAX_BYTES))) {
+        (command.opcode == GPGPU_CMD_DMA &&
+         (!command.grid_dim[0] ||
+          command.grid_dim[0] > GPGPU_DMA_MAX_BYTES)) ||
+        (command.opcode == GPGPU_CMD_DMA_2D &&
+         (!command.grid_dim[0] || !command.grid_dim[1] ||
+          command.grid_dim[0] > command.grid_dim[2] ||
+          command.grid_dim[0] > command.block_dim[0] ||
+          (uint64_t)command.grid_dim[0] * command.grid_dim[1] >
+              GPGPU_DMA_MAX_BYTES))) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -180,10 +189,17 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     s->global_status &= ~GPGPU_STATUS_READY;
     s->global_status |= GPGPU_STATUS_BUSY;
     s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
-    if (is_dma) {
+    if (command.opcode == GPGPU_CMD_DMA) {
         result = gpgpu_dma_transfer(
             s, command.kernel_addr, command.kernel_args,
             command.grid_dim[0],
+            command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
+        s->perf.commands++;
+    } else if (command.opcode == GPGPU_CMD_DMA_2D) {
+        result = gpgpu_dma_transfer_2d(
+            s, command.kernel_addr, command.kernel_args,
+            command.grid_dim[0], command.grid_dim[1],
+            command.grid_dim[2], command.block_dim[0],
             command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
         s->perf.commands++;
     } else {
@@ -290,6 +306,28 @@ static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
         s->perf.dma_from_vram_bytes += size;
     } else {
         s->perf.dma_to_vram_bytes += size;
+    }
+    return true;
+}
+
+static bool gpgpu_dma_transfer_2d(GPGPUState *s, uint64_t guest_addr,
+                                  uint64_t vram_offset, uint32_t width,
+                                  uint32_t height, uint32_t guest_pitch,
+                                  uint32_t vram_pitch, bool from_vram)
+{
+    if (!width || !height || width > guest_pitch || width > vram_pitch ||
+        (uint64_t)width * height > GPGPU_DMA_MAX_BYTES ||
+        (uint64_t)(height - 1) * guest_pitch > UINT64_MAX - guest_addr ||
+        (uint64_t)(height - 1) * vram_pitch > UINT64_MAX - vram_offset) {
+        return false;
+    }
+    for (uint32_t row = 0; row < height; row++) {
+        if (!gpgpu_dma_transfer(s,
+                guest_addr + (uint64_t)row * guest_pitch,
+                vram_offset + (uint64_t)row * vram_pitch,
+                width, from_vram)) {
+            return false;
+        }
     }
     return true;
 }

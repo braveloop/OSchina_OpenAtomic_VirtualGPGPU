@@ -4,6 +4,10 @@
 #include <rvos/stdio.h>
 
 #define CUDA_FACADE_ELEMENTS 32U
+#define CUDA_FACADE_2D_WIDTH 13U
+#define CUDA_FACADE_2D_HEIGHT 4U
+#define CUDA_FACADE_HOST_PITCH 19U
+#define CUDA_FACADE_DEVICE_PITCH 23U
 
 typedef struct {
     u32 a;
@@ -16,6 +20,7 @@ static int run_cuda_facade_test(void)
     tgpuDeviceProp properties;
     tgpuStream_t stream0;
     tgpuStream_t stream1;
+    tgpuEvent_t dependency;
     TgpuContext context;
     TgpuVaReservation reservation;
     TgpuMemory vm_memory;
@@ -31,6 +36,14 @@ static int run_cuda_facade_test(void)
     void *c1_device;
     void *args0_device;
     void *args1_device;
+    void *image_device;
+    u8 *pinned_source;
+    u8 registered_destination[
+        CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT];
+    u8 pageable_source[
+        CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT];
+    u8 pageable_destination[
+        CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT];
     u32 a[CUDA_FACADE_ELEMENTS];
     u32 b[CUDA_FACADE_ELEMENTS];
     u32 c0[CUDA_FACADE_ELEMENTS];
@@ -41,6 +54,10 @@ static int run_cuda_facade_test(void)
     int device_count;
     int device;
     int async_query;
+    u32 stream_flags;
+    int stream_priority;
+    int least_priority;
+    int greatest_priority;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
         device_count != 1) {
@@ -54,7 +71,12 @@ static int run_cuda_facade_test(void)
     }
     if (tgpuGetDeviceProperties(&properties, 0) != tgpuSuccess ||
         !(properties.capabilities & TGPU_CAP_DEVICE_SYNC) ||
-        !(properties.capabilities & TGPU_CAP_ASYNC_MEMCPY)) {
+        !(properties.capabilities & TGPU_CAP_ASYNC_MEMCPY) ||
+        !(properties.capabilities & TGPU_CAP_STREAM_CONFIG) ||
+        !(properties.capabilities & TGPU_CAP_STREAM_WAIT_EVENT) ||
+        !(properties.capabilities & TGPU_CAP_STREAM_DEFERRED_DESTROY) ||
+        !(properties.capabilities & TGPU_CAP_MEMCPY_2D_ASYNC) ||
+        !(properties.capabilities & TGPU_CAP_HOST_PINNED)) {
         return -104;
     }
     if (tgpuGetCurrentContext(&context) != tgpuSuccess) {
@@ -63,8 +85,20 @@ static int run_cuda_facade_test(void)
     if (tgpuStreamCreate(&stream0) != tgpuSuccess) {
         return -106;
     }
-    if (tgpuStreamCreate(&stream1) != tgpuSuccess) {
+    if (tgpuStreamCreateWithPriority(&stream1, tgpuStreamNonBlocking,
+                                     -100) != tgpuSuccess) {
         return -107;
+    }
+    if (tgpuDeviceGetStreamPriorityRange(&least_priority,
+                                         &greatest_priority) != tgpuSuccess ||
+        least_priority != TGPU_STREAM_PRIORITY_LEAST ||
+        greatest_priority != TGPU_STREAM_PRIORITY_GREATEST ||
+        tgpuStreamGetFlags(stream1, &stream_flags) != tgpuSuccess ||
+        stream_flags != tgpuStreamNonBlocking ||
+        tgpuStreamGetPriority(stream1, &stream_priority) != tgpuSuccess ||
+        stream_priority != greatest_priority ||
+        tgpuEventCreate(&dependency) != tgpuSuccess) {
+        return -108;
     }
 
     if (tgpuMalloc(&a_device, bytes) != tgpuSuccess ||
@@ -72,9 +106,58 @@ static int run_cuda_facade_test(void)
         tgpuMalloc(&c0_device, bytes) != tgpuSuccess ||
         tgpuMalloc(&c1_device, bytes) != tgpuSuccess ||
         tgpuMalloc(&args0_device, sizeof(args0)) != tgpuSuccess ||
-        tgpuMalloc(&args1_device, sizeof(args1)) != tgpuSuccess) {
+        tgpuMalloc(&args1_device, sizeof(args1)) != tgpuSuccess ||
+        tgpuMalloc(&image_device,
+                   CUDA_FACADE_DEVICE_PITCH * CUDA_FACADE_2D_HEIGHT) !=
+            tgpuSuccess ||
+        tgpuMallocHost(&pinned_source,
+                       CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT) !=
+            tgpuSuccess) {
         return -2;
     }
+
+    for (u32 index = 0;
+         index < CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT;
+         index++) {
+        pinned_source[index] = 0xa5U;
+        registered_destination[index] = 0xccU;
+        pageable_source[index] = 0xb5U;
+        pageable_destination[index] = 0xddU;
+    }
+    for (u32 row = 0; row < CUDA_FACADE_2D_HEIGHT; row++) {
+        for (u32 column = 0; column < CUDA_FACADE_2D_WIDTH; column++) {
+            pinned_source[row * CUDA_FACADE_HOST_PITCH + column] =
+                (u8)(row * 32U + column + 1U);
+            pageable_source[row * CUDA_FACADE_HOST_PITCH + column] =
+                (u8)(row * 32U + column + 101U);
+        }
+    }
+    if (tgpuHostRegister(registered_destination,
+                         sizeof(registered_destination),
+                         tgpuHostRegisterDefault) != tgpuSuccess) {
+        return -141;
+    }
+    if (tgpuMemcpy2DAsync(image_device, CUDA_FACADE_DEVICE_PITCH,
+                          pinned_source, CUDA_FACADE_HOST_PITCH,
+                          CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
+                          tgpuMemcpyHostToDevice, stream0) != tgpuSuccess) {
+        return -142;
+    }
+    if (tgpuMemcpy2DAsync(registered_destination,
+                          CUDA_FACADE_HOST_PITCH,
+                          image_device, CUDA_FACADE_DEVICE_PITCH,
+                          CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
+                          tgpuMemcpyDeviceToHost, stream0) != tgpuSuccess) {
+        return -143;
+    }
+    if (tgpuFreeHost(pinned_source) != tgpuErrorResourceBusy) {
+        return -144;
+    }
+    if (tgpuHostUnregister(registered_destination) !=
+            tgpuErrorResourceBusy) {
+        return -145;
+    }
+    (void)tgpuGetLastError();
 
     for (u32 index = 0; index < CUDA_FACADE_ELEMENTS; index++) {
         a[index] = index;
@@ -109,6 +192,13 @@ static int run_cuda_facade_test(void)
                              TGPU_GRID(1, 1, 1),
                              TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
                              0, stream0) != tgpuSuccess ||
+        tgpuEventRecord(dependency, stream0) != tgpuSuccess ||
+        tgpuStreamWaitEvent(stream1, dependency, 1) !=
+            tgpuErrorInvalidValue) {
+        return -3;
+    }
+    (void)tgpuGetLastError();
+    if (tgpuStreamWaitEvent(stream1, dependency, 0) != tgpuSuccess ||
         tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args1_device,
                              TGPU_GRID(1, 1, 1),
                              TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
@@ -127,12 +217,60 @@ static int run_cuda_facade_test(void)
     async_query = tgpuStreamQuery(stream0);
     if ((async_query != tgpuSuccess &&
          async_query != tgpuErrorNotReady) ||
+        tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+        return -12;
+    }
+    for (u32 index = 0; index < CUDA_FACADE_ELEMENTS; index++) {
+        if (c0[index] != CUDA_FACADE_ELEMENTS) {
+            return -5;
+        }
+    }
+    for (u32 row = 0; row < CUDA_FACADE_2D_HEIGHT; row++) {
+        for (u32 column = 0; column < CUDA_FACADE_HOST_PITCH; column++) {
+            u8 expected = column < CUDA_FACADE_2D_WIDTH
+                ? (u8)(row * 32U + column + 1U) : 0xccU;
+
+            if (registered_destination[
+                    row * CUDA_FACADE_HOST_PITCH + column] != expected) {
+                return -15;
+            }
+        }
+    }
+    if (tgpuFreeHost(pinned_source) != tgpuSuccess ||
+        tgpuHostUnregister(registered_destination) != tgpuSuccess) {
+        return -16;
+    }
+    if (tgpuMemcpy2DAsync(image_device, CUDA_FACADE_DEVICE_PITCH,
+                          pageable_source, CUDA_FACADE_HOST_PITCH,
+                          CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
+                          tgpuMemcpyHostToDevice, stream0) != tgpuSuccess ||
+        tgpuMemcpy2DAsync(pageable_destination,
+                          CUDA_FACADE_HOST_PITCH,
+                          image_device, CUDA_FACADE_DEVICE_PITCH,
+                          CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
+                          tgpuMemcpyDeviceToHost, stream0) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+        return -17;
+    }
+    for (u32 row = 0; row < CUDA_FACADE_2D_HEIGHT; row++) {
+        for (u32 column = 0; column < CUDA_FACADE_HOST_PITCH; column++) {
+            u8 expected = column < CUDA_FACADE_2D_WIDTH
+                ? (u8)(row * 32U + column + 101U) : 0xddU;
+
+            if (pageable_destination[
+                    row * CUDA_FACADE_HOST_PITCH + column] != expected) {
+                return -18;
+            }
+        }
+    }
+    /* Destroy must invalidate the handle without waiting for c1 D2H. */
+    if (tgpuStreamDestroy(stream1) != tgpuSuccess ||
+        tgpuStreamQuery(stream1) != tgpuErrorInvalidValue ||
         tgpuDeviceSynchronize() != tgpuSuccess) {
         return -12;
     }
     for (u32 index = 0; index < CUDA_FACADE_ELEMENTS; index++) {
-        if (c0[index] != CUDA_FACADE_ELEMENTS ||
-            c1[index] != CUDA_FACADE_ELEMENTS) {
+        if (c1[index] != CUDA_FACADE_ELEMENTS) {
             return -5;
         }
     }
@@ -161,8 +299,8 @@ static int run_cuda_facade_test(void)
         .context = context,
     };
     if (sys_gpu(TGPU_OP_DEVICE_SYNCHRONIZE, &sync_info,
-                sizeof(sync_info)) != TGPU_SUCCESS ||
-        sync_info.stream_fence_count != 2 ||
+        sizeof(sync_info)) != TGPU_SUCCESS ||
+        sync_info.stream_fence_count != 1 ||
         sync_info.vm_fence != map_fence ||
         !sync_info.reset_generation ||
         sys_gpu(TGPU_OP_DEVICE_SYNCHRONIZE, &sync_info,
@@ -192,8 +330,9 @@ static int run_cuda_facade_test(void)
     }
     (void)tgpuGetLastError();
 
-    if (tgpuStreamDestroy(stream1) != tgpuSuccess ||
+    if (tgpuEventDestroy(dependency) != tgpuSuccess ||
         tgpuStreamDestroy(stream0) != tgpuSuccess ||
+        tgpuFree(image_device) != tgpuSuccess ||
         tgpuFree(args1_device) != tgpuSuccess ||
         tgpuFree(args0_device) != tgpuSuccess ||
         tgpuFree(c1_device) != tgpuSuccess ||
@@ -211,11 +350,12 @@ static int run_cuda_facade_test(void)
     }
 
     printf("TGPU CUDA FACADE PASS uapi=%d streams=%d vm_fence=%lx "
-           "generation=%d async_bytes=%d async_query=%d "
+           "generation=%d async_bytes=%d async_query=%d 2d=%dx%d "
            "grid=%dx%dx%d block=%dx%dx%d value=%d\n",
            TGPU_UAPI_VERSION, sync_info.stream_fence_count,
            sync_info.vm_fence, sync_info.reset_generation,
            (int)(2 * sizeof(args0) + 2 * bytes), async_query,
+           CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
            1, 1, 1, CUDA_FACADE_ELEMENTS, 1, 1, c0[0]);
     return 0;
 }

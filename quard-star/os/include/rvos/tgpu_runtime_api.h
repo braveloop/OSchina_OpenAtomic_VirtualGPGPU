@@ -40,6 +40,8 @@ typedef enum tgpuMemcpyKind {
 #define tgpuErrorNotSupported          TGPU_ERROR_NOT_SUPPORTED
 #define tgpuErrorNotReady              TGPU_ERROR_NOT_READY
 #define tgpuStreamDefault              ((tgpuStream_t)TGPU_STREAM_DEFAULT)
+#define tgpuStreamNonBlocking          TGPU_STREAM_NON_BLOCKING
+#define tgpuHostRegisterDefault        0U
 
 #define tgpuMakeDim3(x_value, y_value, z_value) \
     ((tgpuDim3){ (u32)(x_value), (u32)(y_value), (u32)(z_value) })
@@ -63,11 +65,33 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
 tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
                                    size_t size, tgpuMemcpyKind kind,
                                    tgpuStream_t stream);
+tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
+                                     size_t destination_pitch,
+                                     const void *source,
+                                     size_t source_pitch,
+                                     size_t width, size_t height,
+                                     tgpuMemcpyKind kind,
+                                     tgpuStream_t stream);
+tgpuError_t tgpuRuntimeMallocHost(void **pointer, size_t size);
+tgpuError_t tgpuRuntimeFreeHost(void *pointer);
+tgpuError_t tgpuRuntimeHostRegister(void *pointer, size_t size, u32 flags);
+tgpuError_t tgpuRuntimeHostUnregister(void *pointer);
 
 tgpuError_t tgpuRuntimeStreamCreate(tgpuStream_t *stream);
+tgpuError_t tgpuRuntimeStreamCreateWithFlags(tgpuStream_t *stream,
+                                             u32 flags);
+tgpuError_t tgpuRuntimeStreamCreateWithPriority(tgpuStream_t *stream,
+                                                u32 flags, int priority);
 tgpuError_t tgpuRuntimeStreamDestroy(tgpuStream_t stream);
 tgpuError_t tgpuRuntimeStreamQuery(tgpuStream_t stream);
 tgpuError_t tgpuRuntimeStreamSynchronize(tgpuStream_t stream);
+tgpuError_t tgpuRuntimeStreamGetFlags(tgpuStream_t stream, u32 *flags);
+tgpuError_t tgpuRuntimeStreamGetPriority(tgpuStream_t stream,
+                                         int *priority);
+tgpuError_t tgpuDeviceGetStreamPriorityRange(int *least_priority,
+                                             int *greatest_priority);
+tgpuError_t tgpuRuntimeStreamWaitEvent(tgpuStream_t stream,
+                                       tgpuEvent_t event, u32 flags);
 
 tgpuError_t tgpuRuntimeEventCreate(tgpuEvent_t *event);
 tgpuError_t tgpuRuntimeEventDestroy(tgpuEvent_t event);
@@ -110,14 +134,37 @@ tgpuError_t tgpuPeekAtLastError(void);
 #define tgpuMemcpyAsync(destination, source, size, kind, stream) \
     tgpuRuntimeMemcpyAsync((void *)(destination), \
                            (const void *)(source), (size), (kind), (stream))
+#define tgpuMemcpy2DAsync(destination, destination_pitch, source, \
+                          source_pitch, width, height, kind, stream) \
+    tgpuRuntimeMemcpy2DAsync((void *)(destination), (destination_pitch), \
+                             (const void *)(source), (source_pitch), \
+                             (width), (height), (kind), (stream))
+#define tgpuMallocHost(pointer, size) \
+    tgpuRuntimeMallocHost((void **)(pointer), (size))
+#define tgpuFreeHost(pointer) \
+    tgpuRuntimeFreeHost((void *)(pointer))
+#define tgpuHostRegister(pointer, size, flags) \
+    tgpuRuntimeHostRegister((void *)(pointer), (size), (flags))
+#define tgpuHostUnregister(pointer) \
+    tgpuRuntimeHostUnregister((void *)(pointer))
 #define tgpuStreamCreate(stream) \
     tgpuRuntimeStreamCreate((stream))
+#define tgpuStreamCreateWithFlags(stream, flags) \
+    tgpuRuntimeStreamCreateWithFlags((stream), (flags))
+#define tgpuStreamCreateWithPriority(stream, flags, priority) \
+    tgpuRuntimeStreamCreateWithPriority((stream), (flags), (priority))
 #define tgpuStreamDestroy(stream) \
     tgpuRuntimeStreamDestroy((stream))
 #define tgpuStreamQuery(stream) \
     tgpuRuntimeStreamQuery((stream))
 #define tgpuStreamSynchronize(stream) \
     tgpuRuntimeStreamSynchronize((stream))
+#define tgpuStreamGetFlags(stream, flags) \
+    tgpuRuntimeStreamGetFlags((stream), (flags))
+#define tgpuStreamGetPriority(stream, priority) \
+    tgpuRuntimeStreamGetPriority((stream), (priority))
+#define tgpuStreamWaitEvent(stream, event, flags) \
+    tgpuRuntimeStreamWaitEvent((stream), (event), (flags))
 #define tgpuEventCreate(event) \
     tgpuRuntimeEventCreate((event))
 #define tgpuEventDestroy(event) \

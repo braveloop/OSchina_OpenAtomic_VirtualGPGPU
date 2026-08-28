@@ -136,6 +136,109 @@ int tgpuMemcpyAsync(TgpuContext context, TgpuMemory memory,
     return call_gpu(TGPU_OP_MEMCPY_ASYNC, &request, sizeof(request));
 }
 
+int tgpuMemcpy2DAsync(TgpuContext context, TgpuMemory memory,
+                      size_t memory_offset, size_t memory_pitch,
+                      void *host, size_t host_pitch, size_t width,
+                      size_t height, TgpuMemcpyKind kind,
+                      TgpuStream stream)
+{
+    TgpuMemcpy2DAsyncRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .memory = memory,
+        .kind = kind,
+        .stream = stream,
+        .memory_offset = memory_offset,
+        .user_ptr = (u64)host,
+        .memory_pitch = memory_pitch,
+        .host_pitch = host_pitch,
+        .width = width,
+        .height = height,
+    };
+
+    if (!host || !width || !height || width > memory_pitch ||
+        width > host_pitch) {
+        return TGPU_ERROR_INVALID;
+    }
+    return call_gpu(TGPU_OP_MEMCPY_2D_ASYNC,
+                    &request, sizeof(request));
+}
+
+static int host_memory_create(TgpuOperation operation, TgpuContext context,
+                              TgpuHostMemory *host_memory, void **pointer,
+                              size_t size, u32 flags)
+{
+    TgpuHostMemoryRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .flags = flags,
+        .user_ptr = pointer ? (u64)*pointer : 0,
+        .size = size,
+    };
+    int status;
+
+    if (!host_memory || !pointer || !size) {
+        return TGPU_ERROR_INVALID;
+    }
+    *host_memory = 0;
+    status = call_gpu(operation, &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *host_memory = request.host_memory;
+        *pointer = (void *)request.user_ptr;
+    }
+    return status;
+}
+
+int tgpuHostAlloc(TgpuContext context, TgpuHostMemory *host_memory,
+                  void **pointer, size_t size, u32 flags)
+{
+    if (pointer) {
+        *pointer = NULL;
+    }
+    return host_memory_create(TGPU_OP_HOST_ALLOC, context, host_memory,
+                              pointer, size, flags);
+}
+
+int tgpuHostRegister(TgpuContext context, TgpuHostMemory *host_memory,
+                     void *pointer, size_t size, u32 flags)
+{
+    void *registered = pointer;
+
+    return host_memory_create(TGPU_OP_HOST_REGISTER, context, host_memory,
+                              &registered, size, flags);
+}
+
+static int host_memory_release(TgpuOperation operation,
+                               TgpuContext context,
+                               TgpuHostMemory host_memory, void *pointer)
+{
+    TgpuHostMemoryRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .host_memory = host_memory,
+        .user_ptr = (u64)pointer,
+    };
+
+    if (!host_memory || !pointer) {
+        return TGPU_ERROR_INVALID;
+    }
+    return call_gpu(operation, &request, sizeof(request));
+}
+
+int tgpuHostFree(TgpuContext context, TgpuHostMemory host_memory,
+                 void *pointer)
+{
+    return host_memory_release(TGPU_OP_HOST_FREE, context,
+                               host_memory, pointer);
+}
+
+int tgpuHostUnregister(TgpuContext context, TgpuHostMemory host_memory,
+                       void *pointer)
+{
+    return host_memory_release(TGPU_OP_HOST_UNREGISTER, context,
+                               host_memory, pointer);
+}
+
 int tgpuStreamCreate(TgpuContext context, TgpuStream *stream)
 {
     TgpuStreamRequest request = {
@@ -152,6 +255,41 @@ int tgpuStreamCreate(TgpuContext context, TgpuStream *stream)
         *stream = request.stream;
     }
     return status;
+}
+
+static int stream_create_config(TgpuContext context, TgpuStream *stream,
+                                u32 flags, int priority)
+{
+    TgpuStreamConfigRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .flags = flags,
+        .priority = priority,
+    };
+    int status;
+
+    if (!stream) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_STREAM_CREATE_CONFIG,
+                      &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *stream = request.stream;
+    }
+    return status;
+}
+
+int tgpuStreamCreateWithFlags(TgpuContext context, TgpuStream *stream,
+                              u32 flags)
+{
+    return stream_create_config(context, stream, flags,
+                                TGPU_STREAM_PRIORITY_LEAST);
+}
+
+int tgpuStreamCreateWithPriority(TgpuContext context, TgpuStream *stream,
+                                 u32 flags, int priority)
+{
+    return stream_create_config(context, stream, flags, priority);
 }
 
 static int stream_operation(TgpuOperation operation, TgpuContext context,
@@ -179,6 +317,84 @@ int tgpuStreamQuery(TgpuContext context, TgpuStream stream)
 int tgpuStreamSynchronize(TgpuContext context, TgpuStream stream)
 {
     return stream_operation(TGPU_OP_STREAM_SYNCHRONIZE, context, stream);
+}
+
+static int stream_config_operation(TgpuOperation operation,
+                                   TgpuContext context, TgpuStream stream,
+                                   TgpuStreamConfigRequest *request)
+{
+    memset(request, 0, sizeof(*request));
+    request->version = TGPU_UAPI_VERSION;
+    request->context = context;
+    request->stream = stream;
+    return call_gpu(operation, request, sizeof(*request));
+}
+
+int tgpuStreamGetFlags(TgpuContext context, TgpuStream stream, u32 *flags)
+{
+    TgpuStreamConfigRequest request;
+    int status;
+
+    if (!flags) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = stream_config_operation(TGPU_OP_STREAM_GET_FLAGS,
+                                     context, stream, &request);
+    if (status == TGPU_SUCCESS) {
+        *flags = request.flags;
+    }
+    return status;
+}
+
+int tgpuStreamGetPriority(TgpuContext context, TgpuStream stream,
+                          int *priority)
+{
+    TgpuStreamConfigRequest request;
+    int status;
+
+    if (!priority) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = stream_config_operation(TGPU_OP_STREAM_GET_PRIORITY,
+                                     context, stream, &request);
+    if (status == TGPU_SUCCESS) {
+        *priority = request.priority;
+    }
+    return status;
+}
+
+int tgpuStreamGetPriorityRange(TgpuContext context, int *least_priority,
+                               int *greatest_priority)
+{
+    TgpuStreamConfigRequest request;
+    int status;
+
+    if (!least_priority || !greatest_priority) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = stream_config_operation(TGPU_OP_STREAM_PRIORITY_RANGE,
+                                     context, TGPU_STREAM_DEFAULT,
+                                     &request);
+    if (status == TGPU_SUCCESS) {
+        *least_priority = request.least_priority;
+        *greatest_priority = request.greatest_priority;
+    }
+    return status;
+}
+
+int tgpuStreamWaitEvent(TgpuContext context, TgpuStream stream,
+                        TgpuEvent event, u32 flags)
+{
+    TgpuStreamWaitEventRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .stream = stream,
+        .event = event,
+        .flags = flags,
+    };
+
+    return call_gpu(TGPU_OP_STREAM_WAIT_EVENT,
+                    &request, sizeof(request));
 }
 
 int tgpuLaunchKernel(TgpuContext context, TgpuStream stream,

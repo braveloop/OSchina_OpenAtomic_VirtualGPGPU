@@ -17,10 +17,34 @@ int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
 int tgpuMemcpyAsync(TgpuContext context, TgpuMemory memory,
                     size_t memory_offset, void *host, size_t size,
                     TgpuMemcpyKind kind, TgpuStream stream);
+int tgpuMemcpy2DAsync(TgpuContext context, TgpuMemory memory,
+                      size_t memory_offset, size_t memory_pitch,
+                      void *host, size_t host_pitch, size_t width,
+                      size_t height, TgpuMemcpyKind kind,
+                      TgpuStream stream);
+int tgpuHostAlloc(TgpuContext context, TgpuHostMemory *host_memory,
+                  void **pointer, size_t size, u32 flags);
+int tgpuHostFree(TgpuContext context, TgpuHostMemory host_memory,
+                 void *pointer);
+int tgpuHostRegister(TgpuContext context, TgpuHostMemory *host_memory,
+                     void *pointer, size_t size, u32 flags);
+int tgpuHostUnregister(TgpuContext context, TgpuHostMemory host_memory,
+                       void *pointer);
 int tgpuStreamCreate(TgpuContext context, TgpuStream *stream);
+int tgpuStreamCreateWithFlags(TgpuContext context, TgpuStream *stream,
+                              u32 flags);
+int tgpuStreamCreateWithPriority(TgpuContext context, TgpuStream *stream,
+                                 u32 flags, int priority);
 int tgpuStreamDestroy(TgpuContext context, TgpuStream stream);
 int tgpuStreamQuery(TgpuContext context, TgpuStream stream);
 int tgpuStreamSynchronize(TgpuContext context, TgpuStream stream);
+int tgpuStreamGetFlags(TgpuContext context, TgpuStream stream, u32 *flags);
+int tgpuStreamGetPriority(TgpuContext context, TgpuStream stream,
+                          int *priority);
+int tgpuStreamGetPriorityRange(TgpuContext context, int *least_priority,
+                               int *greatest_priority);
+int tgpuStreamWaitEvent(TgpuContext context, TgpuStream stream,
+                        TgpuEvent event, u32 flags);
 int tgpuLaunchKernel(TgpuContext context, TgpuStream stream,
                      u32 kernel_id, TgpuMemory args_memory,
                      size_t args_offset, const u32 grid[3],

@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          4U
+#define TGPU_UAPI_VERSION          6U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -28,6 +28,7 @@ typedef u32 TgpuMemory;
 typedef u32 TgpuStream;
 typedef u32 TgpuEvent;
 typedef u32 TgpuVaReservation;
+typedef u32 TgpuHostMemory;
 typedef u64 TgpuVmFence;
 
 typedef enum {
@@ -57,6 +58,16 @@ typedef enum {
     TGPU_OP_VM_STATS,
     TGPU_OP_DEVICE_SYNCHRONIZE,
     TGPU_OP_MEMCPY_ASYNC,
+    TGPU_OP_STREAM_CREATE_CONFIG,
+    TGPU_OP_STREAM_GET_FLAGS,
+    TGPU_OP_STREAM_GET_PRIORITY,
+    TGPU_OP_STREAM_WAIT_EVENT,
+    TGPU_OP_STREAM_PRIORITY_RANGE,
+    TGPU_OP_MEMCPY_2D_ASYNC,
+    TGPU_OP_HOST_ALLOC,
+    TGPU_OP_HOST_FREE,
+    TGPU_OP_HOST_REGISTER,
+    TGPU_OP_HOST_UNREGISTER,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -65,6 +76,15 @@ typedef enum {
 #define TGPU_CAP_VM_PROTECT        (1U << 3)
 #define TGPU_CAP_DEVICE_SYNC       (1U << 4)
 #define TGPU_CAP_ASYNC_MEMCPY      (1U << 5)
+#define TGPU_CAP_STREAM_CONFIG     (1U << 6)
+#define TGPU_CAP_STREAM_WAIT_EVENT (1U << 7)
+#define TGPU_CAP_STREAM_DEFERRED_DESTROY (1U << 8)
+#define TGPU_CAP_MEMCPY_2D_ASYNC   (1U << 9)
+#define TGPU_CAP_HOST_PINNED       (1U << 10)
+#define TGPU_STREAM_NON_BLOCKING   (1U << 0)
+#define TGPU_STREAM_FLAG_MASK      TGPU_STREAM_NON_BLOCKING
+#define TGPU_STREAM_PRIORITY_GREATEST (-1)
+#define TGPU_STREAM_PRIORITY_LEAST     0
 #define TGPU_VA_FIXED              (1U << 0)
 #define TGPU_VM_BIND_ASYNC         (1U << 0)
 #define TGPU_VM_READ               (1U << 0)
@@ -154,12 +174,64 @@ typedef struct {
     u64 fence_seqno;
 } TgpuMemcpyAsyncRequest;
 
+/* One stream ticket describes the complete rectangle.  The device side is
+ * selected by memory+memory_offset; user_ptr always names the host side. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuMemory memory;
+    u32 kind;
+    TgpuStream stream;
+    u32 reserved;
+    u64 memory_offset;
+    u64 user_ptr;
+    u64 memory_pitch;
+    u64 host_pitch;
+    u64 width;
+    u64 height;
+    u64 fence_seqno;
+} TgpuMemcpy2DAsyncRequest;
+
+/* HOST_ALLOC returns a KMD-created, page-locked user mapping.  REGISTER pins
+ * an existing mapping in the no-swap RVOS address space.  The opaque handle
+ * remains private to the explicit UMD and CUDA-style facade registries. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuHostMemory host_memory;
+    u32 flags;
+    u64 user_ptr;
+    u64 size;
+} TgpuHostMemoryRequest;
+
 typedef struct {
     u32 version;
     TgpuContext context;
     TgpuStream stream;
     u32 reserved;
 } TgpuStreamRequest;
+
+/* STREAM_CREATE_CONFIG, GET_FLAGS, GET_PRIORITY and PRIORITY_RANGE share a
+ * fixed request so new stream attributes can remain append-only UAPI ops. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuStream stream;
+    u32 flags;
+    int priority;
+    int least_priority;
+    int greatest_priority;
+    u32 reserved;
+} TgpuStreamConfigRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuStream stream;
+    TgpuEvent event;
+    u32 flags;
+    u32 reserved;
+} TgpuStreamWaitEventRequest;
 
 typedef struct {
     u32 version;
@@ -250,8 +322,16 @@ _Static_assert(sizeof(TgpuMemcpyRequest) == 40,
                "TgpuMemcpyRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpyAsyncRequest) == 56,
                "TgpuMemcpyAsyncRequest UAPI size changed");
+_Static_assert(sizeof(TgpuMemcpy2DAsyncRequest) == 80,
+               "TgpuMemcpy2DAsyncRequest UAPI size changed");
+_Static_assert(sizeof(TgpuHostMemoryRequest) == 32,
+               "TgpuHostMemoryRequest UAPI size changed");
 _Static_assert(sizeof(TgpuStreamRequest) == 16,
                "TgpuStreamRequest UAPI size changed");
+_Static_assert(sizeof(TgpuStreamConfigRequest) == 32,
+               "TgpuStreamConfigRequest UAPI size changed");
+_Static_assert(sizeof(TgpuStreamWaitEventRequest) == 24,
+               "TgpuStreamWaitEventRequest UAPI size changed");
 _Static_assert(sizeof(TgpuLaunchRequest) == 56,
                "TgpuLaunchRequest UAPI size changed");
 _Static_assert(sizeof(TgpuEventRequest) == 16,

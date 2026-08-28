@@ -96,7 +96,13 @@ PhysPageNum kalloc(void);
 int dma_alloc_pages(u32 order, DmaBuffer *buffer);
 void dma_free_pages(DmaBuffer *buffer);
 void PageTable_map(PageTable* pt,VirtAddr va, PhysAddr pa, u64 size ,uint8_t pteflgs);
+void PageTable_unmap(PageTable *pt, VirtPageNum vpn);
+void PageTable_unmap_range(PageTable *pt, u64 address, u64 size);
 PageTableEntry* find_pte(PageTable* pt, VirtPageNum vpn);
+bool PageTableEntry_is_valid(PageTableEntry *entry);
+int PageTable_user_range(PageTable *pt, u64 address, size_t size,
+                         u8 required_flags, u64 *physical_address,
+                         bool *physically_contiguous);
 int copy_from_user(void *destination, u64 source, size_t size);
 int copy_to_user(u64 destination, const void *source, size_t size);
 

@@ -182,6 +182,7 @@ static int run_umd_test(void)
     TgpuDeviceProperties properties;
     TgpuContext context;
     TgpuStream stream;
+    TgpuStream waiting_stream;
     TgpuEvent event;
     TgpuMemory a_memory;
     TgpuMemory b_memory;
@@ -198,6 +199,10 @@ static int run_umd_test(void)
     const u32 block[3] = { VECTOR_COUNT, 1, 1 };
     VecAddArgs args;
     int query;
+    u32 stream_flags;
+    int stream_priority;
+    int least_priority;
+    int greatest_priority;
 
     if (sys_gpu(TGPU_OP_DEVICE_GET, (void *)0x200000,
                 sizeof(properties)) != TGPU_ERROR_INVALID ||
@@ -206,11 +211,27 @@ static int run_umd_test(void)
         properties.abi_version == 0 ||
         !properties.async_engine ||
         !(properties.capabilities & TGPU_CAP_ASYNC_VM_BIND) ||
+        !(properties.capabilities & TGPU_CAP_STREAM_CONFIG) ||
+        !(properties.capabilities & TGPU_CAP_STREAM_WAIT_EVENT) ||
+        !(properties.capabilities & TGPU_CAP_STREAM_DEFERRED_DESTROY) ||
         tgpuContextCreate(&context) != TGPU_SUCCESS) {
         return -1;
     }
     if (run_vm_bind_test(context) != 0 ||
-        tgpuStreamCreate(context, &stream) != TGPU_SUCCESS ||
+        tgpuStreamCreateWithPriority(context, &stream,
+                                     TGPU_STREAM_NON_BLOCKING,
+                                     -99) != TGPU_SUCCESS ||
+        tgpuStreamCreateWithFlags(context, &waiting_stream, 0) !=
+            TGPU_SUCCESS ||
+        tgpuStreamGetPriorityRange(context, &least_priority,
+                                   &greatest_priority) != TGPU_SUCCESS ||
+        least_priority != TGPU_STREAM_PRIORITY_LEAST ||
+        greatest_priority != TGPU_STREAM_PRIORITY_GREATEST ||
+        tgpuStreamGetFlags(context, stream, &stream_flags) != TGPU_SUCCESS ||
+        stream_flags != TGPU_STREAM_NON_BLOCKING ||
+        tgpuStreamGetPriority(context, stream, &stream_priority) !=
+            TGPU_SUCCESS ||
+        stream_priority != greatest_priority ||
         tgpuEventCreate(context, &event) != TGPU_SUCCESS ||
         tgpuMalloc(context, &a_memory, &a_pointer, sizeof(a)) !=
             TGPU_SUCCESS ||
@@ -243,7 +264,13 @@ static int run_umd_test(void)
                    TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
         tgpuLaunchKernel(context, stream, GPU_KERNEL_VEC_ADD,
                          args_memory, 0, grid, block, 0) != TGPU_SUCCESS ||
-        tgpuEventRecord(context, event, stream) != TGPU_SUCCESS) {
+        tgpuEventRecord(context, event, stream) != TGPU_SUCCESS ||
+        tgpuStreamWaitEvent(context, waiting_stream, event, 1) !=
+            TGPU_ERROR_INVALID ||
+        tgpuStreamWaitEvent(context, waiting_stream, event, 0) !=
+            TGPU_SUCCESS ||
+        tgpuStreamDestroy(context, waiting_stream) != TGPU_SUCCESS ||
+        tgpuStreamQuery(context, waiting_stream) != TGPU_ERROR_INVALID) {
         return -2;
     }
 

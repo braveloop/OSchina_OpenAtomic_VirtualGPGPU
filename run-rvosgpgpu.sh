@@ -133,7 +133,7 @@ until tr -d '\r' < "$SERIAL" |
 done
 cuda_facade_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=4 streams=2 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) grid=1x1x1 block=32x1x1 value=32$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=6 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 value=32$'; do
     if grep -q '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1

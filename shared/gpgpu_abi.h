@@ -170,6 +170,7 @@
 #define GPGPU_CMD_VERSION           1U
 #define GPGPU_CMD_DISPATCH          1U
 #define GPGPU_CMD_DMA               2U
+#define GPGPU_CMD_DMA_2D            3U
 #define GPGPU_CMD_SIZE              64U
 #define GPGPU_CMD_FLAG_VM           (1U << 31)
 #define GPGPU_CMD_FLAG_DMA_FROM_VRAM (1U << 30)

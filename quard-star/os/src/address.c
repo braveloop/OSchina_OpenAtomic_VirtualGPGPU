@@ -352,12 +352,73 @@ void PageTable_map(PageTable* pt,VirtAddr va, PhysAddr pa, u64 size ,uint8_t pte
     }
 }
 
-/* 取消映射的函数先不管 */
 void PageTable_unmap(PageTable* pt, VirtPageNum vpn)
 {
     PageTableEntry* pte = find_pte(pt,vpn);
-    assert(!PageTableEntry_is_valid(pte));
+
+    if (!pte || !PageTableEntry_is_valid(pte)) {
+        return;
+    }
     *pte = PageTableEntry_empty();
+}
+
+void PageTable_unmap_range(PageTable *pt, u64 address, u64 size)
+{
+    u64 start;
+    u64 end;
+
+    if (!pt || !size || address >= MAXVA ||
+        address + size < address || address + size > MAXVA) {
+        return;
+    }
+    start = PGROUNDDOWN(address);
+    end = PGROUNDUP(address + size);
+    for (u64 current = start; current < end; current += PAGE_SIZE) {
+        PageTable_unmap(pt, floor_virts(virt_addr_from_size_t(current)));
+    }
+    sfence_vma();
+}
+
+int PageTable_user_range(PageTable *pt, u64 address, size_t size,
+                         u8 required_flags, u64 *physical_address,
+                         bool *physically_contiguous)
+{
+    u64 current;
+    u64 end;
+    u64 first = 0;
+    u64 previous_page = 0;
+    bool contiguous = true;
+
+    if (!pt || !size || address >= MAXVA ||
+        address + size < address || address + size > MAXVA) {
+        return -1;
+    }
+    end = address + size;
+    for (current = PGROUNDDOWN(address); current < end;
+         current += PAGE_SIZE) {
+        PageTableEntry *pte = find_pte(
+            pt, floor_virts(virt_addr_from_size_t(current)));
+        u64 physical_page;
+
+        if (!pte || (pte->bits & (PTE_V | PTE_U | required_flags)) !=
+                    (PTE_V | PTE_U | required_flags)) {
+            return -1;
+        }
+        physical_page = (pte->bits >> 10) << PAGE_SIZE_BITS;
+        if (current == PGROUNDDOWN(address)) {
+            first = physical_page + (address & (PAGE_SIZE - 1));
+        } else if (physical_page != previous_page + PAGE_SIZE) {
+            contiguous = false;
+        }
+        previous_page = physical_page;
+    }
+    if (physical_address) {
+        *physical_address = first;
+    }
+    if (physically_contiguous) {
+        *physically_contiguous = contiguous;
+    }
+    return 0;
 }
 
 static int copy_user(void *kernel_buffer, u64 user_address, size_t size,
@@ -451,6 +512,5 @@ void kvminithart()
   sfence_vma();
   reg_t satp = r_satp();
 }
-
 
 
