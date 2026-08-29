@@ -128,7 +128,8 @@ GPGPU_KMD_SUBTESTS := kmd-disabled-dispatch kmd-invalid-geometry \
                       kmd-command-ring kmd-async-command-ring \
                       kmd-dma-copy kmd-hang-reset \
                       kmd-fast-fusion kmd-perf-counters \
-                      kmd-vm-context-tlb kmd-vm-range-invalidate
+                      kmd-vm-context-tlb kmd-vm-range-invalidate \
+                      kmd-warp-workers
 
 .PHONY: test-gpgpu
 test-gpgpu: build

@@ -932,6 +932,15 @@ void gpu_dump_stats(void)
     printk("GPU VM PERF ctx_inv=%lx range_inv=%lx\n",
            read_seqno(GPGPU_REG_PERF_TLB_CTX_INV_LO),
            read_seqno(GPGPU_REG_PERF_TLB_RANGE_INV_LO));
+    printk("GPU WARP PERF workers=%d batches=%lx jobs=%lx simt_insn=%lx "
+           "lane_insn=%lx worker_busy_ns=%lx max_parallel=%d\n",
+           mmio_read32(control_base + GPGPU_REG_WARP_WORKERS),
+           read_seqno(GPGPU_REG_PERF_WARP_BATCHES_LO),
+           read_seqno(GPGPU_REG_PERF_WARP_JOBS_LO),
+           read_seqno(GPGPU_REG_PERF_SIMT_INSNS_LO),
+           read_seqno(GPGPU_REG_PERF_LANE_INSNS_LO),
+           read_seqno(GPGPU_REG_PERF_WORKER_BUSY_NS_LO),
+           mmio_read32(control_base + GPGPU_REG_PERF_MAX_PARALLEL));
 }
 
 void gpu_inject_hang_next(void)

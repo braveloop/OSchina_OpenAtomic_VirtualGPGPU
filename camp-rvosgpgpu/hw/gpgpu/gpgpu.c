@@ -464,6 +464,8 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->kernel.kernel_args >> 32;
         case GPGPU_REG_SHARED_MEM_SIZE:
             return s->kernel.shared_mem_size;
+        case GPGPU_REG_WARP_WORKERS:
+            return s->warp_workers;
         case GPGPU_REG_RING_BASE_LO:
             return s->ring.base & 0xffffffff;
         case GPGPU_REG_RING_BASE_HI:
@@ -554,6 +556,28 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->perf.tlb_range_invalidates & 0xffffffff;
         case GPGPU_REG_PERF_TLB_RANGE_INV_HI:
             return s->perf.tlb_range_invalidates >> 32;
+        case GPGPU_REG_PERF_WARP_BATCHES_LO:
+            return s->perf.warp_batches & 0xffffffff;
+        case GPGPU_REG_PERF_WARP_BATCHES_HI:
+            return s->perf.warp_batches >> 32;
+        case GPGPU_REG_PERF_WARP_JOBS_LO:
+            return s->perf.warp_jobs & 0xffffffff;
+        case GPGPU_REG_PERF_WARP_JOBS_HI:
+            return s->perf.warp_jobs >> 32;
+        case GPGPU_REG_PERF_SIMT_INSNS_LO:
+            return s->perf.simt_instructions & 0xffffffff;
+        case GPGPU_REG_PERF_SIMT_INSNS_HI:
+            return s->perf.simt_instructions >> 32;
+        case GPGPU_REG_PERF_LANE_INSNS_LO:
+            return s->perf.lane_instructions & 0xffffffff;
+        case GPGPU_REG_PERF_LANE_INSNS_HI:
+            return s->perf.lane_instructions >> 32;
+        case GPGPU_REG_PERF_WORKER_BUSY_NS_LO:
+            return s->perf.warp_worker_busy_ns & 0xffffffff;
+        case GPGPU_REG_PERF_WORKER_BUSY_NS_HI:
+            return s->perf.warp_worker_busy_ns >> 32;
+        case GPGPU_REG_PERF_MAX_PARALLEL:
+            return s->perf.max_parallel_workers;
         case GPGPU_REG_VM_CONTEXT_SELECT:
             return s->vm_context_select;
         case GPGPU_REG_VM_ROOT_LO:
@@ -644,6 +668,14 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             break;
         case GPGPU_REG_SHARED_MEM_SIZE:
             s->kernel.shared_mem_size = val;
+            break;
+        case GPGPU_REG_WARP_WORKERS:
+            if ((s->global_status & GPGPU_STATUS_BUSY) ||
+                !GPGPU_WARP_WORKERS_VALID(val)) {
+                gpgpu_raise_error(s, GPGPU_ERR_BAD_ABI);
+            } else {
+                s->warp_workers = val;
+            }
             break;
         case GPGPU_REG_DMA_SRC_LO:
             s->dma.src_addr = val&0xffffffff;
@@ -1050,6 +1082,13 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
 
     pci_config_set_interrupt_pin(pci_conf, 1);
 
+    if (!GPGPU_WARP_WORKERS_VALID(s->warp_workers)) {
+        error_setg(errp,
+                   "gpgpu: warp_workers must be exactly 1, 2, or 4 (got %u)",
+                   s->warp_workers);
+        return;
+    }
+
     if (!gpgpu_vram_alloc(s)) {
         error_setg(errp, "GPGPU: failed to allocate VRAM");
         return;
@@ -1109,6 +1148,7 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
                                    gpgpu_kernel_complete, s);
     s->ring_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                  gpgpu_ring_async_tick, s);
+    gpgpu_core_pool_init(s);
     gpgpu_fast_init(s);
 
     s->global_status = GPGPU_STATUS_READY;
@@ -1121,6 +1161,7 @@ static void gpgpu_exit(PCIDevice *pdev)
     timer_free(s->dma_timer);
     timer_free(s->kernel_timer);
     timer_free(s->ring_timer);
+    gpgpu_core_pool_cleanup(s);
     gpgpu_fast_cleanup(s);
     gpgpu_vram_free(s);
     msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
@@ -1131,6 +1172,7 @@ static void gpgpu_reset(DeviceState *dev)
 {
     GPGPUState *s = GPGPU(dev);
 
+    gpgpu_core_pool_reset(s);
     s->global_ctrl = 0;
     s->global_status = GPGPU_STATUS_READY;
     s->error_status = 0;
@@ -1174,6 +1216,8 @@ static const Property gpgpu_properties[] = {
     DEFINE_PROP_STRING("sincos-file", GPGPUState, sincos_file),
     DEFINE_PROP_UINT64("sincos-offset", GPGPUState, sincos_offset, 0),
     DEFINE_PROP_UINT32("fast_threads", GPGPUState, fast_threads, 4),
+    DEFINE_PROP_UINT32("warp_workers", GPGPUState, warp_workers,
+                       GPGPU_WARP_WORKERS_DEFAULT),
 };
 
 static const VMStateDescription vmstate_gpgpu = {

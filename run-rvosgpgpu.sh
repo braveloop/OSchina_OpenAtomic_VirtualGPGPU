@@ -14,6 +14,16 @@ EXPECTED='108386 6313 104139 111728 103929 101037 11319 151645'
 PASS_MARKER='QWEN CHAT PASS tokens=108386,6313,104139,111728,103929,101037,11319,151645'
 MIN_MEM_KIB=${RVOSGPGPU_MIN_MEM_KIB:-$((4 * 1024 * 1024))}
 FAST_THREADS=${RVOSGPGPU_FAST_THREADS:-8}
+WARP_WORKERS=${RVOSGPGPU_WARP_WORKERS:-4}
+
+case "$WARP_WORKERS" in
+    1|2|4) ;;
+    *)
+        printf 'ERROR: RVOSGPGPU_WARP_WORKERS must be 1, 2, or 4 (got %s).\n' \
+            "$WARP_WORKERS" >&2
+        exit 1
+        ;;
+esac
 
 for required in "$QEMU" "$FW" "$MODEL" "$SINCOS"; do
     test -e "$required" || { echo "ERROR: missing $required; run ./rvosgpgpu.sh build" >&2; exit 1; }
@@ -27,7 +37,7 @@ awk -v minimum="$MIN_MEM_KIB" \
 mkdir -p "$ROOT/logs"
 : > "$SERIAL"
 : > "$TRACE"
-DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS"
+DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS"
 "$QEMU" -M quard-star -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
     -device "$DEVICE" -display none \
@@ -106,8 +116,8 @@ if [ -r "/proc/$qemu_pid/status" ]; then
                 values["RssFile:"], values["VmSwap:"]
         }
     ' "/proc/$qemu_pid/status")
-    printf 'RVOSGPGPU_MEMORY guest=1G fast_threads=%s %s\n' \
-        "$FAST_THREADS" "$memory_metrics"
+    printf 'RVOSGPGPU_MEMORY guest=1G fast_threads=%s warp_workers=%s %s\n' \
+        "$FAST_THREADS" "$WARP_WORKERS" "$memory_metrics"
 fi
 sched_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
@@ -181,4 +191,4 @@ print("RVOS_CHALLENGE_TEXT=" +
       tokenizer.decode(challenge_ids, skip_special_tokens=True))
 PY
 printf 'RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake gpuva=interval-tree vm_bind=atomic-range-invalidate umd=context-memory-stream-event spurious=0\n'
-printf 'RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0\n'
+printf 'RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0\n'

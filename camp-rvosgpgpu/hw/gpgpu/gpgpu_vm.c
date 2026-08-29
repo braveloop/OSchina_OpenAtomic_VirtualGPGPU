@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/bswap.h"
 
 #include "gpgpu.h"
@@ -20,8 +21,94 @@ G_STATIC_ASSERT(GPGPU_VM_PAGE_SIZE == 65536);
                               GPGPU_VM_PTE_EXEC | \
                               GPGPU_VM_PTE_LEAF)
 
+/* Set only while a persistent Warp worker is interpreting RV32 code. */
+static GPrivate current_worker = G_PRIVATE_INIT(NULL);
+
+/* RV32 instruction fetches and scalar loads/stores are overwhelmingly aligned
+ * 1/2/4-byte accesses.  Using relaxed atomics for those sizes makes concurrent
+ * host access well-defined without paying a GRWLock round trip per active
+ * lane.  Odd alignments fall back to byte atomics; RV32 data races remain
+ * unordered, but never become C-language data races in the device model. */
+static void worker_atomic_read(void *destination, const void *source,
+                               size_t size)
+{
+    uintptr_t address = (uintptr_t)source;
+
+    if (size == 4 && !(address & 3)) {
+        uint32_t value = qatomic_read((const uint32_t *)source);
+        memcpy(destination, &value, sizeof(value));
+        return;
+    }
+    if (size == 2 && !(address & 1)) {
+        uint16_t value = qatomic_read((const uint16_t *)source);
+        memcpy(destination, &value, sizeof(value));
+        return;
+    }
+    for (size_t i = 0; i < size; i++) {
+        ((uint8_t *)destination)[i] =
+            qatomic_read((const uint8_t *)source + i);
+    }
+}
+
+static void worker_atomic_write(void *destination, const void *source,
+                                size_t size)
+{
+    uintptr_t address = (uintptr_t)destination;
+
+    if (size == 4 && !(address & 3)) {
+        uint32_t value;
+
+        memcpy(&value, source, sizeof(value));
+        qatomic_set((uint32_t *)destination, value);
+        return;
+    }
+    if (size == 2 && !(address & 1)) {
+        uint16_t value;
+
+        memcpy(&value, source, sizeof(value));
+        qatomic_set((uint16_t *)destination, value);
+        return;
+    }
+    for (size_t i = 0; i < size; i++) {
+        qatomic_set((uint8_t *)destination + i,
+                    ((const uint8_t *)source)[i]);
+    }
+}
+
+void gpgpu_vm_worker_enter(GPGPUWarpWorker *worker)
+{
+    g_private_set(&current_worker, worker);
+}
+
+void gpgpu_vm_worker_leave(void)
+{
+    g_private_set(&current_worker, NULL);
+}
+
+GPGPUWarpWorker *gpgpu_vm_current_worker(GPGPUState *s)
+{
+    GPGPUWarpWorker *worker = g_private_get(&current_worker);
+
+    return worker && worker->device == s ? worker : NULL;
+}
+
 static void vm_fault(GPGPUState *s, uint32_t address, uint32_t access)
 {
+    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+
+    if (worker) {
+        GPGPUWorkerVMState *vm = &worker->vm;
+
+        vm->vm_faults++;
+        if (!vm->fault_valid) {
+            vm->fault_valid = true;
+            vm->fault_addr = address;
+            vm->fault_context = worker->device->warp_scheduler.dispatch.context_id;
+            vm->fault_access = access;
+            vm->error_bits |= GPGPU_ERR_PAGE_FAULT | GPGPU_ERR_VRAM_FAULT;
+        }
+        return;
+    }
     s->vm_fault_addr = address;
     s->vm_fault_context = s->kernel.context_id;
     s->vm_fault_access = access;
@@ -33,10 +120,27 @@ static void vm_fault(GPGPUState *s, uint32_t address, uint32_t access)
 
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id)
 {
+    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
+
+    if (scheduler->initialized) {
+        g_mutex_lock(&scheduler->lock);
+    }
     for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
         if (s->tlb[i].valid && s->tlb[i].context_id == context_id) {
             s->tlb[i].valid = false;
         }
+    }
+    if (scheduler->initialized) {
+        for (unsigned worker = 0; worker < GPGPU_WARP_POOL_SIZE; worker++) {
+            for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
+                GPGPUTLBEntry *entry = &scheduler->workers[worker].vm.tlb[i];
+
+                if (entry->valid && entry->context_id == context_id) {
+                    entry->valid = false;
+                }
+            }
+        }
+        g_mutex_unlock(&scheduler->lock);
     }
     s->perf.tlb_context_invalidates++;
 }
@@ -46,6 +150,11 @@ void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
 {
     uint32_t first_vpn = va_start >> GPGPU_VM_PAGE_SHIFT;
     uint32_t last_vpn = first_vpn + page_count;
+    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
+
+    if (scheduler->initialized) {
+        g_mutex_lock(&scheduler->lock);
+    }
 
     for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
         GPGPUTLBEntry *entry = &s->tlb[i];
@@ -54,6 +163,19 @@ void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
             entry->vpn >= first_vpn && entry->vpn < last_vpn) {
             entry->valid = false;
         }
+    }
+    if (scheduler->initialized) {
+        for (unsigned worker = 0; worker < GPGPU_WARP_POOL_SIZE; worker++) {
+            for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
+                GPGPUTLBEntry *entry = &scheduler->workers[worker].vm.tlb[i];
+
+                if (entry->valid && entry->context_id == context_id &&
+                    entry->vpn >= first_vpn && entry->vpn < last_vpn) {
+                    entry->valid = false;
+                }
+            }
+        }
+        g_mutex_unlock(&scheduler->lock);
     }
     s->perf.tlb_range_invalidates++;
 }
@@ -72,7 +194,11 @@ static bool read_pte(GPGPUState *s, uint64_t address, uint64_t *pte)
 static bool vm_translate_page(GPGPUState *s, uint32_t address,
                               uint32_t access, uint64_t *physical_page)
 {
-    uint32_t context_id = s->kernel.context_id;
+    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+    GPGPUTLBEntry *tlb = worker ? worker->vm.tlb : s->tlb;
+    uint64_t *tlb_clock = worker ? &worker->vm.tlb_clock : &s->tlb_clock;
+    uint32_t context_id = worker ? s->warp_scheduler.dispatch.context_id
+                                 : s->kernel.context_id;
     GPGPUVMContext *context;
     uint32_t vpn = address >> GPGPU_VM_PAGE_SHIFT;
     uint64_t l1e, l2e, l2_base;
@@ -90,7 +216,7 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
         return false;
     }
     for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
-        GPGPUTLBEntry *entry = &s->tlb[i];
+        GPGPUTLBEntry *entry = &tlb[i];
 
         if (entry->valid && entry->context_id == context_id &&
             entry->generation == context->generation && entry->vpn == vpn) {
@@ -98,18 +224,27 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
                 vm_fault(s, address, access);
                 return false;
             }
-            entry->age = ++s->tlb_clock;
-            s->perf.tlb_hits++;
+            entry->age = ++*tlb_clock;
+            if (worker) {
+                worker->vm.tlb_hits++;
+            } else {
+                s->perf.tlb_hits++;
+            }
             *physical_page = entry->physical_page;
             return true;
         }
-        if (!s->tlb[i].valid || s->tlb[i].age < s->tlb[victim].age) {
+        if (!tlb[i].valid || tlb[i].age < tlb[victim].age) {
             victim = i;
         }
     }
 
-    s->perf.tlb_misses++;
-    s->perf.page_walks++;
+    if (worker) {
+        worker->vm.tlb_misses++;
+        worker->vm.page_walks++;
+    } else {
+        s->perf.tlb_misses++;
+        s->perf.page_walks++;
+    }
     if (!read_pte(s, context->root +
                      ((uint64_t)((address >> 24) & 0xff) * 8), &l1e) ||
         !(l1e & GPGPU_VM_PTE_VALID) ||
@@ -134,7 +269,7 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
         vm_fault(s, address, access);
         return false;
     }
-    s->tlb[victim] = (GPGPUTLBEntry) {
+    tlb[victim] = (GPGPUTLBEntry) {
         .valid = true,
         .context_id = context_id,
         .generation = context->generation,
@@ -142,7 +277,7 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
         .physical_page = *physical_page,
         .permissions = l2e & (GPGPU_VM_PTE_READ | GPGPU_VM_PTE_WRITE |
                              GPGPU_VM_PTE_EXEC),
-        .age = ++s->tlb_clock,
+        .age = ++*tlb_clock,
     };
     return true;
 }
@@ -164,8 +299,14 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
         if (!vm_translate_page(s, address, access, &page)) {
             return false;
         }
-        memcpy(out, s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK),
-               chunk);
+        if (gpgpu_vm_current_worker(s)) {
+            worker_atomic_read(
+                out, s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK),
+                chunk);
+        } else {
+            memcpy(out, s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK),
+                   chunk);
+        }
         address += chunk;
         out += chunk;
         size -= chunk;
@@ -190,8 +331,14 @@ bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
         if (!vm_translate_page(s, address, GPGPU_VM_ACCESS_WRITE, &page)) {
             return false;
         }
-        memcpy(s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK), in,
-               chunk);
+        if (gpgpu_vm_current_worker(s)) {
+            worker_atomic_write(
+                s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK), in,
+                chunk);
+        } else {
+            memcpy(s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK), in,
+                   chunk);
+        }
         address += chunk;
         in += chunk;
         size -= chunk;

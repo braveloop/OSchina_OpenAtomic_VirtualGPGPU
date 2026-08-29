@@ -1059,6 +1059,10 @@ static void gpgpu_test_vm_context_tlb(void *obj, void *data,
                          GPGPU_VM_PTE_WRITE | GPGPU_VM_PTE_EXEC |
                          GPGPU_VM_PTE_LEAF;
 
+    /* This case proves stale-entry and explicit-invalidate semantics, so keep
+     * all three commands on one private worker TLB. */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_WORKERS, 1);
+
     for (size_t i = 0; i < G_N_ELEMENTS(simple_kernel); i++) {
         qpci_io_writel(pdev, bar2, physical1 + i * 4, simple_kernel[i]);
         qpci_io_writel(pdev, bar2, physical2 + i * 4, simple_kernel[i]);
@@ -1529,6 +1533,273 @@ static void gpgpu_test_kernel_exec(void *obj, void *data, QGuestAllocator *alloc
     qpci_iounmap(pdev, bar2);
 }
 
+/* Store the encoded mhartid at output[mhartid].  Because mhartid contains the
+ * linear block in bits 31:13 and the warp/lane coordinate in bits 12:0, this
+ * one kernel catches lost/duplicated work across blocks, full warps, and a
+ * partial final warp without requiring atomics in the guest kernel. */
+static const uint32_t warp_worker_kernel[] = {
+    0xF1402373,  /* csrrs x6, mhartid, x0 */
+    0x00231413,  /* slli  x8, x6, 2       */
+    0x00001E37,  /* lui   x28, 1          */
+    0x008E0E33,  /* add   x28, x28, x8    */
+    0x006E2023,  /* sw    x6, 0(x28)      */
+    0x00100073,  /* ebreak                */
+};
+
+/* Deliberately long, uniform RV32IM instruction stream.  It performs no data
+ * memory traffic, so the measured scaling primarily reflects parallel Warp
+ * interpretation rather than VRAM serialization. */
+static const uint32_t warp_compute_bench_kernel[] = {
+    0xf1402373,  /* csrr  x6, mhartid      */
+    0x7d000293,  /* addi  x5, x0, 2000    */
+    0x001963b7,  /* lui   x7, 0x196       */
+    0x60d38393,  /* addi  x7, x7, 1549    */
+    0x026383b3,  /* mul   x7, x7, x6      */
+    0x0063c3b3,  /* xor   x7, x7, x6      */
+    0x01138393,  /* addi  x7, x7, 17      */
+    0xfff28293,  /* addi  x5, x5, -1      */
+    0xfe0298e3,  /* bnez  x5, loop         */
+    0x00100073,  /* ebreak                 */
+};
+
+/* Each lane repeatedly performs two loads and two stores to a unique GPUVA.
+ * Instruction fetch remains common to both benchmarks; the extra VM
+ * translation, striped locking and memcpy work isolates the VRAM-heavy case. */
+static const uint32_t warp_memory_bench_kernel[] = {
+    0xf1402373,  /* csrr  x6, mhartid      */
+    0x00d35493,  /* srli  x9, x6, 13      */
+    0x01331513,  /* slli  x10, x6, 19     */
+    0x01355513,  /* srli  x10, x10, 19    */
+    0x00749493,  /* slli  x9, x9, 7       */
+    0x00a48333,  /* add   x6, x9, x10     */
+    0x00231413,  /* slli  x8, x6, 2       */
+    0x00200e37,  /* lui   x28, 0x200      */
+    0x008e0e33,  /* add   x28, x28, x8    */
+    0x1f400293,  /* addi  x5, x0, 500     */
+    0x000e2383,  /* lw    x7, 0(x28)      */
+    0x00138393,  /* addi  x7, x7, 1       */
+    0x007e2023,  /* sw    x7, 0(x28)      */
+    0x000e2483,  /* lw    x9, 0(x28)      */
+    0x009383b3,  /* add   x7, x7, x9      */
+    0x007e2023,  /* sw    x7, 0(x28)      */
+    0xfff28293,  /* addi  x5, x5, -1      */
+    0xfe0292e3,  /* bnez  x5, loop         */
+    0x00100073,  /* ebreak                 */
+};
+
+static void warp_worker_dispatch(QPCIDevice *pdev, QPCIBar bar0,
+                                 uint32_t workers, uint32_t grid_x,
+                                 uint32_t block_x)
+{
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_WORKERS, workers);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_WARP_WORKERS),
+                     ==, workers);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_LO, 0x800);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, grid_x);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, block_x);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_SHARED_MEM_SIZE, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS) &
+                    GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+}
+
+static void gpgpu_test_warp_workers(void *obj, void *data,
+                                    QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0 = qpci_iomap(pdev, 0, NULL);
+    QPCIBar bar2 = qpci_iomap(pdev, 2, NULL);
+    QPCIBar bar4 = qpci_iomap(pdev, 4, NULL);
+    const uint32_t modes[] = { 1, 2, 4 };
+    const uint32_t grid_x = 4;
+    const uint32_t block_x = 65;
+
+    qpci_device_enable(pdev);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_WARP_WORKERS),
+                     ==, GPGPU_WARP_WORKERS_DEFAULT);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_WORKERS, 3);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_WARP_WORKERS),
+                     ==, GPGPU_WARP_WORKERS_DEFAULT);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS) &
+                    GPGPU_ERR_BAD_ABI, ==, GPGPU_ERR_BAD_ABI);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_ERROR_STATUS, GPGPU_ERR_BAD_ABI);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ACK, GPGPU_IRQ_ERROR);
+
+    for (size_t i = 0; i < G_N_ELEMENTS(warp_worker_kernel); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, warp_worker_kernel[i]);
+    }
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    for (size_t mode = 0; mode < G_N_ELEMENTS(modes); mode++) {
+        for (uint32_t block = 0; block < grid_x; block++) {
+            for (uint32_t thread = 0; thread < block_x; thread++) {
+                uint32_t mhartid = (block << 13) | thread;
+                qpci_io_writel(pdev, bar2, 0x1000 + (uint64_t)mhartid * 4,
+                               0xdeadbeef);
+            }
+        }
+        warp_worker_dispatch(pdev, bar0, modes[mode], grid_x, block_x);
+        for (uint32_t block = 0; block < grid_x; block++) {
+            for (uint32_t thread = 0; thread < block_x; thread++) {
+                uint32_t mhartid = (block << 13) | thread;
+                g_assert_cmphex(qpci_io_readl(
+                    pdev, bar2, 0x1000 + (uint64_t)mhartid * 4), ==, mhartid);
+            }
+        }
+    }
+
+    /* A multi-worker batch is still exactly one device command completion:
+     * workers never advance ring.head, completed_seq, or IRQ state. */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_WORKERS, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, 0x400);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL, GPGPU_RING_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ENABLE,
+                   GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_ERROR);
+    ring_write_command(pdev, bar2, 0x400, 0, 1, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, 0x400 + 32, grid_x);
+    qpci_io_writel(pdev, bar2, 0x400 + 44, block_x);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 1);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 1);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS) &
+                    GPGPU_IRQ_KERNEL_DONE, ==, GPGPU_IRQ_KERNEL_DONE);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS) &
+                    GPGPU_IRQ_ERROR, ==, 0);
+
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_WARP_BATCHES_LO), ==, 4);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_WARP_JOBS_LO), ==, 48);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_SIMT_INSNS_LO), >, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_LANE_INSNS_LO), >, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_PERF_WORKER_BUSY_NS_LO), >, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_PERF_MAX_PARALLEL), >=, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_PERF_MAX_PARALLEL), <=, 4);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+    qpci_iounmap(pdev, bar4);
+}
+
+#define WARP_BENCH_SAMPLES 5
+
+static uint64_t warp_bench_dispatch(QPCIDevice *pdev, QPCIBar bar0,
+                                    uint32_t workers, uint32_t kernel_address)
+{
+    int64_t started_us;
+    int64_t elapsed_us;
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_WARP_WORKERS, workers);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, kernel_address);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_LO, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, 16);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, 128);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_SHARED_MEM_SIZE, 0);
+    started_us = g_get_monotonic_time();
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+    elapsed_us = g_get_monotonic_time() - started_us;
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS) &
+                    GPGPU_STATUS_READY, ==, GPGPU_STATUS_READY);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS), ==, 0);
+    return elapsed_us > 0 ? elapsed_us : 1;
+}
+
+static uint64_t warp_bench_median(uint64_t values[WARP_BENCH_SAMPLES])
+{
+    for (unsigned i = 1; i < WARP_BENCH_SAMPLES; i++) {
+        uint64_t value = values[i];
+        unsigned j = i;
+
+        while (j && values[j - 1] > value) {
+            values[j] = values[j - 1];
+            j--;
+        }
+        values[j] = value;
+    }
+    return values[WARP_BENCH_SAMPLES / 2];
+}
+
+static void gpgpu_test_warp_workers_bench(void *obj, void *data,
+                                          QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0 = qpci_iomap(pdev, 0, NULL);
+    QPCIBar bar2 = qpci_iomap(pdev, 2, NULL);
+    const uint32_t modes[] = { 1, 2, 4 };
+    uint64_t compute[3][WARP_BENCH_SAMPLES] = { 0 };
+    uint64_t memory[3][WARP_BENCH_SAMPLES] = { 0 };
+    uint64_t compute_median[3];
+    uint64_t memory_median[3];
+
+    qpci_device_enable(pdev);
+    for (size_t i = 0; i < G_N_ELEMENTS(warp_compute_bench_kernel); i++) {
+        qpci_io_writel(pdev, bar2, i * 4, warp_compute_bench_kernel[i]);
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(warp_memory_bench_kernel); i++) {
+        qpci_io_writel(pdev, bar2, 0x100 + i * 4,
+                       warp_memory_bench_kernel[i]);
+    }
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+
+    /* One untimed warm-up per mode faults in host code and fills private TLBs.
+     * Timed rounds rotate mode order to reduce monotonic thermal bias. */
+    for (size_t mode = 0; mode < G_N_ELEMENTS(modes); mode++) {
+        warp_bench_dispatch(pdev, bar0, modes[mode], 0);
+        warp_bench_dispatch(pdev, bar0, modes[mode], 0x100);
+    }
+    for (unsigned round = 0; round < WARP_BENCH_SAMPLES; round++) {
+        for (unsigned offset = 0; offset < G_N_ELEMENTS(modes); offset++) {
+            unsigned mode = (round + offset) % G_N_ELEMENTS(modes);
+
+            compute[mode][round] = warp_bench_dispatch(
+                pdev, bar0, modes[mode], 0);
+            memory[mode][round] = warp_bench_dispatch(
+                pdev, bar0, modes[mode], 0x100);
+        }
+    }
+    for (unsigned mode = 0; mode < G_N_ELEMENTS(modes); mode++) {
+        compute_median[mode] = warp_bench_median(compute[mode]);
+        memory_median[mode] = warp_bench_median(memory[mode]);
+        g_print("WARP_BENCH workers=%u compute_us=%" G_GUINT64_FORMAT
+                " memory_us=%" G_GUINT64_FORMAT "\n",
+                modes[mode], compute_median[mode], memory_median[mode]);
+    }
+    g_print("WARP_BENCH_RESULT compute_1_to_4=%.6fx "
+            "memory_1_to_4=%.6fx samples=%u grid=16 block=128\n",
+            (double)compute_median[0] / compute_median[2],
+            (double)memory_median[0] / memory_median[2],
+            WARP_BENCH_SAMPLES);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_PERF_MAX_PARALLEL), ==, 4);
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
 /*
  * 测试 14: 浮点内核执行测试
  * 验证 RV32F 浮点指令能正确执行
@@ -1972,6 +2243,10 @@ static void gpgpu_register_nodes(void)
                  gpgpu_test_vm_context_tlb, NULL);
     qos_add_test("kmd-vm-range-invalidate", "gpgpu",
                  gpgpu_test_vm_range_invalidate, NULL);
+    qos_add_test("kmd-warp-workers", "gpgpu",
+                 gpgpu_test_warp_workers, NULL);
+    qos_add_test("kmd-warp-workers-bench", "gpgpu",
+                 gpgpu_test_warp_workers_bench, NULL);
 }
 
 libqos_init(gpgpu_register_nodes);

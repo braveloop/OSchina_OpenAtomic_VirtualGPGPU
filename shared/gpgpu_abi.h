@@ -44,6 +44,7 @@
 #define GPGPU_REG_BLOCK_DIM_Z       0x0324
 #define GPGPU_REG_SHARED_MEM_SIZE   0x0328
 #define GPGPU_REG_DISPATCH          0x0330
+#define GPGPU_REG_WARP_WORKERS      0x0334
 
 #define GPGPU_REG_DMA_SRC_LO        0x0400
 #define GPGPU_REG_DMA_SRC_HI        0x0404
@@ -102,6 +103,17 @@
 #define GPGPU_REG_PERF_TLB_CTX_INV_HI    0x0678
 #define GPGPU_REG_PERF_TLB_RANGE_INV_LO  0x067c
 #define GPGPU_REG_PERF_TLB_RANGE_INV_HI  0x0680
+#define GPGPU_REG_PERF_WARP_BATCHES_LO   0x0684
+#define GPGPU_REG_PERF_WARP_BATCHES_HI   0x0688
+#define GPGPU_REG_PERF_WARP_JOBS_LO      0x068c
+#define GPGPU_REG_PERF_WARP_JOBS_HI      0x0690
+#define GPGPU_REG_PERF_SIMT_INSNS_LO     0x0694
+#define GPGPU_REG_PERF_SIMT_INSNS_HI     0x0698
+#define GPGPU_REG_PERF_LANE_INSNS_LO     0x069c
+#define GPGPU_REG_PERF_LANE_INSNS_HI     0x06a0
+#define GPGPU_REG_PERF_WORKER_BUSY_NS_LO 0x06a4
+#define GPGPU_REG_PERF_WORKER_BUSY_NS_HI 0x06a8
+#define GPGPU_REG_PERF_MAX_PARALLEL      0x06ac
 
 /* GPU VM context programming window.  CONTEXT_SELECT chooses one of the
  * hardware slots before ROOT/GENERATION/CONTROL are accessed. */
@@ -205,6 +217,14 @@
 #define GPGPU_MAX_THREADS_PER_BLOCK 1024U
 #define GPGPU_MAX_GRID_BLOCKS       (1024U * 1024U)
 #define GPGPU_MAX_SHARED_MEM        (64U * 1024U)
+
+/* The RV32 interpreter owns four persistent host workers.  A dispatch may
+ * enable one, two, or all four; invalid values are rejected, never rounded. */
+#define GPGPU_WARP_WORKERS_MIN       1U
+#define GPGPU_WARP_WORKERS_DEFAULT   4U
+#define GPGPU_WARP_WORKERS_MAX       4U
+#define GPGPU_WARP_WORKERS_VALID(n)  \
+    ((n) == 1U || (n) == 2U || (n) == 4U)
 
 #define GPGPU_FAST_KERNEL_MASK      0xffff0000U
 #define GPGPU_FAST_KERNEL_MAGIC     0x47500000U

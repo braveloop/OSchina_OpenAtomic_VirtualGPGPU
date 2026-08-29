@@ -161,7 +161,7 @@ RV32 汇编 kernel、warp/lane 执行、基础算子、Transformer 融合算子�
 
 ### [Qwen 与复现文档](docs/移植-P00-项目二从零复现总入口.md)
 
-模型资产、24 层 decode、数值 oracle、多问题真实性测试，以及 P00–P26 全链路复现手册。
+模型资产、24 层 decode、数值 oracle、多问题真实性测试，以及 P00–P27 全链路复现手册。
 
 </td>
 </tr>
@@ -177,9 +177,9 @@ RV32 汇编 kernel、warp/lane 执行、基础算子、Transformer 融合算子�
 | `quard-star/` | ROM Loader、OpenSBI、RVOS、KMD/UMD、算子与用户程序 |
 | `linux-gpgpu-reference/` | Linux协议、算子和数值参考，不是最终运行路径 |
 | `model-assets/` | Qwen FP32权重、sincos和tokenizer资产 |
-| `docs/` | P00–P26设计、源码和完整复现文档 |
+| `docs/` | P00–P27设计、源码和完整复现文档 |
 | `rvosgpgpu.sh` | `deps/build/run/all`统一入口 |
-| `build-rvosgpgpu.sh` | 构建QEMU/RVOS并执行17+10项QTest |
+| `build-rvosgpgpu.sh` | 构建QEMU/RVOS并执行17+11项QTest |
 | `run-rvosgpgpu.sh` | 整机启动、Qwen生成、内存统计与硬断言 |
 
 </details>
@@ -231,87 +231,54 @@ watchdog 触发 reset 后 generation 递增，旧 fence 返回 stale，不能与
 错误匹配。compute fence等待使用RVOS scheduler的`Running → Blocked → IRQ wake → Ready`
 路径；异步VM_BIND的软件timeline也被纳入同一个DeviceSynchronize入口水位。
 
-## 💻 异构编程模型
-
-CPU 负责资源与提交，GPU 负责 device address space 中的执行。CPU Sv39 指针不能直接作为
-GPUVA，GPU device pointer 也不能被普通用户代码直接解引用；数据通过 KMD 管理的 DMA 在
-host memory 与 GPU global memory 之间移动。
-
-```c
-#include <rvos/tgpu_runtime_api.h>
-
-tgpuStream_t stream;
-void *input_dev;
-void *output_dev;
-void *args_dev;
-
-tgpuSetDevice(0);
-tgpuStreamCreate(&stream);
-tgpuMalloc(&input_dev, bytes);
-tgpuMalloc(&output_dev, bytes);
-tgpuMalloc(&args_dev, sizeof(args));
-
-tgpuMemcpyAsync(input_dev, input, bytes,
-                tgpuMemcpyHostToDevice, stream);
-tgpuMemcpyAsync(args_dev, &args, sizeof(args),
-                tgpuMemcpyHostToDevice, stream);
-
-tgpuLaunchKernelById(kernel_id, args_dev,
-                     TGPU_GRID(grid_x, grid_y, grid_z),
-                     TGPU_BLOCK(block_x, block_y, block_z),
-                     dynamic_shared_bytes, stream);
-
-tgpuMemcpyAsync(output, output_dev, bytes,
-                tgpuMemcpyDeviceToHost, stream);
-tgpuDeviceSynchronize();
-```
-
-普通或物理离散host buffer通过16 MiB KMD暂存池传输；`tgpuMallocHost`创建物理连续、CPU可访问
-的page-locked buffer，`tgpuHostRegister`登记已有buffer，连续页可直接DMA。host对象用generation
-handle与in-flight引用防止在DMA完成前释放。`tgpuMemcpy2DAsync`把独立host/device pitch的完整
-矩形作为一个stream work提交。当前支持H2D/D2H；尚未实现D2D、scatter/gather和独立copy
-engine并行。
-
-`tgpuDim3`、`TGPU_GRID()`和`TGPU_BLOCK()`表达三维执行几何。设备按照
-`grid → block → warp → lane`展开，一个warp为32 lane；kernel仍由本项目数值ID注册表选择，
-不执行PTX/SASS，也不把host function pointer伪装成GPU kernel。
-
 <a id="cuda-api-map"></a>
 
-## 🔁 CUDA 概念与 tgpu 能力对应
+## 🔁 CUDA 风格 tgpu API
 
-这里的“对应”表示解决相似的异构计算问题，不代表CUDA源码兼容、二进制ABI兼容或底层硬件
-实现相同。CUDA Runtime使用隐式current device/context；RVOS的新门面提供相似使用方式，
-底层显式context/BO接口继续服务KMD测试与VMM控制。
+以下只列当前`tgpu_runtime_api.h`真实公开的CUDA风格门面。它对齐的是使用习惯和可观察语义，不承诺CUDA源码、二进制ABI、PTX或SASS兼容。
 
-| CUDA概念/API | RVOS GPGPU对应能力 | 当前语义与边界 |
-|---|---|---|
-| `cudaMalloc` | `tgpuMalloc` | 分配GPU global memory并返回GPUVA形态的device pointer；CPU不能直接解引用 |
-| CUDA Driver VMM | `tgpuVaReserve` + `tgpuMemCreate` + `tgpuVmBind` | VA、物理BO、映射与R/W/X权限分离；支持异步原子batch、in/out fence、split/merge和range TLB invalidate |
-| `cudaFree` | `tgpuFree` | 由UMD device-pointer registry找到BO并同步释放；只接受allocation起始地址 |
-| `cudaMemcpy` | `tgpuMemcpy` | 支持H2H、H2D、D2H和Default方向推断；设备搬运当前为context同步后的4 KiB bounce DMA；D2D返回NOT_SUPPORTED |
-| `cudaMemcpyAsync` | `tgpuMemcpyAsync` | H2D/D2H进入指定stream；连续registered/allocated host区间走direct DMA，其余走staging；D2D未实现 |
-| `cudaMemcpy2DAsync` | `tgpuMemcpy2DAsync` | 支持独立src/dst pitch的H2D/D2H；一个矩形对应一个stream ticket和DMA2D descriptor |
-| `cudaMallocHost` / `cudaFreeHost` | `tgpuMallocHost` / `tgpuFreeHost` | KMD分配连续DMA页并映射到用户态；有在途DMA时free返回BUSY |
-| `cudaHostRegister` / `cudaHostUnregister` | `tgpuHostRegister` / `tgpuHostUnregister` | 登记已有用户VA；连续页direct DMA，离散页回退staging；unregister不释放用户内存 |
-| CUDA stream | `tgpuStream_t`、`tgpuStreamCreate/Destroy/Query/Synchronize` | 一个default加最多8个显式stream；每流16项software FIFO、logical ticket、IRQ等待，destroy立即失效并延迟回收 |
-| stream flags/priority | `tgpuStreamCreateWithFlags/Priority`、`tgpuStreamGetFlags/Priority` | non-blocking控制legacy default栅栏；priority参与ready FIFO选择和同级轮转，不抢占已运行kernel |
-| stream event依赖 | `tgpuStreamWaitEvent` | 把event logical point加入目标流未来work的依赖集 |
-| CUDA event | `tgpuEventCreateWithFlags/Record/Query/Synchronize/ElapsedTime` | 真实marker进入stream FIFO和物理ring；设备执行点写纳秒时间戳，支持disable timing、重复record和跨流依赖 |
-| `cudaStreamSynchronize` | `tgpuStreamSynchronize` | 等待调用时固定logical ticket，软件FIFO发布后通过RVOS Blocked/IRQ wake等待hardware fence |
-| `cudaDeviceSynchronize` | `tgpuDeviceSynchronize()` | 快照当前context的default、active与retiring stream timeline、VM_BIND fence和reset generation；不追逐后续提交 |
-| `cudaLaunchKernel` | `tgpuLaunchKernelById` | 使用`tgpuDim3`、grid、block、dynamic shared bytes和stream；kernel是项目注册ID，不是CUDA function pointer/PTX/SASS |
-| CUDA Grid/Block/Thread | `tgpuDim3`、`TGPU_GRID()`、`TGPU_BLOCK()`与RV32线程身份ABI | 支持三维launch geometry和32-lane warp；当前汇编kernel主要使用线性thread身份，不等价于CUDA C++内建变量 |
-| CUDA global memory | GPUVA映射的BAR2 VRAM | 每个用户context拥有独立两级GPU页表；TLB以context、generation和VPN隔离 |
-| CUDA block shared memory | launch中的`shared_memory`字段与64 KiB上限校验 | 尚未实现可由所有RV32 load/store完整访问的per-block scratchpad，不能宣称等价于`__shared__` |
-| `cudaMallocManaged` | 暂无完整对应 | 尚无CPU/GPU同指针、可恢复fault、页迁移、dirty ownership和自动一致性 |
-| CUDA error API | `tgpuGetErrorName/String/GetLastError/PeekAtLastError` | 已提供门面sticky error；异步执行错误在query/synchronize边界被观察和记录 |
-
-完整逐API地图见
-[P23 CUDA API与RVOS能力对应审计](docs/移植-P23-CUDA-API与RVOS能力对应审计.md)，
-stream对象、UAPI、fence、event依赖和延迟销毁的逐文件重建见
-[P24 CUDA Stream语义与RVOS底层实现](docs/移植-P24-CUDA-Stream底层实现.md)，Event marker与计时见
-[P26 CUDA Event底层实现](docs/移植-P26-CUDA-Event底层实现.md)。
+| 当前工程API | RVOS GPGPU当前对应能力 |
+|---|---|
+| `tgpuGetDeviceCount` | 探测已绑定GPGPU；当前固定一台 |
+| `tgpuGetDeviceProperties` | 返回VRAM、Grid/Block、shared-memory上限与GPUVM能力 |
+| `tgpuSetDevice` | 选择device 0并惰性创建current context |
+| `tgpuGetDevice` | 返回当前device ordinal |
+| `tgpuGetCurrentContext` | 返回当前CUDA风格门面使用的context handle |
+| `tgpuDeviceSynchronize` | 快照并等待当前context调用前的全部stream与VM_BIND工作 |
+| `tgpuMalloc` | 分配Device Memory并返回GPUVA device pointer |
+| `tgpuFree` | 同步并释放device allocation起始地址 |
+| `tgpuMemcpy` | 同步H2H、H2D、D2H与Default方向推断 |
+| `tgpuMemcpyAsync` | 将H2D或D2H DMA排入指定stream并立即返回 |
+| `tgpuMemcpy2DAsync` | 按独立src/dst pitch异步传输二维矩形 |
+| `tgpuMallocHost` | 分配连续DMA页并映射为page-locked host memory |
+| `tgpuFreeHost` | 释放无在途引用的host allocation |
+| `tgpuHostRegister` | 验证并登记已有Sv39用户VA页区间 |
+| `tgpuHostUnregister` | 注销host区间但不释放用户原始内存 |
+| `tgpuStreamCreate` | 创建默认属性的显式有序stream |
+| `tgpuStreamCreateWithFlags` | 创建default或non-blocking stream |
+| `tgpuStreamCreateWithPriority` | 创建带调度优先级提示的stream |
+| `tgpuStreamDestroy` | 立即失效handle，未完成work结束后延迟回收 |
+| `tgpuStreamQuery` | 非阻塞查询调用时stream完成水位 |
+| `tgpuStreamSynchronize` | 阻塞等待指定stream的固定ticket |
+| `tgpuStreamGetFlags` | 读取stream创建flags |
+| `tgpuStreamGetPriority` | 读取stream调度优先级 |
+| `tgpuDeviceGetStreamPriorityRange` | 返回设备支持的stream优先级范围 |
+| `tgpuStreamWaitEvent` | 让目标stream后续work依赖Event point |
+| `tgpuEventCreate` | 创建可记录时间戳的Event对象 |
+| `tgpuEventCreateWithFlags` | 创建blocking-sync或disable-timing Event |
+| `tgpuEventDestroy` | 失效Event handle并按引用生命周期回收 |
+| `tgpuEventRecord` | 向stream尾部插入真实设备marker |
+| `tgpuEventQuery` | 非阻塞查询最近一次record是否到达 |
+| `tgpuEventSynchronize` | 阻塞到Event marker完成，不等待其后work |
+| `tgpuEventElapsedTime` | 返回两个已完成Event间的毫秒时间差 |
+| `tgpuLaunchKernelById` | 以Grid、Block、动态shared bytes和stream提交注册Kernel ID |
+| `tgpuMakeDim3` | 构造三维Grid或Block参数 |
+| `TGPU_GRID` | 构造Grid维度的CUDA风格辅助宏 |
+| `TGPU_BLOCK` | 构造Block维度的CUDA风格辅助宏 |
+| `tgpuGetErrorName` | 返回tgpu错误码的稳定名称 |
+| `tgpuGetErrorString` | 返回tgpu错误码的人类可读说明 |
+| `tgpuGetLastError` | 读取并清除当前门面的sticky error |
+| `tgpuPeekAtLastError` | 读取但不清除当前门面的sticky error |
 
 ## 🧮 算子与模型优化
 
@@ -335,12 +302,13 @@ Gated MLP 融合避免 `50,429,952 B` 中间 VRAM 流量。fast-kernel读取相�
 
 | 门禁 | 当前结果 | 证明的能力 |
 |---|---:|---|
-| GPGPU device QTest | **27/27（含17项原始用例）** | BAR、MMIO、DMA、RV32、ring、IRQ、Event marker、异常与reset |
-| KMD/ABI QTest | **10/10** | 共享ABI、GPUVM、fence、RAS、context/TLB隔离与fault |
+| 基础设备 QTest | **17/17** | PCI配置、BAR、MMIO、DMA、SIMT寄存器、RV32/FP与低精度转换 |
+| KMD/ABI QTest | **11/11** | 共享ABI、GPUVM、fence、RAS、context/TLB隔离、fault与1/2/4 Warp Worker |
 | GPUVA随机状态机 | **100,000次** | reserve/map/protect/unmap、split/merge与空洞复用 |
 | VM_BIND整机门禁 | **5/5批** | 原子batch、依赖fence、一次发布和范围失效 |
 | context销毁 | **VMA=0、BO=0、PT page=0** | GPUVA、显存和页表生命周期无泄漏 |
 | CUDA风格门面 | **UAPI 7、host pin、2D async copy与Event timing** | stream、device sync、direct/staging DMA、独立pitch二维传输、真实ring marker计时 |
+| 4 Worker微基准 | **计算3.592890x、连续VRAM 3.485935x** | 7个独立QEMU进程、每进程5次中位数；相对1 Worker |
 | Transformer提交 | **25 → 10条/层** | 融合后每层命令减少60% |
 | 完整推理 | **24层、GPU fault=0** | RVOS→KMD/UMD→GPGPU→argmax端到端闭环 |
 
@@ -348,7 +316,7 @@ Gated MLP 融合避免 `50,429,952 B` 中间 VRAM 流量。fast-kernel读取相�
 
 ```text
 TGPU CUDA FACADE PASS uapi=7 streams=1 vm_fence=0000000000000008 generation=2 async_bytes=280 async_query=1 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=<非零IEEE754> value=32
-RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
+RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
 ```
 
 受控空闲宿主上的纯decode历史观测约为`6.1–6.6 tokens/s`；完整联合门禁样本为
@@ -375,7 +343,7 @@ RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_to
 <summary>📖 分阶段执行与预期门禁</summary>
 
 ```bash
-# 只构建QEMU、用户程序、RVOS和固件，并执行17+10项QTest
+# 只构建QEMU、用户程序、RVOS和固件，并执行17+11项QTest
 ./rvosgpgpu.sh build
 
 # 启动整机，运行GPUVA、VM_BIND、tgpu门面和Qwen门禁
@@ -386,29 +354,12 @@ RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_to
 
 ```text
 GPGPU_TESTS_PASS 17/17
-GPGPU_KMD_TESTS_PASS 10/10
+GPGPU_KMD_TESTS_PASS 11/11
 TGPU CUDA FACADE PASS ...
 RVOSGPGPU_RUN_PASS ... faults=0
 ```
 
 </details>
-
-## 📖 复现文档
-
-完整文档保存在`docs/`，从零学习应先进入
-[P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)，再按P01–P26顺序推进。
-
-| 学习方向 | 推荐文档 |
-|---|---|
-| QEMU设备、BAR、ring与QTest | [P05 造GPU设备与17项QTest](docs/移植-P05-造GPU设备与17项QTest.md) |
-| KMD、UAPI与算子调用链 | [P16 KMD与算子深度优化复现手册](docs/移植-P16-KMD与算子深度优化复现手册.md) |
-| scheduler阻塞与IRQ唤醒 | [P19 异步Ring与调度器等待](docs/移植-P19-异步Ring与调度器等待复现.md) |
-| 两级GPU页表与TLB | [P21 GPU两级页表与Context TLB](docs/移植-P21-GPU两级页表与Context-TLB复现.md) |
-| GPUVA与异步VM_BIND | [P22 GPUVA与异步VM_BIND](docs/移植-P22-GPUVA与异步VM_BIND复现.md) |
-| CUDA风格API与能力边界 | [P23 CUDA API与RVOS能力对应审计](docs/移植-P23-CUDA-API与RVOS能力对应审计.md) |
-| CUDA Stream底层实现 | [P24 CUDA Stream语义与RVOS底层实现](docs/移植-P24-CUDA-Stream底层实现.md) |
-| RVOS与GPGPU内存管理 | [P25 完整内存管理复现](docs/移植-P25-RVOS与GPGPU内存管理完整复现.md) |
-| CUDA Event底层实现 | [P26 Event marker与设备计时](docs/移植-P26-CUDA-Event底层实现.md) |
 
 ## ⚠️ 工程边界
 

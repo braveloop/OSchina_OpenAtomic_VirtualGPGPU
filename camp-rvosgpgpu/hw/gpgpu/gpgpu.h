@@ -218,6 +218,7 @@ typedef struct GPGPUKernelParams {
 } GPGPUKernelParams;
 
 #define GPGPU_TLB_ENTRIES 16U
+#define GPGPU_WARP_POOL_SIZE GPGPU_WARP_WORKERS_MAX
 
 typedef struct GPGPUVMContext {
     uint64_t root;
@@ -276,7 +277,70 @@ typedef struct GPGPUPerfState {
     uint64_t vm_faults;
     uint64_t tlb_context_invalidates;
     uint64_t tlb_range_invalidates;
+    uint64_t warp_batches;
+    uint64_t warp_jobs;
+    uint64_t simt_instructions;
+    uint64_t lane_instructions;
+    uint64_t warp_worker_busy_ns;
+    uint32_t max_parallel_workers;
 } GPGPUPerfState;
+
+/* A worker has a private TLB and fault accumulator.  Ring, fence and IRQ
+ * state intentionally stay outside this structure so only the device thread
+ * can publish command completion. */
+typedef struct GPGPUWorkerVMState {
+    GPGPUTLBEntry tlb[GPGPU_TLB_ENTRIES];
+    uint64_t tlb_clock;
+    uint64_t tlb_hits;
+    uint64_t tlb_misses;
+    uint64_t page_walks;
+    uint64_t vm_faults;
+    bool fault_valid;
+    uint32_t fault_addr;
+    uint32_t fault_context;
+    uint32_t fault_access;
+    uint32_t error_bits;
+} GPGPUWorkerVMState;
+
+typedef struct GPGPUWarpWorker {
+    GPGPUState *device;
+    GThread *thread;
+    uint32_t id;
+    uint64_t seen_epoch;
+    GPGPUWorkerVMState vm;
+    uint64_t jobs;
+    uint64_t simt_instructions;
+    uint64_t lane_instructions;
+    uint64_t busy_ns;
+} GPGPUWarpWorker;
+
+typedef struct GPGPUWarpScheduler {
+    GMutex lock;
+    GCond start_cond;
+    GCond done_cond;
+    bool initialized;
+    bool stopping;
+    bool active;
+    uint64_t epoch;
+    uint32_t active_workers;
+    uint32_t pending_workers;
+    uint32_t next_warp;
+    uint32_t total_warps;
+    uint32_t warps_per_block;
+    uint32_t block_threads;
+    uint32_t dispatch_reset_generation;
+    int cancelled;
+    int result;
+    int running_workers;
+    int max_running_workers;
+    bool fault_valid;
+    uint32_t fault_addr;
+    uint32_t fault_context;
+    uint32_t fault_access;
+    uint32_t error_bits;
+    GPGPUKernelParams dispatch;
+    GPGPUWarpWorker workers[GPGPU_WARP_POOL_SIZE];
+} GPGPUWarpScheduler;
 
 /*
  * ============================================================================
@@ -335,6 +399,7 @@ struct GPGPUState {
     uint64_t sincos_offset;
     uint64_t sincos_size;
     uint32_t fast_threads;
+    uint32_t warp_workers;
 
     /*-- 显存后端存储 --*/
     uint8_t *vram_ptr;              /* 显存数据指针 */
@@ -370,6 +435,9 @@ struct GPGPUState {
     /* Explicitly reset performance/traffic attribution counters. */
     GPGPUPerfState perf;
 
+    /* Persistent host threads used only by the RV32 SIMT interpreter. */
+    GPGPUWarpScheduler warp_scheduler;
+
     /* Two-level GPU MMU and a context-tagged fully associative TLB. */
     GPGPUVMContext vm_contexts[GPGPU_VM_MAX_CONTEXTS];
     GPGPUTLBEntry tlb[GPGPU_TLB_ENTRIES];
@@ -397,5 +465,8 @@ void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id);
 void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
                                uint32_t va_start, uint32_t page_count);
+void gpgpu_vm_worker_enter(GPGPUWarpWorker *worker);
+void gpgpu_vm_worker_leave(void);
+GPGPUWarpWorker *gpgpu_vm_current_worker(GPGPUState *s);
 
 #endif /* HW_GPGPU_H */

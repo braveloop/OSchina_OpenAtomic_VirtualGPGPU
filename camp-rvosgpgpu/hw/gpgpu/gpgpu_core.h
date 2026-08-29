@@ -148,6 +148,10 @@ int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles);
  */
 int gpgpu_core_exec_kernel(GPGPUState *s);
 
+void gpgpu_core_pool_init(GPGPUState *s);
+void gpgpu_core_pool_cleanup(GPGPUState *s);
+void gpgpu_core_pool_reset(GPGPUState *s);
+
 bool gpgpu_dispatch_validate(GPGPUState *s);
 
 #endif /* HW_GPGPU_CORE_H */
