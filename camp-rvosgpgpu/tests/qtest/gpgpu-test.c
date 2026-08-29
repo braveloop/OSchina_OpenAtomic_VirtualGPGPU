@@ -702,6 +702,24 @@ static void ring_write_dma_command(QPCIDevice *pdev, QPCIBar bar2,
                    (from_vram ? GPGPU_CMD_FLAG_DMA_FROM_VRAM : 0));
 }
 
+static void ring_write_event_command(QPCIDevice *pdev, QPCIBar bar2,
+                                     uint64_t base, uint32_t index,
+                                     uint64_t seqno, uint64_t timestamp_pa)
+{
+    uint64_t offset = base + (uint64_t)index * GPGPU_CMD_SIZE;
+
+    qpci_io_writel(pdev, bar2, offset + 0, GPGPU_CMD_VERSION);
+    qpci_io_writel(pdev, bar2, offset + 4, GPGPU_CMD_EVENT_RECORD);
+    qpci_io_writel(pdev, bar2, offset + 8, seqno);
+    qpci_io_writel(pdev, bar2, offset + 12, seqno >> 32);
+    qpci_io_writel(pdev, bar2, offset + 16, timestamp_pa);
+    qpci_io_writel(pdev, bar2, offset + 20, timestamp_pa >> 32);
+    for (uint32_t word = 6; word < 15; word++) {
+        qpci_io_writel(pdev, bar2, offset + word * 4, 0);
+    }
+    qpci_io_writel(pdev, bar2, offset + 60, GPGPU_CMD_FLAG_VM);
+}
+
 static uint64_t perf_read(QPCIDevice *pdev, QPCIBar bar0,
                           uint32_t low_register)
 {
@@ -794,6 +812,8 @@ static void gpgpu_test_async_command_ring(void *obj, void *data,
     uint32_t destination[4] = { 0 };
     uint64_t source_pa = guest_alloc(alloc, sizeof(source));
     uint64_t destination_pa = guest_alloc(alloc, sizeof(destination));
+    uint64_t timestamp_pa = guest_alloc(alloc, sizeof(uint64_t));
+    uint64_t timestamp = 0;
     uint32_t status;
 
     qpci_device_enable(pdev);
@@ -855,6 +875,23 @@ static void gpgpu_test_async_command_ring(void *obj, void *data,
     g_assert_cmpuint(qpci_io_readl(pdev, bar0,
                                   GPGPU_REG_COMPLETED_SEQ_LO), ==, 3);
 
+    /* An event is a real ring item: it does no compute, but records the
+     * device clock only after all descriptors before it have completed. */
+    ring_write_event_command(pdev, bar2, ring_base, 3, 4, timestamp_pa);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 4);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 4);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 3);
+    qtest_clock_step(pdev->bus->qts, 20000000);
+    qtest_memread(pdev->bus->qts, timestamp_pa, &timestamp,
+                  sizeof(timestamp));
+    g_assert_cmpuint(GUINT64_FROM_LE(timestamp), >, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 4);
+
+    guest_free(alloc, source_pa);
+    guest_free(alloc, destination_pa);
+    guest_free(alloc, timestamp_pa);
     qpci_iounmap(pdev, bar0);
     qpci_iounmap(pdev, bar2);
     qpci_iounmap(pdev, bar4);

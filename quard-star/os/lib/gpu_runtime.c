@@ -440,6 +440,27 @@ int tgpuEventCreate(TgpuContext context, TgpuEvent *event)
     return status;
 }
 
+int tgpuEventCreateWithFlags(TgpuContext context, TgpuEvent *event,
+                             u32 flags)
+{
+    TgpuEventCreateRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .flags = flags,
+    };
+    int status;
+
+    if (!event || (flags & ~TGPU_EVENT_FLAG_MASK)) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_EVENT_CREATE_FLAGS,
+                      &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *event = request.event;
+    }
+    return status;
+}
+
 static int event_operation(TgpuOperation operation, TgpuContext context,
                            TgpuEvent event, TgpuStream stream)
 {
@@ -472,6 +493,28 @@ int tgpuEventQuery(TgpuContext context, TgpuEvent event)
 int tgpuEventSynchronize(TgpuContext context, TgpuEvent event)
 {
     return event_operation(TGPU_OP_EVENT_SYNCHRONIZE, context, event, 0);
+}
+
+int tgpuEventElapsedTimeNs(TgpuContext context, u64 *elapsed_ns,
+                           TgpuEvent start, TgpuEvent stop)
+{
+    TgpuEventElapsedTimeRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .start = start,
+        .stop = stop,
+    };
+    int status;
+
+    if (!elapsed_ns) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_EVENT_ELAPSED_TIME,
+                      &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *elapsed_ns = request.elapsed_ns;
+    }
+    return status;
 }
 
 int tgpuVaReserve(TgpuContext context, TgpuVaReservation *reservation,

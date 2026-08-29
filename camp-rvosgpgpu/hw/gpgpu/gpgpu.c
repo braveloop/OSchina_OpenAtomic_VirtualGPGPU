@@ -32,6 +32,8 @@ static bool gpgpu_dma_transfer_2d(GPGPUState *s, uint64_t guest_addr,
                                   uint64_t vram_offset, uint32_t width,
                                   uint32_t height, uint32_t guest_pitch,
                                   uint32_t vram_pitch, bool from_vram);
+static bool gpgpu_event_record_timestamp(GPGPUState *s,
+                                         uint64_t guest_addr);
 
 /* Long enough for the guest to leave the submitting syscall and block, while
  * remaining negligible compared with a complete model run. */
@@ -111,6 +113,7 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     GPGPUCommand command;
     int result;
     bool is_dma;
+    bool is_event;
 
     if (s->ring.head == s->ring.tail) {
         return false;
@@ -133,8 +136,9 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
 
     is_dma = command.opcode == GPGPU_CMD_DMA ||
              command.opcode == GPGPU_CMD_DMA_2D;
+    is_event = command.opcode == GPGPU_CMD_EVENT_RECORD;
     if (command.version != GPGPU_CMD_VERSION ||
-        (command.opcode != GPGPU_CMD_DISPATCH && !is_dma) ||
+        (command.opcode != GPGPU_CMD_DISPATCH && !is_dma && !is_event) ||
         (command.flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
         !(command.flags & GPGPU_CMD_FLAG_VM) ||
         (command.flags & GPGPU_CMD_CONTEXT_MASK) >= GPGPU_VM_MAX_CONTEXTS ||
@@ -148,7 +152,13 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
           command.grid_dim[0] > command.grid_dim[2] ||
           command.grid_dim[0] > command.block_dim[0] ||
           (uint64_t)command.grid_dim[0] * command.grid_dim[1] >
-              GPGPU_DMA_MAX_BYTES))) {
+              GPGPU_DMA_MAX_BYTES)) ||
+        (is_event &&
+         (!command.kernel_addr || (command.kernel_addr & 7) ||
+          command.kernel_args || command.grid_dim[0] ||
+          command.grid_dim[1] || command.grid_dim[2] ||
+          command.block_dim[0] || command.block_dim[1] ||
+          command.block_dim[2] || command.shared_mem_size))) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -158,7 +168,7 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     }
 
     s->ring.last_seq = command.seqno;
-    if (!is_dma) {
+    if (!is_dma && !is_event) {
         s->kernel.kernel_addr = command.kernel_addr;
         s->kernel.kernel_args = command.kernel_args;
         memcpy(s->kernel.grid_dim, command.grid_dim,
@@ -169,7 +179,7 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
         s->kernel.context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
     }
 
-    if (!is_dma && !gpgpu_dispatch_validate(s)) {
+    if (!is_dma && !is_event && !gpgpu_dispatch_validate(s)) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -202,6 +212,10 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
             command.grid_dim[2], command.block_dim[0],
             command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
         s->perf.commands++;
+    } else if (is_event) {
+        result = gpgpu_event_record_timestamp(s, command.kernel_addr)
+               ? 0 : -1;
+        s->perf.commands++;
     } else {
         result = gpgpu_execute_current(s);
     }
@@ -210,8 +224,8 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
         s->ring.fault_seq = command.seqno;
         s->global_status &= ~GPGPU_STATUS_BUSY;
         s->global_status |= GPGPU_STATUS_READY;
-        gpgpu_raise_error(s, is_dma ? GPGPU_ERR_DMA_FAULT
-                                    : GPGPU_ERR_KERNEL_FAULT);
+        gpgpu_raise_error(s, (is_dma || is_event) ? GPGPU_ERR_DMA_FAULT
+                                                  : GPGPU_ERR_KERNEL_FAULT);
         return false;
     }
 
@@ -330,6 +344,19 @@ static bool gpgpu_dma_transfer_2d(GPGPUState *s, uint64_t guest_addr,
         }
     }
     return true;
+}
+
+/* The marker timestamp is sampled by the modeled device only after the
+ * descriptor reaches the physical ring head.  QEMU virtual time gives one
+ * monotonic device clock shared by all streams while excluding host pauses. */
+static bool gpgpu_event_record_timestamp(GPGPUState *s,
+                                         uint64_t guest_addr)
+{
+    uint64_t timestamp = cpu_to_le64(
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+
+    return pci_dma_write(PCI_DEVICE(s), guest_addr, &timestamp,
+                         sizeof(timestamp)) == MEMTX_OK;
 }
 
 static void gpgpu_dma_start(GPGPUState *s, uint32_t ctrl)

@@ -50,11 +50,15 @@ int tgpuLaunchKernel(TgpuContext context, TgpuStream stream,
                      size_t args_offset, const u32 grid[3],
                      const u32 block[3], u32 shared_memory);
 int tgpuEventCreate(TgpuContext context, TgpuEvent *event);
+int tgpuEventCreateWithFlags(TgpuContext context, TgpuEvent *event,
+                             u32 flags);
 int tgpuEventDestroy(TgpuContext context, TgpuEvent event);
 int tgpuEventRecord(TgpuContext context, TgpuEvent event,
                     TgpuStream stream);
 int tgpuEventQuery(TgpuContext context, TgpuEvent event);
 int tgpuEventSynchronize(TgpuContext context, TgpuEvent event);
+int tgpuEventElapsedTimeNs(TgpuContext context, u64 *elapsed_ns,
+                           TgpuEvent start, TgpuEvent stop);
 int tgpuVaReserve(TgpuContext context, TgpuVaReservation *reservation,
                   u64 *address, size_t size, size_t alignment, u32 flags);
 int tgpuVaFree(TgpuContext context, TgpuVaReservation reservation);

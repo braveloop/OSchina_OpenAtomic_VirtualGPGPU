@@ -184,6 +184,7 @@ static int run_umd_test(void)
     TgpuStream stream;
     TgpuStream waiting_stream;
     TgpuEvent event;
+    TgpuEvent timing_start;
     TgpuMemory a_memory;
     TgpuMemory b_memory;
     TgpuMemory c_memory;
@@ -203,6 +204,7 @@ static int run_umd_test(void)
     int stream_priority;
     int least_priority;
     int greatest_priority;
+    u64 elapsed_ns;
 
     if (sys_gpu(TGPU_OP_DEVICE_GET, (void *)0x200000,
                 sizeof(properties)) != TGPU_ERROR_INVALID ||
@@ -214,6 +216,8 @@ static int run_umd_test(void)
         !(properties.capabilities & TGPU_CAP_STREAM_CONFIG) ||
         !(properties.capabilities & TGPU_CAP_STREAM_WAIT_EVENT) ||
         !(properties.capabilities & TGPU_CAP_STREAM_DEFERRED_DESTROY) ||
+        !(properties.capabilities & TGPU_CAP_EVENT_MARKER) ||
+        !(properties.capabilities & TGPU_CAP_EVENT_TIMING) ||
         tgpuContextCreate(&context) != TGPU_SUCCESS) {
         return -1;
     }
@@ -233,6 +237,8 @@ static int run_umd_test(void)
             TGPU_SUCCESS ||
         stream_priority != greatest_priority ||
         tgpuEventCreate(context, &event) != TGPU_SUCCESS ||
+        tgpuEventCreateWithFlags(context, &timing_start,
+                                 TGPU_EVENT_BLOCKING_SYNC) != TGPU_SUCCESS ||
         tgpuMalloc(context, &a_memory, &a_pointer, sizeof(a)) !=
             TGPU_SUCCESS ||
         tgpuMalloc(context, &b_memory, &b_pointer, sizeof(b)) !=
@@ -262,6 +268,7 @@ static int run_umd_test(void)
                    TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
         tgpuMemcpy(context, args_memory, 0, &args, sizeof(args),
                    TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
+        tgpuEventRecord(context, timing_start, stream) != TGPU_SUCCESS ||
         tgpuLaunchKernel(context, stream, GPU_KERNEL_VEC_ADD,
                          args_memory, 0, grid, block, 0) != TGPU_SUCCESS ||
         tgpuEventRecord(context, event, stream) != TGPU_SUCCESS ||
@@ -279,6 +286,9 @@ static int run_umd_test(void)
         return -3;
     }
     if (tgpuEventSynchronize(context, event) != TGPU_SUCCESS ||
+        tgpuEventElapsedTimeNs(context, &elapsed_ns,
+                               timing_start, event) != TGPU_SUCCESS ||
+        !elapsed_ns ||
         tgpuMemcpy(context, c_memory, 0, c, sizeof(c),
                    TGPU_MEMCPY_DEVICE_TO_HOST) != TGPU_SUCCESS) {
         return -4;
@@ -289,7 +299,8 @@ static int run_umd_test(void)
         }
     }
 
-    if (tgpuEventDestroy(context, event) != TGPU_SUCCESS ||
+    if (tgpuEventDestroy(context, timing_start) != TGPU_SUCCESS ||
+        tgpuEventDestroy(context, event) != TGPU_SUCCESS ||
         tgpuEventQuery(context, event) != TGPU_ERROR_INVALID ||
         tgpuStreamDestroy(context, stream) != TGPU_SUCCESS ||
         tgpuStreamQuery(context, stream) != TGPU_ERROR_INVALID ||

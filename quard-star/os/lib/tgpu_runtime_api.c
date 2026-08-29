@@ -22,10 +22,12 @@
 #undef tgpuStreamGetPriority
 #undef tgpuStreamWaitEvent
 #undef tgpuEventCreate
+#undef tgpuEventCreateWithFlags
 #undef tgpuEventDestroy
 #undef tgpuEventRecord
 #undef tgpuEventQuery
 #undef tgpuEventSynchronize
+#undef tgpuEventElapsedTime
 
 #define TGPU_RUNTIME_MAX_ALLOCATIONS 64U
 #define TGPU_RUNTIME_MAX_HOST_REGIONS 16U
@@ -743,6 +745,16 @@ tgpuError_t tgpuRuntimeEventCreate(tgpuEvent_t *event)
     return remember_error(status);
 }
 
+tgpuError_t tgpuRuntimeEventCreateWithFlags(tgpuEvent_t *event, u32 flags)
+{
+    tgpuError_t status = ensure_context();
+
+    if (status == tgpuSuccess) {
+        status = tgpuEventCreateWithFlags(runtime_context, event, flags);
+    }
+    return remember_error(status);
+}
+
 tgpuError_t tgpuRuntimeEventDestroy(tgpuEvent_t event)
 {
     tgpuError_t status = ensure_context();
@@ -780,6 +792,89 @@ tgpuError_t tgpuRuntimeEventSynchronize(tgpuEvent_t event)
 
     if (status == tgpuSuccess) {
         status = tgpuEventSynchronize(runtime_context, event);
+    }
+    return remember_error(status);
+}
+
+/* Convert nanoseconds/1,000,000 to a positive IEEE-754 binary32 value using
+ * integer arithmetic.  RVOS user programs use an RV64IMAC soft-float ABI and
+ * are linked without libgcc, so emitting an ordinary float division here
+ * would introduce an unavailable compiler-runtime helper. */
+static u32 event_milliseconds_bits(u64 nanoseconds)
+{
+    const u64 divisor = 1000000ULL;
+    u64 significand;
+    int exponent;
+
+    if (!nanoseconds) {
+        return 0;
+    }
+    if (nanoseconds >= divisor) {
+        u64 whole = nanoseconds / divisor;
+
+        exponent = 0;
+        while (whole >>= 1) {
+            exponent++;
+        }
+    } else {
+        u64 scaled = nanoseconds;
+
+        exponent = 0;
+        do {
+            scaled <<= 1;
+            exponent--;
+        } while (scaled < divisor);
+    }
+    if (exponent >= 23) {
+        u64 rounding_divisor = divisor << (exponent - 23);
+        u64 remainder;
+
+        significand = nanoseconds / rounding_divisor;
+        remainder = nanoseconds % rounding_divisor;
+        if (remainder > rounding_divisor / 2 ||
+            (remainder == rounding_divisor / 2 &&
+             (significand & 1))) {
+            significand++;
+        }
+    } else {
+        u32 shift = (u32)(23 - exponent);
+        u64 numerator = nanoseconds << shift;
+        u64 remainder;
+
+        significand = numerator / divisor;
+        remainder = numerator % divisor;
+        if (remainder > divisor / 2 ||
+            (remainder == divisor / 2 && (significand & 1))) {
+            significand++;
+        }
+    }
+    if (significand >= (1ULL << 24)) {
+        significand >>= 1;
+        exponent++;
+    }
+    return (u32)(exponent + 127) << 23 |
+           ((u32)significand & 0x7fffffU);
+}
+
+tgpuError_t tgpuRuntimeEventElapsedTime(float *milliseconds,
+                                        tgpuEvent_t start,
+                                        tgpuEvent_t stop)
+{
+    u64 elapsed_ns;
+    u32 bits;
+    tgpuError_t status;
+
+    if (!milliseconds) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    status = ensure_context();
+    if (status == tgpuSuccess) {
+        status = tgpuEventElapsedTimeNs(runtime_context, &elapsed_ns,
+                                        start, stop);
+    }
+    if (status == tgpuSuccess) {
+        bits = event_milliseconds_bits(elapsed_ns);
+        memcpy(milliseconds, &bits, sizeof(bits));
     }
     return remember_error(status);
 }

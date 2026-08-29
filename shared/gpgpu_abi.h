@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           5U
+#define GPGPU_ABI_VERSION           6U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -171,6 +171,7 @@
 #define GPGPU_CMD_DISPATCH          1U
 #define GPGPU_CMD_DMA               2U
 #define GPGPU_CMD_DMA_2D            3U
+#define GPGPU_CMD_EVENT_RECORD      4U
 #define GPGPU_CMD_SIZE              64U
 #define GPGPU_CMD_FLAG_VM           (1U << 31)
 #define GPGPU_CMD_FLAG_DMA_FROM_VRAM (1U << 30)
@@ -246,6 +247,10 @@ typedef struct GPGPUCommand {
  * the physical VRAM offset, grid_dim[0] is the byte count, and
  * DMA_FROM_VRAM selects D2H instead of H2D.  Only the KMD can manufacture
  * this descriptor, so user mode never supplies a guest physical address. */
+
+/* GPGPU_CMD_EVENT_RECORD is an in-order marker.  kernel_addr is a KMD-owned,
+ * 8-byte-aligned guest-physical destination for the device virtual-clock
+ * timestamp in nanoseconds.  Every other payload field must be zero. */
 
 typedef struct GPGPUQKVArgs {
     uint32_t input;

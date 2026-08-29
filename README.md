@@ -161,7 +161,7 @@ RV32 汇编 kernel、warp/lane 执行、基础算子、Transformer 融合算子�
 
 ### [Qwen 与复现文档](docs/移植-P00-项目二从零复现总入口.md)
 
-模型资产、24 层 decode、数值 oracle、多问题真实性测试，以及 P00–P24 全链路复现手册。
+模型资产、24 层 decode、数值 oracle、多问题真实性测试，以及 P00–P26 全链路复现手册。
 
 </td>
 </tr>
@@ -177,7 +177,7 @@ RV32 汇编 kernel、warp/lane 执行、基础算子、Transformer 融合算子�
 | `quard-star/` | ROM Loader、OpenSBI、RVOS、KMD/UMD、算子与用户程序 |
 | `linux-gpgpu-reference/` | Linux协议、算子和数值参考，不是最终运行路径 |
 | `model-assets/` | Qwen FP32权重、sincos和tokenizer资产 |
-| `docs/` | P00–P24设计、源码和完整复现文档 |
+| `docs/` | P00–P26设计、源码和完整复现文档 |
 | `rvosgpgpu.sh` | `deps/build/run/all`统一入口 |
 | `build-rvosgpgpu.sh` | 构建QEMU/RVOS并执行17+10项QTest |
 | `run-rvosgpgpu.sh` | 整机启动、Qwen生成、内存统计与硬断言 |
@@ -297,7 +297,7 @@ engine并行。
 | CUDA stream | `tgpuStream_t`、`tgpuStreamCreate/Destroy/Query/Synchronize` | 一个default加最多8个显式stream；每流16项software FIFO、logical ticket、IRQ等待，destroy立即失效并延迟回收 |
 | stream flags/priority | `tgpuStreamCreateWithFlags/Priority`、`tgpuStreamGetFlags/Priority` | non-blocking控制legacy default栅栏；priority参与ready FIFO选择和同级轮转，不抢占已运行kernel |
 | stream event依赖 | `tgpuStreamWaitEvent` | 把event logical point加入目标流未来work的依赖集 |
-| CUDA event | `tgpuEvent_t`、`tgpuEventRecord/Query/Synchronize` | event记录某个stream完成点；支持查询和阻塞等待，尚无GPU timestamp与elapsed time |
+| CUDA event | `tgpuEventCreateWithFlags/Record/Query/Synchronize/ElapsedTime` | 真实marker进入stream FIFO和物理ring；设备执行点写纳秒时间戳，支持disable timing、重复record和跨流依赖 |
 | `cudaStreamSynchronize` | `tgpuStreamSynchronize` | 等待调用时固定logical ticket，软件FIFO发布后通过RVOS Blocked/IRQ wake等待hardware fence |
 | `cudaDeviceSynchronize` | `tgpuDeviceSynchronize()` | 快照当前context的default、active与retiring stream timeline、VM_BIND fence和reset generation；不追逐后续提交 |
 | `cudaLaunchKernel` | `tgpuLaunchKernelById` | 使用`tgpuDim3`、grid、block、dynamic shared bytes和stream；kernel是项目注册ID，不是CUDA function pointer/PTX/SASS |
@@ -310,7 +310,8 @@ engine并行。
 完整逐API地图见
 [P23 CUDA API与RVOS能力对应审计](docs/移植-P23-CUDA-API与RVOS能力对应审计.md)，
 stream对象、UAPI、fence、event依赖和延迟销毁的逐文件重建见
-[P24 CUDA Stream语义与RVOS底层实现](docs/移植-P24-CUDA-Stream底层实现.md)。
+[P24 CUDA Stream语义与RVOS底层实现](docs/移植-P24-CUDA-Stream底层实现.md)，Event marker与计时见
+[P26 CUDA Event底层实现](docs/移植-P26-CUDA-Event底层实现.md)。
 
 ## 🧮 算子与模型优化
 
@@ -334,19 +335,19 @@ Gated MLP 融合避免 `50,429,952 B` 中间 VRAM 流量。fast-kernel读取相�
 
 | 门禁 | 当前结果 | 证明的能力 |
 |---|---:|---|
-| GPGPU device QTest | **17/17，100/100** | BAR、MMIO、DMA、RV32、ring、IRQ、异常与reset |
+| GPGPU device QTest | **27/27（含17项原始用例）** | BAR、MMIO、DMA、RV32、ring、IRQ、Event marker、异常与reset |
 | KMD/ABI QTest | **10/10** | 共享ABI、GPUVM、fence、RAS、context/TLB隔离与fault |
 | GPUVA随机状态机 | **100,000次** | reserve/map/protect/unmap、split/merge与空洞复用 |
 | VM_BIND整机门禁 | **5/5批** | 原子batch、依赖fence、一次发布和范围失效 |
 | context销毁 | **VMA=0、BO=0、PT page=0** | GPUVA、显存和页表生命周期无泄漏 |
-| CUDA风格门面 | **UAPI 6、host pin与2D async copy** | stream、event、device sync、direct/staging DMA、独立pitch二维传输 |
+| CUDA风格门面 | **UAPI 7、host pin、2D async copy与Event timing** | stream、device sync、direct/staging DMA、独立pitch二维传输、真实ring marker计时 |
 | Transformer提交 | **25 → 10条/层** | 融合后每层命令减少60% |
 | 完整推理 | **24层、GPU fault=0** | RVOS→KMD/UMD→GPGPU→argmax端到端闭环 |
 
 最近一次整机门禁：
 
 ```text
-TGPU CUDA FACADE PASS uapi=6 streams=1 vm_fence=0000000000000008 generation=2 async_bytes=280 async_query=1 2d=13x4 grid=1x1x1 block=32x1x1 value=32
+TGPU CUDA FACADE PASS uapi=7 streams=1 vm_fence=0000000000000008 generation=2 async_bytes=280 async_query=1 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=<非零IEEE754> value=32
 RVOSGPGPU_RUN_PASS qtest=17/17 kmd=10/10 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
 ```
 
@@ -395,7 +396,7 @@ RVOSGPGPU_RUN_PASS ... faults=0
 ## 📖 复现文档
 
 完整文档保存在`docs/`，从零学习应先进入
-[P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)，再按P01–P24顺序推进。
+[P00 项目二从零复现总入口](docs/移植-P00-项目二从零复现总入口.md)，再按P01–P26顺序推进。
 
 | 学习方向 | 推荐文档 |
 |---|---|
@@ -406,6 +407,8 @@ RVOSGPGPU_RUN_PASS ... faults=0
 | GPUVA与异步VM_BIND | [P22 GPUVA与异步VM_BIND](docs/移植-P22-GPUVA与异步VM_BIND复现.md) |
 | CUDA风格API与能力边界 | [P23 CUDA API与RVOS能力对应审计](docs/移植-P23-CUDA-API与RVOS能力对应审计.md) |
 | CUDA Stream底层实现 | [P24 CUDA Stream语义与RVOS底层实现](docs/移植-P24-CUDA-Stream底层实现.md) |
+| RVOS与GPGPU内存管理 | [P25 完整内存管理复现](docs/移植-P25-RVOS与GPGPU内存管理完整复现.md) |
+| CUDA Event底层实现 | [P26 Event marker与设备计时](docs/移植-P26-CUDA-Event底层实现.md) |
 
 ## ⚠️ 工程边界
 

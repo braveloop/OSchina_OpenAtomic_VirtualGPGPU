@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          6U
+#define TGPU_UAPI_VERSION          7U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -68,6 +68,8 @@ typedef enum {
     TGPU_OP_HOST_FREE,
     TGPU_OP_HOST_REGISTER,
     TGPU_OP_HOST_UNREGISTER,
+    TGPU_OP_EVENT_CREATE_FLAGS,
+    TGPU_OP_EVENT_ELAPSED_TIME,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -81,10 +83,17 @@ typedef enum {
 #define TGPU_CAP_STREAM_DEFERRED_DESTROY (1U << 8)
 #define TGPU_CAP_MEMCPY_2D_ASYNC   (1U << 9)
 #define TGPU_CAP_HOST_PINNED       (1U << 10)
+#define TGPU_CAP_EVENT_MARKER      (1U << 11)
+#define TGPU_CAP_EVENT_TIMING      (1U << 12)
 #define TGPU_STREAM_NON_BLOCKING   (1U << 0)
 #define TGPU_STREAM_FLAG_MASK      TGPU_STREAM_NON_BLOCKING
 #define TGPU_STREAM_PRIORITY_GREATEST (-1)
 #define TGPU_STREAM_PRIORITY_LEAST     0
+#define TGPU_EVENT_DEFAULT         0U
+#define TGPU_EVENT_BLOCKING_SYNC   (1U << 0)
+#define TGPU_EVENT_DISABLE_TIMING  (1U << 1)
+#define TGPU_EVENT_FLAG_MASK       (TGPU_EVENT_BLOCKING_SYNC | \
+                                    TGPU_EVENT_DISABLE_TIMING)
 #define TGPU_VA_FIXED              (1U << 0)
 #define TGPU_VM_BIND_ASYNC         (1U << 0)
 #define TGPU_VM_READ               (1U << 0)
@@ -255,6 +264,24 @@ typedef struct {
 typedef struct {
     u32 version;
     TgpuContext context;
+    TgpuEvent event;
+    u32 flags;
+} TgpuEventCreateRequest;
+
+/* The KMD returns the native device-model timestamp delta.  The CUDA-style
+ * UMD facade converts elapsed_ns to IEEE-754 milliseconds without requiring
+ * floating-point instructions in the RV64IMAC user ABI. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuEvent start;
+    TgpuEvent stop;
+    u64 elapsed_ns;
+} TgpuEventElapsedTimeRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
     TgpuVaReservation reservation;
     u32 flags;
     u64 size;
@@ -336,6 +363,10 @@ _Static_assert(sizeof(TgpuLaunchRequest) == 56,
                "TgpuLaunchRequest UAPI size changed");
 _Static_assert(sizeof(TgpuEventRequest) == 16,
                "TgpuEventRequest UAPI size changed");
+_Static_assert(sizeof(TgpuEventCreateRequest) == 16,
+               "TgpuEventCreateRequest UAPI size changed");
+_Static_assert(sizeof(TgpuEventElapsedTimeRequest) == 24,
+               "TgpuEventElapsedTimeRequest UAPI size changed");
 _Static_assert(sizeof(TgpuVaRequest) == 40,
                "TgpuVaRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemoryCreateRequest) == 24,

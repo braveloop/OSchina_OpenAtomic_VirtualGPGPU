@@ -25,6 +25,13 @@
 #define TGPU_HOST_VA_BASE 0x20000000ULL
 #define TGPU_HOST_CONTEXT_STRIDE 0x10000000ULL
 #define TGPU_HOST_SLOT_STRIDE GPGPU_DMA_MAX_BYTES
+#define TGPU_STREAM_WORK_COMMAND 1U
+#define TGPU_STREAM_WORK_EVENT   2U
+#define TGPU_EVENT_TIMESTAMP_SLOTS \
+    ((TGPU_MAX_STREAMS + 1U) * TGPU_STREAM_QUEUE_DEPTH)
+
+_Static_assert(TGPU_EVENT_TIMESTAMP_SLOTS * sizeof(u64) <= PAGE_SIZE,
+               "event timestamp page is too small");
 
 typedef struct {
     bool active;
@@ -54,11 +61,15 @@ typedef struct {
 typedef struct {
     bool active;
     bool submitted;
+    u32 kind;
     u64 ticket;
     u64 enqueue_order;
     GPGPUCommand command;
     GpuFence fence;
     int async_copy_index;
+    TgpuEvent event;
+    u32 event_record_generation;
+    u32 timestamp_index;
     u32 dependency_count;
     TgpuTimelinePoint dependencies[TGPU_DEVICE_SYNC_MAX_FENCES];
 } TgpuStreamWork;
@@ -90,6 +101,11 @@ typedef struct {
 typedef struct {
     bool active;
     u32 generation;
+    u32 flags;
+    u32 record_generation;
+    bool recorded;
+    bool timestamp_valid;
+    u64 timestamp_ns;
     TgpuTimelinePoint point;
     int status;
 } TgpuKmdEvent;
@@ -164,6 +180,7 @@ typedef struct {
     TgpuKmdMemory memory[TGPU_MAX_MEMORY_OBJECTS];
     TgpuKmdStream streams[TGPU_MAX_STREAMS];
     TgpuKmdEvent events[TGPU_MAX_EVENTS];
+    DmaBuffer event_timestamps;
     TgpuKmdHostMemory host_memory[TGPU_MAX_HOST_REGIONS];
     TgpuAsyncCopy async_copies[TGPU_ASYNC_COPY_SLOTS];
     bool kernel_mapped[GPU_KERNEL_COUNT];
@@ -191,6 +208,8 @@ typedef union {
     TgpuStreamWaitEventRequest stream_wait_event;
     TgpuLaunchRequest launch;
     TgpuEventRequest event;
+    TgpuEventCreateRequest event_create;
+    TgpuEventElapsedTimeRequest event_elapsed;
     TgpuVaRequest va;
     TgpuMemoryCreateRequest memory_create;
     TgpuVmBindRequest vm_bind;
@@ -837,7 +856,37 @@ static bool timeline_point_submitted_locked(TgpuKmdContext *context,
     return queue && point->ticket <= queue->submitted_ticket;
 }
 
-static void stream_queue_poll_locked(TgpuStreamQueue *queue)
+static void event_marker_complete_locked(TgpuKmdContext *context,
+                                         TgpuStreamWork *work,
+                                         int status)
+{
+    TgpuKmdEvent *event;
+    volatile u64 *timestamps;
+
+    if (!context || !work || work->kind != TGPU_STREAM_WORK_EVENT) {
+        return;
+    }
+    event = get_event(context, work->event);
+    if (!event || event->record_generation !=
+                  work->event_record_generation) {
+        return;
+    }
+    event->status = status;
+    event->timestamp_valid = false;
+    if (status != TGPU_SUCCESS ||
+        (event->flags & TGPU_EVENT_DISABLE_TIMING) ||
+        work->timestamp_index >= TGPU_EVENT_TIMESTAMP_SLOTS ||
+        !context->event_timestamps.cpu_addr) {
+        return;
+    }
+    timestamps = context->event_timestamps.cpu_addr;
+    event->timestamp_ns = __atomic_load_n(
+        &timestamps[work->timestamp_index], __ATOMIC_ACQUIRE);
+    event->timestamp_valid = true;
+}
+
+static void stream_queue_poll_locked(TgpuKmdContext *context,
+                                     TgpuStreamQueue *queue)
 {
     while (queue && queue->count) {
         TgpuStreamWork *work = &queue->work[queue->head];
@@ -852,6 +901,7 @@ static void stream_queue_poll_locked(TgpuStreamQueue *queue)
         if (status == TGPU_ERROR_NOT_READY) {
             break;
         }
+        event_marker_complete_locked(context, work, status);
         queue->completed_ticket = work->ticket;
         if (status != TGPU_SUCCESS && !queue->error_ticket) {
             queue->error_ticket = work->ticket;
@@ -894,7 +944,7 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
     const u32 slot_count = TGPU_MAX_STREAMS + 1U;
 
     for (u32 slot = 0; slot < slot_count; slot++) {
-        stream_queue_poll_locked(stream_queue_by_slot(
+        stream_queue_poll_locked(context, stream_queue_by_slot(
             context, slot, NULL, NULL, NULL));
     }
 
@@ -942,7 +992,7 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
                 work->submitted = true;
                 work->fence.status = dependency_status;
                 queue->submitted_ticket = work->ticket;
-                stream_queue_poll_locked(queue);
+                stream_queue_poll_locked(context, queue);
                 continue;
             }
             if (!work ||
@@ -1003,7 +1053,7 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
         }
         context->stream_schedule_cursor =
             (selected_slot + 1U) % slot_count;
-        stream_queue_poll_locked(selected_queue);
+        stream_queue_poll_locked(context, selected_queue);
     }
 }
 
@@ -1024,6 +1074,7 @@ static int stream_enqueue_command_locked(TgpuKmdContext *context,
     work = &queue->work[tail];
     memset(work, 0, sizeof(*work));
     work->active = true;
+    work->kind = TGPU_STREAM_WORK_COMMAND;
     work->ticket = ++queue->next_ticket;
     work->enqueue_order = ++context->stream_enqueue_order;
     work->command = *command;
@@ -1038,6 +1089,76 @@ static int stream_enqueue_command_locked(TgpuKmdContext *context,
     if (ticket) {
         *ticket = work->ticket;
     }
+    stream_schedule_context_locked(context);
+    return TGPU_SUCCESS;
+}
+
+static int stream_enqueue_event_locked(TgpuKmdContext *context,
+                                       TgpuStream stream,
+                                       TgpuEvent event_handle,
+                                       TgpuKmdEvent *event)
+{
+    TgpuStreamQueue *queue = get_stream_queue(context, stream);
+    TgpuStreamWork *work;
+    volatile u64 *timestamps;
+    u32 stream_slot = 0;
+    u32 stream_index;
+    u32 stream_generation;
+    u32 tail;
+
+    if (!context || !event || !queue ||
+        !context->event_timestamps.cpu_addr) {
+        return TGPU_ERROR_INVALID;
+    }
+    if (queue->count >= TGPU_STREAM_QUEUE_DEPTH) {
+        return TGPU_ERROR_BUSY;
+    }
+    if (stream != TGPU_STREAM_DEFAULT) {
+        if (decode_handle(stream, TGPU_MAX_STREAMS, &stream_index,
+                          &stream_generation) != 0) {
+            return TGPU_ERROR_INVALID;
+        }
+        stream_slot = stream_index + 1U;
+    }
+    tail = (queue->head + queue->count) % TGPU_STREAM_QUEUE_DEPTH;
+    work = &queue->work[tail];
+    memset(work, 0, sizeof(*work));
+    work->active = true;
+    work->kind = TGPU_STREAM_WORK_EVENT;
+    work->ticket = ++queue->next_ticket;
+    work->enqueue_order = ++context->stream_enqueue_order;
+    work->async_copy_index = -1;
+    work->event = event_handle;
+    work->event_record_generation = next_generation(
+        event->record_generation);
+    work->timestamp_index = stream_slot * TGPU_STREAM_QUEUE_DEPTH + tail;
+    work->command.version = GPGPU_CMD_VERSION;
+    work->command.opcode = GPGPU_CMD_EVENT_RECORD;
+    work->command.kernel_addr = context->event_timestamps.phys_addr +
+        (u64)work->timestamp_index * sizeof(u64);
+    work->command.flags = GPGPU_CMD_FLAG_VM | context->context_id;
+    work->dependency_count = queue->pending_dependency_count;
+    for (u32 dependency = 0;
+         dependency < work->dependency_count; dependency++) {
+        work->dependencies[dependency] =
+            queue->pending_dependencies[dependency];
+    }
+    timestamps = context->event_timestamps.cpu_addr;
+    __atomic_store_n(&timestamps[work->timestamp_index], 0,
+                     __ATOMIC_RELEASE);
+    queue->count++;
+
+    event->record_generation = work->event_record_generation;
+    event->recorded = true;
+    event->timestamp_valid = false;
+    event->timestamp_ns = 0;
+    event->status = TGPU_SUCCESS;
+    event->point = (TgpuTimelinePoint) {
+        .stream = stream,
+        .stream_generation = stream_handle_generation(stream),
+        .reset_generation = gpu_reset_generation(),
+        .ticket = work->ticket,
+    };
     stream_schedule_context_locked(context);
     return TGPU_SUCCESS;
 }
@@ -1655,8 +1776,14 @@ static int context_create(TgpuContextRequest *request)
             u32 generation = next_generation(contexts[index].generation);
             u64 root = vram_alloc_ctrl_aligned(GPGPU_VM_TABLE_ALIGN,
                                                GPGPU_VM_TABLE_ALIGN);
+            DmaBuffer event_timestamps = { 0 };
 
             if (root == VRAM_ALLOC_FAIL) {
+                spin_unlock_irqrestore(&contexts_lock, flags);
+                return TGPU_ERROR_NO_MEMORY;
+            }
+            if (dma_alloc_pages(0, &event_timestamps) != 0) {
+                vram_free_ctrl(root, GPGPU_VM_TABLE_ALIGN);
                 spin_unlock_irqrestore(&contexts_lock, flags);
                 return TGPU_ERROR_NO_MEMORY;
             }
@@ -1667,6 +1794,7 @@ static int context_create(TgpuContextRequest *request)
             contexts[index].context_id = index + 1;
             contexts[index].vm_generation = generation;
             contexts[index].vm_root = root;
+            contexts[index].event_timestamps = event_timestamps;
             contexts[index].page_table_pages = 1;
             contexts[index].active = true;
             gpuva_init(&contexts[index].va_space);
@@ -1674,6 +1802,7 @@ static int context_create(TgpuContextRequest *request)
             if (gpu_vm_context_program(index + 1, root, generation,
                                        true) != 0) {
                 contexts[index].active = false;
+                dma_free_pages(&contexts[index].event_timestamps);
                 vram_free_ctrl(root, GPGPU_VM_TABLE_ALIGN);
                 spin_unlock_irqrestore(&contexts_lock, flags);
                 return TGPU_ERROR_INVALID;
@@ -1770,6 +1899,9 @@ static int context_destroy(TgpuContextRequest *request)
         }
         memset(host, 0, sizeof(*host));
     }
+    dma_free_pages(&context->event_timestamps);
+    memset(&context->event_timestamps, 0,
+           sizeof(context->event_timestamps));
     context->owner = NULL;
     printk("GPUVM DESTROY PASS context=%d pt_pages=%d bos=0 vmas=%d\n",
            context->context_id, context->page_table_pages,
@@ -3070,12 +3202,13 @@ void gpu_umd_vm_restore(void)
     }
 }
 
-static int event_create(TgpuEventRequest *request)
+static int event_create_with_flags(TgpuEventCreateRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
     reg_t flags;
 
-    if (!context) {
+    if (!context || request->event ||
+        (request->flags & ~TGPU_EVENT_FLAG_MASK)) {
         return TGPU_ERROR_INVALID;
     }
     flags = spin_lock_irqsave(&context->vm_lock);
@@ -3084,6 +3217,11 @@ static int event_create(TgpuEventRequest *request)
 
         if (!event->active) {
             event->generation = next_generation(event->generation);
+            event->flags = request->flags;
+            event->record_generation = 0;
+            event->recorded = false;
+            event->timestamp_valid = false;
+            event->timestamp_ns = 0;
             memset(&event->point, 0, sizeof(event->point));
             event->status = TGPU_SUCCESS;
             event->active = true;
@@ -3096,13 +3234,32 @@ static int event_create(TgpuEventRequest *request)
     return TGPU_ERROR_NO_MEMORY;
 }
 
+static int event_create(TgpuEventRequest *request)
+{
+    TgpuEventCreateRequest create = {
+        .version = request->version,
+        .context = request->context,
+        .flags = TGPU_EVENT_DEFAULT,
+    };
+    int status;
+
+    if (request->event || request->stream) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = event_create_with_flags(&create);
+    if (status == TGPU_SUCCESS) {
+        request->event = create.event;
+    }
+    return status;
+}
+
 static int event_destroy(TgpuEventRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
     TgpuKmdEvent *event;
     reg_t flags;
 
-    if (!context) {
+    if (!context || request->stream) {
         return TGPU_ERROR_INVALID;
     }
     flags = spin_lock_irqsave(&context->vm_lock);
@@ -3112,6 +3269,9 @@ static int event_destroy(TgpuEventRequest *request)
         return TGPU_ERROR_INVALID;
     }
     event->active = false;
+    event->recorded = false;
+    event->timestamp_valid = false;
+    event->timestamp_ns = 0;
     memset(&event->point, 0, sizeof(event->point));
     event->status = TGPU_SUCCESS;
     spin_unlock_irqrestore(&context->vm_lock, flags);
@@ -3135,10 +3295,11 @@ static int event_record(TgpuEventRequest *request)
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_INVALID;
     }
-    event->point = stream_queue_point(request->stream, queue);
-    event->status = TGPU_SUCCESS;
+    (void)queue;
+    int status = stream_enqueue_event_locked(
+        context, request->stream, request->event, event);
     spin_unlock_irqrestore(&context->vm_lock, flags);
-    return TGPU_SUCCESS;
+    return status;
 }
 
 static int event_query(TgpuEventRequest *request)
@@ -3150,7 +3311,7 @@ static int event_query(TgpuEventRequest *request)
     reg_t flags;
     int status;
 
-    if (!context) {
+    if (!context || request->stream) {
         return TGPU_ERROR_INVALID;
     }
     flags = spin_lock_irqsave(&context->vm_lock);
@@ -3182,7 +3343,7 @@ static int event_synchronize(TgpuEventRequest *request)
     reg_t flags;
     int status;
 
-    if (!context) {
+    if (!context || request->stream) {
         return TGPU_ERROR_INVALID;
     }
     flags = spin_lock_irqsave(&context->vm_lock);
@@ -3206,6 +3367,61 @@ static int event_synchronize(TgpuEventRequest *request)
         }
     }
     return status;
+}
+
+static int event_elapsed_time(TgpuEventElapsedTimeRequest *request)
+{
+    TgpuKmdContext *context = get_context(request->context);
+    TgpuKmdEvent *start;
+    TgpuKmdEvent *stop;
+    TgpuTimelinePoint start_point;
+    TgpuTimelinePoint stop_point;
+    u32 start_record_generation;
+    u32 stop_record_generation;
+    reg_t flags;
+    int status;
+
+    if (!context || request->elapsed_ns) {
+        return TGPU_ERROR_INVALID;
+    }
+    flags = spin_lock_irqsave(&context->vm_lock);
+    start = get_event(context, request->start);
+    stop = get_event(context, request->stop);
+    if (!start || !stop || !start->recorded || !stop->recorded ||
+        (start->flags & TGPU_EVENT_DISABLE_TIMING) ||
+        (stop->flags & TGPU_EVENT_DISABLE_TIMING)) {
+        spin_unlock_irqrestore(&context->vm_lock, flags);
+        return TGPU_ERROR_INVALID;
+    }
+    start_point = start->point;
+    stop_point = stop->point;
+    start_record_generation = start->record_generation;
+    stop_record_generation = stop->record_generation;
+    spin_unlock_irqrestore(&context->vm_lock, flags);
+
+    status = timeline_point_query(context, &stop_point, NULL);
+    if (status != TGPU_SUCCESS) {
+        return status;
+    }
+    status = timeline_point_query(context, &start_point, NULL);
+    if (status != TGPU_SUCCESS) {
+        return status;
+    }
+
+    flags = spin_lock_irqsave(&context->vm_lock);
+    start = get_event(context, request->start);
+    stop = get_event(context, request->stop);
+    if (!start || !stop ||
+        start->record_generation != start_record_generation ||
+        stop->record_generation != stop_record_generation ||
+        !start->timestamp_valid || !stop->timestamp_valid ||
+        stop->timestamp_ns < start->timestamp_ns) {
+        spin_unlock_irqrestore(&context->vm_lock, flags);
+        return TGPU_ERROR_INVALID;
+    }
+    request->elapsed_ns = stop->timestamp_ns - start->timestamp_ns;
+    spin_unlock_irqrestore(&context->vm_lock, flags);
+    return TGPU_SUCCESS;
 }
 
 static size_t operation_size(u32 operation)
@@ -3250,6 +3466,10 @@ static size_t operation_size(u32 operation)
     case TGPU_OP_EVENT_QUERY:
     case TGPU_OP_EVENT_SYNCHRONIZE:
         return sizeof(TgpuEventRequest);
+    case TGPU_OP_EVENT_CREATE_FLAGS:
+        return sizeof(TgpuEventCreateRequest);
+    case TGPU_OP_EVENT_ELAPSED_TIME:
+        return sizeof(TgpuEventElapsedTimeRequest);
     case TGPU_OP_VA_RESERVE:
     case TGPU_OP_VA_FREE:
         return sizeof(TgpuVaRequest);
@@ -3300,7 +3520,8 @@ int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
             TGPU_CAP_ASYNC_MEMCPY | TGPU_CAP_STREAM_CONFIG |
             TGPU_CAP_STREAM_WAIT_EVENT |
             TGPU_CAP_STREAM_DEFERRED_DESTROY |
-            TGPU_CAP_MEMCPY_2D_ASYNC | TGPU_CAP_HOST_PINNED;
+            TGPU_CAP_MEMCPY_2D_ASYNC | TGPU_CAP_HOST_PINNED |
+            TGPU_CAP_EVENT_MARKER | TGPU_CAP_EVENT_TIMING;
         request.properties.reserved = 0;
         status = TGPU_SUCCESS;
         break;
@@ -3381,6 +3602,12 @@ int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
         break;
     case TGPU_OP_EVENT_SYNCHRONIZE:
         status = event_synchronize(&request.event);
+        break;
+    case TGPU_OP_EVENT_CREATE_FLAGS:
+        status = event_create_with_flags(&request.event_create);
+        break;
+    case TGPU_OP_EVENT_ELAPSED_TIME:
+        status = event_elapsed_time(&request.event_elapsed);
         break;
     case TGPU_OP_VA_RESERVE:
         status = va_reserve_request(&request.va);

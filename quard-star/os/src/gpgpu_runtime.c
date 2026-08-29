@@ -464,18 +464,28 @@ void gpu_download(void *destination, u64 offset, size_t size)
 static int validate_command(const GPGPUCommand *command)
 {
     bool is_dma;
+    bool is_event;
 
     if (!command) {
         return -1;
     }
     is_dma = command->opcode == GPGPU_CMD_DMA ||
              command->opcode == GPGPU_CMD_DMA_2D;
+    is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
     if (command->version != GPGPU_CMD_VERSION ||
-        (command->opcode != GPGPU_CMD_DISPATCH && !is_dma) ||
+        (command->opcode != GPGPU_CMD_DISPATCH && !is_dma && !is_event) ||
         (command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
         ((command->flags & GPGPU_CMD_CONTEXT_MASK) >=
          GPGPU_VM_MAX_CONTEXTS)) {
         return -1;
+    }
+    if (is_event) {
+        return !command->kernel_addr || (command->kernel_addr & 7) ||
+               command->kernel_args || command->grid_dim[0] ||
+               command->grid_dim[1] || command->grid_dim[2] ||
+               command->block_dim[0] || command->block_dim[1] ||
+               command->block_dim[2] || command->shared_mem_size ||
+               (command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? -1 : 0;
     }
     if (is_dma) {
         if (command->opcode == GPGPU_CMD_DMA) {

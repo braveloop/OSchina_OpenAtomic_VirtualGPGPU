@@ -42,6 +42,9 @@ typedef enum tgpuMemcpyKind {
 #define tgpuStreamDefault              ((tgpuStream_t)TGPU_STREAM_DEFAULT)
 #define tgpuStreamNonBlocking          TGPU_STREAM_NON_BLOCKING
 #define tgpuHostRegisterDefault        0U
+#define tgpuEventDefault               TGPU_EVENT_DEFAULT
+#define tgpuEventBlockingSync          TGPU_EVENT_BLOCKING_SYNC
+#define tgpuEventDisableTiming         TGPU_EVENT_DISABLE_TIMING
 
 #define tgpuMakeDim3(x_value, y_value, z_value) \
     ((tgpuDim3){ (u32)(x_value), (u32)(y_value), (u32)(z_value) })
@@ -94,11 +97,15 @@ tgpuError_t tgpuRuntimeStreamWaitEvent(tgpuStream_t stream,
                                        tgpuEvent_t event, u32 flags);
 
 tgpuError_t tgpuRuntimeEventCreate(tgpuEvent_t *event);
+tgpuError_t tgpuRuntimeEventCreateWithFlags(tgpuEvent_t *event, u32 flags);
 tgpuError_t tgpuRuntimeEventDestroy(tgpuEvent_t event);
 tgpuError_t tgpuRuntimeEventRecord(tgpuEvent_t event,
                                    tgpuStream_t stream);
 tgpuError_t tgpuRuntimeEventQuery(tgpuEvent_t event);
 tgpuError_t tgpuRuntimeEventSynchronize(tgpuEvent_t event);
+tgpuError_t tgpuRuntimeEventElapsedTime(float *milliseconds,
+                                        tgpuEvent_t start,
+                                        tgpuEvent_t stop);
 
 /*
  * The project currently registers RV32 kernels by numeric ID.  This helper
@@ -167,6 +174,8 @@ tgpuError_t tgpuPeekAtLastError(void);
     tgpuRuntimeStreamWaitEvent((stream), (event), (flags))
 #define tgpuEventCreate(event) \
     tgpuRuntimeEventCreate((event))
+#define tgpuEventCreateWithFlags(event, flags) \
+    tgpuRuntimeEventCreateWithFlags((event), (flags))
 #define tgpuEventDestroy(event) \
     tgpuRuntimeEventDestroy((event))
 #define tgpuEventRecord(event, stream) \
@@ -175,5 +184,7 @@ tgpuError_t tgpuPeekAtLastError(void);
     tgpuRuntimeEventQuery((event))
 #define tgpuEventSynchronize(event) \
     tgpuRuntimeEventSynchronize((event))
+#define tgpuEventElapsedTime(milliseconds, start, stop) \
+    tgpuRuntimeEventElapsedTime((milliseconds), (start), (stop))
 
 #endif
