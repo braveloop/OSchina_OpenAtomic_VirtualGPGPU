@@ -578,6 +578,52 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->perf.warp_worker_busy_ns >> 32;
         case GPGPU_REG_PERF_MAX_PARALLEL:
             return s->perf.max_parallel_workers;
+        case GPGPU_REG_FAST_PERF_SELECT:
+            return s->fast_perf_select;
+        case GPGPU_REG_FAST_PERF_CALLS_LO:
+            return s->perf.fast_ops[s->fast_perf_select].calls & 0xffffffff;
+        case GPGPU_REG_FAST_PERF_CALLS_HI:
+            return s->perf.fast_ops[s->fast_perf_select].calls >> 32;
+        case GPGPU_REG_FAST_PERF_EXEC_NS_LO:
+            return s->perf.fast_ops[s->fast_perf_select].exec_ns & 0xffffffff;
+        case GPGPU_REG_FAST_PERF_EXEC_NS_HI:
+            return s->perf.fast_ops[s->fast_perf_select].exec_ns >> 32;
+        case GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO:
+            return s->perf.fast_ops[s->fast_perf_select].vm_check_ns &
+                   0xffffffff;
+        case GPGPU_REG_FAST_PERF_VM_CHECK_NS_HI:
+            return s->perf.fast_ops[s->fast_perf_select].vm_check_ns >> 32;
+        case GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO:
+            return s->perf.fast_ops[s->fast_perf_select].pool_wait_ns &
+                   0xffffffff;
+        case GPGPU_REG_FAST_PERF_POOL_WAIT_NS_HI:
+            return s->perf.fast_ops[s->fast_perf_select].pool_wait_ns >> 32;
+        case GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO:
+            return s->perf.fast_ops[s->fast_perf_select].weight_read_bytes &
+                   0xffffffff;
+        case GPGPU_REG_FAST_PERF_WEIGHT_BYTES_HI:
+            return s->perf.fast_ops[s->fast_perf_select].weight_read_bytes >>
+                   32;
+        case GPGPU_REG_FAST_PERF_WRITE_BYTES_LO:
+            return s->perf.fast_ops[
+                s->fast_perf_select].intermediate_write_bytes & 0xffffffff;
+        case GPGPU_REG_FAST_PERF_WRITE_BYTES_HI:
+            return s->perf.fast_ops[
+                s->fast_perf_select].intermediate_write_bytes >> 32;
+        case GPGPU_REG_FAST_MAP_HIT_LO:
+            return s->perf.fast_mapping_hits & 0xffffffff;
+        case GPGPU_REG_FAST_MAP_HIT_HI:
+            return s->perf.fast_mapping_hits >> 32;
+        case GPGPU_REG_FAST_MAP_MISS_LO:
+            return s->perf.fast_mapping_misses & 0xffffffff;
+        case GPGPU_REG_FAST_MAP_MISS_HI:
+            return s->perf.fast_mapping_misses >> 32;
+        case GPGPU_REG_FAST_MAP_INVALIDATE_LO:
+            return s->perf.fast_mapping_invalidates & 0xffffffff;
+        case GPGPU_REG_FAST_MAP_INVALIDATE_HI:
+            return s->perf.fast_mapping_invalidates >> 32;
+        case GPGPU_REG_FAST_MAP_ENTRIES:
+            return s->fast_mapping_entries;
         case GPGPU_REG_VM_CONTEXT_SELECT:
             return s->vm_context_select;
         case GPGPU_REG_VM_ROOT_LO:
@@ -729,6 +775,13 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
                 memset(&s->perf, 0, sizeof(s->perf));
             }
             break;
+        case GPGPU_REG_FAST_PERF_SELECT:
+            if (val < GPGPU_FAST_OP_COUNT) {
+                s->fast_perf_select = val;
+            } else {
+                gpgpu_raise_error(s, GPGPU_ERR_BAD_ABI);
+            }
+            break;
         case GPGPU_REG_VM_CONTEXT_SELECT:
             if (val < GPGPU_VM_MAX_CONTEXTS) {
                 s->vm_context_select = val;
@@ -737,11 +790,15 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             }
             break;
         case GPGPU_REG_VM_ROOT_LO:
+            gpgpu_fast_mapping_invalidate_context(
+                s, s->vm_context_select);
             s->vm_contexts[s->vm_context_select].root =
                 (s->vm_contexts[s->vm_context_select].root &
                  0xffffffff00000000ULL) | (val & 0xffffffff);
             break;
         case GPGPU_REG_VM_ROOT_HI:
+            gpgpu_fast_mapping_invalidate_context(
+                s, s->vm_context_select);
             s->vm_contexts[s->vm_context_select].root =
                 (s->vm_contexts[s->vm_context_select].root & 0xffffffffULL) |
                 ((val & 0xffffffff) << 32);
@@ -1173,6 +1230,9 @@ static void gpgpu_reset(DeviceState *dev)
     GPGPUState *s = GPGPU(dev);
 
     gpgpu_core_pool_reset(s);
+    gpgpu_fast_mapping_reset(s);
+    s->fast_perf_select = 0;
+    s->fast_active_op = GPGPU_FAST_OP_NONE;
     s->global_ctrl = 0;
     s->global_status = GPGPU_STATUS_READY;
     s->error_status = 0;

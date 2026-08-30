@@ -899,6 +899,18 @@ int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
 
 void gpu_dump_stats(void)
 {
+    static const char *const fast_op_names[GPGPU_FAST_OP_COUNT] = {
+        [GPGPU_FAST_OP_RMSNORM] = "rmsnorm",
+        [GPGPU_FAST_OP_QKV] = "qkv",
+        [GPGPU_FAST_OP_ROPE] = "rope",
+        [GPGPU_FAST_OP_ATTENTION] = "attention",
+        [GPGPU_FAST_OP_O_PROJ] = "o_proj",
+        [GPGPU_FAST_OP_GATED_MLP] = "gated_mlp",
+        [GPGPU_FAST_OP_DOWN_PROJ] = "down_proj",
+        [GPGPU_FAST_OP_LM_HEAD] = "lm_head",
+        [GPGPU_FAST_OP_ARGMAX] = "argmax",
+    };
+
     printk("GPU STATS head=%d tail=%d submitted=%lx completed=%lx "
            "failed=%lx abandoned=%lx dma=%lx generation=%d resets=%d last_error=%x "
            "seq=%lx irq_kernel=%lx irq_dma=%lx irq_error=%lx "
@@ -941,6 +953,24 @@ void gpu_dump_stats(void)
            read_seqno(GPGPU_REG_PERF_LANE_INSNS_LO),
            read_seqno(GPGPU_REG_PERF_WORKER_BUSY_NS_LO),
            mmio_read32(control_base + GPGPU_REG_PERF_MAX_PARALLEL));
+    printk("GPU FAST MAP hit=%lx miss=%lx invalidated=%lx entries=%d\n",
+           read_seqno(GPGPU_REG_FAST_MAP_HIT_LO),
+           read_seqno(GPGPU_REG_FAST_MAP_MISS_LO),
+           read_seqno(GPGPU_REG_FAST_MAP_INVALIDATE_LO),
+           mmio_read32(control_base + GPGPU_REG_FAST_MAP_ENTRIES));
+    for (u32 op = 0; op < GPGPU_FAST_OP_COUNT; op++) {
+        mmio_write32(control_base + GPGPU_REG_FAST_PERF_SELECT, op);
+        mmio_acquire();
+        printk("GPU FAST OP name=%s calls=%lx exec_ns=%lx vm_check_ns=%lx "
+               "pool_wait_ns=%lx weight_bytes=%lx write_bytes=%lx\n",
+               fast_op_names[op],
+               read_seqno(GPGPU_REG_FAST_PERF_CALLS_LO),
+               read_seqno(GPGPU_REG_FAST_PERF_EXEC_NS_LO),
+               read_seqno(GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO),
+               read_seqno(GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO),
+               read_seqno(GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO),
+               read_seqno(GPGPU_REG_FAST_PERF_WRITE_BYTES_LO));
+    }
 }
 
 void gpu_inject_hang_next(void)

@@ -219,6 +219,7 @@ typedef struct GPGPUKernelParams {
 
 #define GPGPU_TLB_ENTRIES 16U
 #define GPGPU_WARP_POOL_SIZE GPGPU_WARP_WORKERS_MAX
+#define GPGPU_FAST_MAPPING_ENTRIES 1024U
 
 typedef struct GPGPUVMContext {
     uint64_t root;
@@ -235,6 +236,27 @@ typedef struct GPGPUTLBEntry {
     uint32_t permissions;
     uint64_t age;
 } GPGPUTLBEntry;
+
+typedef struct GPGPUFastOpPerf {
+    uint64_t calls;
+    uint64_t exec_ns;
+    uint64_t vm_check_ns;
+    uint64_t pool_wait_ns;
+    uint64_t weight_read_bytes;
+    uint64_t intermediate_write_bytes;
+} GPGPUFastOpPerf;
+
+typedef struct GPGPUFastMapping {
+    bool valid;
+    uint32_t context_id;
+    uint64_t gpu_va;
+    uint64_t length;
+    uint32_t permissions;
+    uint32_t vm_generation;
+    uint32_t reset_generation;
+    uint8_t *host_pointer;
+    uint64_t age;
+} GPGPUFastMapping;
 
 /*
  * ============================================================================
@@ -283,6 +305,10 @@ typedef struct GPGPUPerfState {
     uint64_t lane_instructions;
     uint64_t warp_worker_busy_ns;
     uint32_t max_parallel_workers;
+    GPGPUFastOpPerf fast_ops[GPGPU_FAST_OP_COUNT];
+    uint64_t fast_mapping_hits;
+    uint64_t fast_mapping_misses;
+    uint64_t fast_mapping_invalidates;
 } GPGPUPerfState;
 
 /* A worker has a private TLB and fault accumulator.  Ring, fence and IRQ
@@ -405,6 +431,12 @@ struct GPGPUState {
     uint8_t *vram_ptr;              /* 显存数据指针 */
     bool vram_is_mmap;              /* 稀疏地址空间/文件后备权重 */
     GThreadPool *fast_pool;         /* 持久化host算子工作线程 */
+    GPGPUFastMapping fast_mappings[GPGPU_FAST_MAPPING_ENTRIES];
+    uint64_t fast_mapping_clock;
+    uint32_t fast_mapping_entries;
+    uint32_t fast_perf_select;
+    uint32_t fast_active_op;
+    uint64_t fast_pending_vm_check_ns;
 
     /*-- 全局控制寄存器状态 --*/
     uint32_t global_ctrl;           /* GLOBAL_CTRL 寄存器值 */
@@ -456,6 +488,13 @@ struct GPGPUState {
 int gpgpu_fast_exec_kernel(GPGPUState *s);
 void gpgpu_fast_init(GPGPUState *s);
 void gpgpu_fast_cleanup(GPGPUState *s);
+void gpgpu_fast_mapping_reset(GPGPUState *s);
+void gpgpu_fast_mapping_invalidate_context(GPGPUState *s,
+                                           uint32_t context_id);
+void gpgpu_fast_mapping_invalidate_range(GPGPUState *s,
+                                         uint32_t context_id,
+                                         uint32_t va_start,
+                                         uint32_t page_count);
 bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
                    size_t size, uint32_t access);
 bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,

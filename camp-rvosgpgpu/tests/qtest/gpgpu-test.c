@@ -1444,6 +1444,72 @@ static void gpgpu_test_fast_fusion(void *obj, void *data,
     g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS),
                     ==, 0);
 
+    qpci_io_writel(pdev, bar0, GPGPU_REG_FAST_PERF_SELECT,
+                   GPGPU_FAST_OP_QKV);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_CALLS_LO), ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO), ==, 48);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WRITE_BYTES_LO), ==, 16);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_EXEC_NS_LO), >, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO), >, 0);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_FAST_PERF_SELECT,
+                   GPGPU_FAST_OP_ATTENTION);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_CALLS_LO), ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO), ==, 0);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WRITE_BYTES_LO), ==, 32);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_FAST_PERF_SELECT,
+                   GPGPU_FAST_OP_GATED_MLP);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_CALLS_LO), ==, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO), ==, 32);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WRITE_BYTES_LO), ==, 8);
+
+    uint64_t hits_before = perf_read(pdev, bar0,
+                                     GPGPU_REG_FAST_MAP_HIT_LO);
+    uint64_t misses_before = perf_read(pdev, bar0,
+                                       GPGPU_REG_FAST_MAP_MISS_LO);
+    g_assert_cmpuint(hits_before, >, 0);
+    g_assert_cmpuint(misses_before, >, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_FAST_MAP_ENTRIES), >, 0);
+
+    fast_test_write(pdev, bar2, args_offset, &qkv, sizeof(qkv));
+    fast_test_dispatch(pdev, bar0, args_offset, GPGPU_FAST_QKV_PROJ, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_FAST_MAP_HIT_LO),
+                     >, hits_before);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_FAST_MAP_MISS_LO),
+                     ==, misses_before);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_CONTEXT_SELECT, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_INVALIDATE_START, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_INVALIDATE_PAGES, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_VM_INVALIDATE,
+                   GPGPU_VM_INVALIDATE_RANGE);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_MAP_INVALIDATE_LO), >, 0);
+    fast_test_dispatch(pdev, bar0, args_offset, GPGPU_FAST_QKV_PROJ, 1);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_FAST_MAP_MISS_LO),
+                     >, misses_before);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_FAST_PERF_SELECT,
+                   GPGPU_FAST_OP_QKV);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_CALLS_LO), ==, 3);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO), ==, 144);
+    g_assert_cmpuint(perf_read(pdev, bar0,
+                              GPGPU_REG_FAST_PERF_WRITE_BYTES_LO), ==, 48);
+
     qpci_iounmap(pdev, bar0);
     qpci_iounmap(pdev, bar2);
 }

@@ -130,7 +130,7 @@ until tr -d '\r' < "$SERIAL" |
 done
 umd_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU UMD PASS abi=6 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=7 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -q '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1
@@ -174,6 +174,26 @@ tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU STATS .*submitted=0*1a0b completed=0*1a0a '
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU PERF .*commands=0*1a0a fast=0*19bc rv32=0*4e .*errors=0+ .*mlp_fused=0*288 vram_saved=0*3018000 tlb_hit=0*[1-9a-f][0-9a-f]* tlb_miss=0*[1-9a-f][0-9a-f]* walk=0*[1-9a-f][0-9a-f]* vm_fault=0+$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST MAP hit=0*8b39 miss=0*194 invalidated=0+ entries=404$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=rmsnorm calls=0*52b .*weight_bytes=0*485a00 write_bytes=0*485a00$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=qkv calls=0*288 .*weight_bytes=0*9fa59000 write_bytes=0*2d9000$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=rope calls=0*510 .*weight_bytes=0+ write_bytes=0*288000$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=attention calls=0*288 .*weight_bytes=0+ write_bytes=0*3ab180$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=o_proj calls=0*288 .*weight_bytes=0*7c080000 write_bytes=0*237000$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=gated_mlp calls=0*288 .*weight_bytes=0*542a00000 write_bytes=0*c06000$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=down_proj calls=0*288 .*weight_bytes=0*2a1500000 write_bytes=0*237000$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=lm_head calls=0*1b .*weight_bytes=0*36c570000 write_bytes=0*fa6200$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^GPU FAST OP name=argmax calls=0*1b .*weight_bytes=0+ write_bytes=0*6c$'
 printf 'RVOS_OUTPUT_IDS=%s\n' "$(cat "$TOKENS")"
 if [ ! -x "$ROOT/.venv-tokenizer/bin/python" ] || [ ! -d "$TOKENIZER" ]; then
     echo 'ERROR: local tokenizer unavailable; refusing to print hard-coded text' >&2

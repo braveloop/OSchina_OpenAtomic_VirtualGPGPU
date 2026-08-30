@@ -180,7 +180,7 @@ static void op_gemm(u64 a, u64 b, u64 c, u32 rows, u32 inner, u32 columns)
 {
     const u32 arguments[8] = {
         offset32(a), offset32(b), offset32(c), rows,
-        inner, columns, 0, 0,
+        inner, columns, 0, GPGPU_FAST_ROLE_LM_HEAD,
     };
     u32 grid_x = (rows * columns + 31) / 32;
     require_launch(launch_fast(GPU_KERNEL_GEMM, GPGPU_FAST_GEMM,
@@ -188,11 +188,11 @@ static void op_gemm(u64 a, u64 b, u64 c, u32 rows, u32 inner, u32 columns)
 }
 
 static void op_gemm_bias(u64 a, u64 b, u64 bias, u64 c,
-                         u32 rows, u32 inner, u32 columns)
+                         u32 rows, u32 inner, u32 columns, u32 role)
 {
     const u32 arguments[8] = {
         offset32(a), offset32(b), offset32(c), rows,
-        inner, columns, offset32(bias), 0,
+        inner, columns, offset32(bias), role,
     };
     u32 grid_x = (rows * columns + 31) / 32;
     require_launch(launch_fast(GPU_KERNEL_GEMM, GPGPU_FAST_GEMM_BIAS,
@@ -332,14 +332,16 @@ static void decoder_layer(u32 layer, u32 position)
 
     op_gemm_bias(workspace.scratch_x, layer_weight(layer, WL_O_PROJ_W),
                  workspace.residual_a, workspace.residual_b,
-                 1, QWEN_HIDDEN, QWEN_HIDDEN);
+                 1, QWEN_HIDDEN, QWEN_HIDDEN,
+                 GPGPU_FAST_ROLE_O_PROJ);
 
     op_rmsnorm(workspace.residual_b, workspace.scratch_x,
                layer_weight(layer, WL_POST_NORM));
     op_gated_mlp(layer);
     op_gemm_bias(workspace.ffn_a, layer_weight(layer, WL_DOWN_PROJ_W),
                  workspace.residual_b, workspace.residual_a,
-                 1, QWEN_INTERMEDIATE, QWEN_HIDDEN);
+                 1, QWEN_INTERMEDIATE, QWEN_HIDDEN,
+                 GPGPU_FAST_ROLE_DOWN_PROJ);
 }
 
 static void qwen_init(void)

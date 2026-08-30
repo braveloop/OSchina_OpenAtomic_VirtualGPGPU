@@ -142,6 +142,7 @@ void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id)
         }
         g_mutex_unlock(&scheduler->lock);
     }
+    gpgpu_fast_mapping_invalidate_context(s, context_id);
     s->perf.tlb_context_invalidates++;
 }
 
@@ -177,6 +178,8 @@ void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
         }
         g_mutex_unlock(&scheduler->lock);
     }
+    gpgpu_fast_mapping_invalidate_range(s, context_id, va_start,
+                                        page_count);
     s->perf.tlb_range_invalidates++;
 }
 
@@ -351,12 +354,13 @@ void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
 {
     uint64_t first, current;
     uint64_t offset = address & GPGPU_VM_PAGE_MASK;
-    uint64_t checked = 0;
+    uint64_t checked;
 
     if (!size || size > UINT32_MAX || address + size > (1ULL << 32) ||
         !vm_translate_page(s, address, access, &first)) {
         return NULL;
     }
+    checked = MIN(size, GPGPU_VM_PAGE_SIZE - offset);
     while (checked < size) {
         uint32_t va = address + checked;
         if (!vm_translate_page(s, va, access, &current) ||

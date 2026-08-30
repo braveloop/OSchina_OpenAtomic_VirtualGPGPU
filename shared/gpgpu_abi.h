@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           6U
+#define GPGPU_ABI_VERSION           7U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -114,6 +114,29 @@
 #define GPGPU_REG_PERF_WORKER_BUSY_NS_LO 0x06a4
 #define GPGPU_REG_PERF_WORKER_BUSY_NS_HI 0x06a8
 #define GPGPU_REG_PERF_MAX_PARALLEL      0x06ac
+
+/* Indexed per-fast-operator attribution window.  Software writes one
+ * GPGPU_FAST_OP_* selector and reads a coherent bank of monotonic counters. */
+#define GPGPU_REG_FAST_PERF_SELECT        0x06b0
+#define GPGPU_REG_FAST_PERF_CALLS_LO      0x06b4
+#define GPGPU_REG_FAST_PERF_CALLS_HI      0x06b8
+#define GPGPU_REG_FAST_PERF_EXEC_NS_LO    0x06bc
+#define GPGPU_REG_FAST_PERF_EXEC_NS_HI    0x06c0
+#define GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO 0x06c4
+#define GPGPU_REG_FAST_PERF_VM_CHECK_NS_HI 0x06c8
+#define GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO 0x06cc
+#define GPGPU_REG_FAST_PERF_POOL_WAIT_NS_HI 0x06d0
+#define GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO 0x06d4
+#define GPGPU_REG_FAST_PERF_WEIGHT_BYTES_HI 0x06d8
+#define GPGPU_REG_FAST_PERF_WRITE_BYTES_LO 0x06dc
+#define GPGPU_REG_FAST_PERF_WRITE_BYTES_HI 0x06e0
+#define GPGPU_REG_FAST_MAP_HIT_LO          0x06e4
+#define GPGPU_REG_FAST_MAP_HIT_HI          0x06e8
+#define GPGPU_REG_FAST_MAP_MISS_LO         0x06ec
+#define GPGPU_REG_FAST_MAP_MISS_HI         0x06f0
+#define GPGPU_REG_FAST_MAP_INVALIDATE_LO   0x06f4
+#define GPGPU_REG_FAST_MAP_INVALIDATE_HI   0x06f8
+#define GPGPU_REG_FAST_MAP_ENTRIES         0x06fc
 
 /* GPU VM context programming window.  CONTEXT_SELECT chooses one of the
  * hardware slots before ROOT/GENERATION/CONTROL are accessed. */
@@ -246,6 +269,25 @@
 #define GPGPU_FAST_ATTN_DECODE      16U
 #define GPGPU_FAST_KV_APPEND        17U
 #define GPGPU_FAST_GATED_MLP        18U
+
+/* Stable attribution classes exposed through FAST_PERF_SELECT. */
+#define GPGPU_FAST_OP_RMSNORM        0U
+#define GPGPU_FAST_OP_QKV            1U
+#define GPGPU_FAST_OP_ROPE           2U
+#define GPGPU_FAST_OP_ATTENTION      3U
+#define GPGPU_FAST_OP_O_PROJ         4U
+#define GPGPU_FAST_OP_GATED_MLP      5U
+#define GPGPU_FAST_OP_DOWN_PROJ      6U
+#define GPGPU_FAST_OP_LM_HEAD        7U
+#define GPGPU_FAST_OP_ARGMAX         8U
+#define GPGPU_FAST_OP_COUNT          9U
+#define GPGPU_FAST_OP_NONE           0xffffffffU
+
+/* args[7] role tag for generic GEMM/GEMM_BIAS fast IDs. */
+#define GPGPU_FAST_ROLE_NONE         0U
+#define GPGPU_FAST_ROLE_O_PROJ       1U
+#define GPGPU_FAST_ROLE_DOWN_PROJ    2U
+#define GPGPU_FAST_ROLE_LM_HEAD      3U
 
 #define GPGPU_DEV_ID_VALUE          0x47505055U
 #define GPGPU_DEV_VERSION_VALUE     0x00010000U
