@@ -1510,6 +1510,62 @@ static void gpgpu_test_fast_fusion(void *obj, void *data,
     g_assert_cmpuint(perf_read(pdev, bar0,
                               GPGPU_REG_FAST_PERF_WRITE_BYTES_LO), ==, 48);
 
+    /* Exercise the real 64-column AVX2 tile and the persistent worker pool,
+     * not only the tiny scalar fusion examples above.  All operands are
+     * binary fractions, so the reference result is bit-exact while still
+     * covering 513 ordered inner-dimension updates per output column. */
+    const uint32_t gemv_a_offset = 0x200000;
+    const uint32_t gemv_b_offset = 0x210000;
+    const uint32_t gemv_bias_offset = 0x320000;
+    const uint32_t gemv_output_offset = 0x321000;
+    const uint32_t gemv_inner = 513;
+    const uint32_t gemv_columns = 512;
+    float *gemv_a = g_new(float, gemv_inner);
+    float *gemv_b = g_new(float, (size_t)gemv_inner * gemv_columns);
+    float *gemv_bias = g_new(float, gemv_columns);
+    uint32_t gemv_args[8] = {
+        gemv_a_offset, gemv_b_offset, gemv_output_offset, 1,
+        gemv_inner, gemv_columns, gemv_bias_offset, 0,
+    };
+
+    for (uint32_t inner = 0; inner < gemv_inner; inner++) {
+        gemv_a[inner] = ((int32_t)(inner % 17) - 8) * (1.0f / 32.0f);
+        for (uint32_t column = 0; column < gemv_columns; column++) {
+            gemv_b[(size_t)inner * gemv_columns + column] =
+                ((int32_t)((inner * 13 + column * 7) % 29) - 14) *
+                (1.0f / 64.0f);
+        }
+    }
+    for (uint32_t column = 0; column < gemv_columns; column++) {
+        gemv_bias[column] =
+            ((int32_t)(column % 11) - 5) * (1.0f / 128.0f);
+    }
+    fast_test_write(pdev, bar2, gemv_a_offset, gemv_a,
+                    (size_t)gemv_inner * sizeof(*gemv_a));
+    fast_test_write(pdev, bar2, gemv_b_offset, gemv_b,
+                    (size_t)gemv_inner * gemv_columns * sizeof(*gemv_b));
+    fast_test_write(pdev, bar2, gemv_bias_offset, gemv_bias,
+                    (size_t)gemv_columns * sizeof(*gemv_bias));
+    fast_test_write(pdev, bar2, args_offset, gemv_args, sizeof(gemv_args));
+    fast_test_dispatch(pdev, bar0, args_offset, GPGPU_FAST_GEMM_BIAS,
+                       gemv_columns / 32);
+    for (uint32_t column = 0; column < gemv_columns; column++) {
+        volatile float sum = 0.0f;
+
+        for (uint32_t inner = 0; inner < gemv_inner; inner++) {
+            volatile float product = gemv_a[inner] *
+                gemv_b[(size_t)inner * gemv_columns + column];
+            sum = sum + product;
+        }
+        sum = sum + gemv_bias[column];
+        g_assert_cmphex(qpci_io_readl(pdev, bar2,
+                                      gemv_output_offset + column * 4),
+                        ==, test_f32_bits(sum));
+    }
+    g_free(gemv_a);
+    g_free(gemv_b);
+    g_free(gemv_bias);
+
     qpci_iounmap(pdev, bar0);
     qpci_iounmap(pdev, bar2);
 }

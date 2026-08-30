@@ -272,7 +272,9 @@ Gated MLP 融合避免 `50,429,952 B` 中间 VRAM 流量。fast-kernel读取相�
 保持FP32累加顺序；最终token仍来自真实LM head和device argmax。ABI 7按RMSNorm、QKV、
 RoPE、Attention、O Projection、GatedMLP、Down Projection、LM Head与Argmax分别统计调用、
 执行/页表/线程池时间和张量字节，并用带context、权限、VM/reset generation的1024项缓存
-复用已验证GPUVA宿主映射。
+复用已验证GPUVA宿主映射。Decode的rows=1投影进一步使用4096列上层block、64列micro-tile、
+8元素AVX2和4/8/16 shape target；独立mul/add保持inner维FP32舍入次序，非AVX2宿主自动回退
+标量实现。
 
 ## 📊 验证结果
 
@@ -290,6 +292,7 @@ RoPE、Attention、O Projection、GatedMLP、Down Projection、LM Head与Argmax�
 | Transformer提交 | **25 → 10条/层** | 融合后每层命令减少60% |
 | Fast GPUVA缓存 | **35,641 hit / 404 miss / 404 entries** | 长期驻留权重首次验证后复用；权限与VM/reset代际参与命中 |
 | Qwen权重流量归因 | **MLP 63.52%、LM Head 27.56%、QKV+O 8.92%** | 同次运行九类算子逻辑字节计数 |
+| FP32 GEMV吞吐 | **4/8/16线程平均8.075/8.083/7.151 tokens/s** | 每组3个独立QEMU进程；默认4，16线程因内存竞争回退 |
 | 完整推理 | **24层、GPU fault=0** | RVOS→KMD/UMD→GPGPU→argmax端到端闭环 |
 
 最近一次整机门禁：
@@ -299,9 +302,10 @@ TGPU CUDA FACADE PASS uapi=7 streams=1 vm_fence=0000000000000008 generation=2 as
 RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
 ```
 
-最近一次完整运行的回归/挑战纯decode为`6.082/6.060 tokens/s`；宿主高负载时会明显下降。
-吞吐不是功能门槛，必须连同WSL内存回收、CPU调度、页缓存、`fast_threads`和相同负载下
-的多次中位数一起解释。
+最终4096列GEMV block配置下，challenge纯decode三次平均为4线程`8.075`、8线程`8.083`、
+16线程`7.151 tokens/s`；4线程中位数`8.079`且e2e略高，因此默认选择4。调优中出现过
+`9.052 tokens/s`单次峰值，但不作为稳定结论。吞吐不是功能门槛，必须连同WSL负载、
+CPU调度、页缓存、`fast_threads`和相同负载下的多次中位数一起解释。
 
 ## 🚀 快速开始
 
