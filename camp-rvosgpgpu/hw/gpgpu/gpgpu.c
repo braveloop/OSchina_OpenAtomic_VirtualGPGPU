@@ -35,9 +35,9 @@ static bool gpgpu_dma_transfer_2d(GPGPUState *s, uint64_t guest_addr,
 static bool gpgpu_event_record_timestamp(GPGPUState *s,
                                          uint64_t guest_addr);
 
-/* Long enough for the guest to leave the submitting syscall and block, while
- * remaining negligible compared with a complete model run. */
-#define GPGPU_RING_ASYNC_DELAY_NS 10000000
+/* Normal batches use the smallest deferred virtual-timer boundary.  The
+ * scheduler selftest programs GPGPU_REG_ASYNC_DELAY_ONCE for one batch when
+ * it specifically needs a visible submit -> Blocked -> IRQ-wake interval. */
 
 
 static void gpgpu_update_intx(GPGPUState *s)
@@ -107,13 +107,129 @@ static bool gpgpu_ring_preflight(GPGPUState *s)
     return true;
 }
 
+static void gpgpu_command_from_le(GPGPUCommand *command)
+{
+    command->version = le32_to_cpu(command->version);
+    command->opcode = le32_to_cpu(command->opcode);
+    command->seqno = le64_to_cpu(command->seqno);
+    command->kernel_addr = le64_to_cpu(command->kernel_addr);
+    command->kernel_args = le64_to_cpu(command->kernel_args);
+    for (unsigned i = 0; i < 3; i++) {
+        command->grid_dim[i] = le32_to_cpu(command->grid_dim[i]);
+        command->block_dim[i] = le32_to_cpu(command->block_dim[i]);
+    }
+    command->shared_mem_size = le32_to_cpu(command->shared_mem_size);
+    command->flags = le32_to_cpu(command->flags);
+}
+
+static bool gpgpu_command_valid(const GPGPUCommand *command, bool embedded)
+{
+    bool is_dma;
+    bool is_event;
+
+    is_dma = command->opcode == GPGPU_CMD_DMA ||
+             command->opcode == GPGPU_CMD_DMA_2D;
+    is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
+    if (command->version != GPGPU_CMD_VERSION ||
+        (command->opcode != GPGPU_CMD_DISPATCH && !is_dma && !is_event) ||
+        (command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
+        !(command->flags & GPGPU_CMD_FLAG_VM) ||
+        (command->flags & GPGPU_CMD_CONTEXT_MASK) >= GPGPU_VM_MAX_CONTEXTS ||
+        (embedded ? command->seqno != 0 : command->seqno == 0) ||
+        (!is_dma && (command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM)) ||
+        (command->opcode == GPGPU_CMD_DMA &&
+         (!command->grid_dim[0] ||
+          command->grid_dim[0] > GPGPU_DMA_MAX_BYTES)) ||
+        (command->opcode == GPGPU_CMD_DMA_2D &&
+         (!command->grid_dim[0] || !command->grid_dim[1] ||
+          command->grid_dim[0] > command->grid_dim[2] ||
+          command->grid_dim[0] > command->block_dim[0] ||
+          (uint64_t)command->grid_dim[0] * command->grid_dim[1] >
+              GPGPU_DMA_MAX_BYTES)) ||
+        (is_event &&
+         (!command->kernel_addr || (command->kernel_addr & 7) ||
+          command->kernel_args || command->grid_dim[0] ||
+          command->grid_dim[1] || command->grid_dim[2] ||
+          command->block_dim[0] || command->block_dim[1] ||
+          command->block_dim[2] || command->shared_mem_size))) {
+        return false;
+    }
+    return true;
+}
+
+static bool gpgpu_indirect_valid(const GPGPUCommand *command)
+{
+    return command->version == GPGPU_CMD_VERSION &&
+           command->opcode == GPGPU_CMD_INDIRECT &&
+           !(command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) &&
+           (command->flags & GPGPU_CMD_FLAG_VM) &&
+           !(command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) &&
+           (command->flags & GPGPU_CMD_CONTEXT_MASK) <
+               GPGPU_VM_MAX_CONTEXTS &&
+           command->seqno && command->kernel_addr &&
+           !(command->kernel_addr & (GPGPU_CMD_SIZE - 1)) &&
+           !command->kernel_args && command->grid_dim[0] &&
+           command->grid_dim[0] <= GPGPU_IB_MAX_COMMANDS &&
+           !command->grid_dim[1] && !command->grid_dim[2] &&
+           !command->block_dim[0] && !command->block_dim[1] &&
+           !command->block_dim[2] && !command->shared_mem_size;
+}
+
+static int gpgpu_execute_command(GPGPUState *s,
+                                 const GPGPUCommand *command,
+                                 bool *used_dma)
+{
+    bool is_dma = command->opcode == GPGPU_CMD_DMA ||
+                  command->opcode == GPGPU_CMD_DMA_2D;
+    bool is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
+
+    if (used_dma && is_dma) {
+        *used_dma = true;
+    }
+    if (!is_dma && !is_event) {
+        s->kernel.kernel_addr = command->kernel_addr;
+        s->kernel.kernel_args = command->kernel_args;
+        memcpy(s->kernel.grid_dim, command->grid_dim,
+               sizeof(s->kernel.grid_dim));
+        memcpy(s->kernel.block_dim, command->block_dim,
+               sizeof(s->kernel.block_dim));
+        s->kernel.shared_mem_size = command->shared_mem_size;
+        s->kernel.context_id = command->flags & GPGPU_CMD_CONTEXT_MASK;
+        if (!gpgpu_dispatch_validate(s)) {
+            return -2;
+        }
+        int result = gpgpu_execute_current(s);
+        return result < 0 ? result : 0;
+    }
+    if (command->opcode == GPGPU_CMD_DMA) {
+        int result = gpgpu_dma_transfer(
+            s, command->kernel_addr, command->kernel_args,
+            command->grid_dim[0],
+            command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
+        s->perf.commands++;
+        return result;
+    }
+    if (command->opcode == GPGPU_CMD_DMA_2D) {
+        int result = gpgpu_dma_transfer_2d(
+            s, command->kernel_addr, command->kernel_args,
+            command->grid_dim[0], command->grid_dim[1],
+            command->grid_dim[2], command->block_dim[0],
+            command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
+        s->perf.commands++;
+        return result;
+    }
+    s->perf.commands++;
+    return gpgpu_event_record_timestamp(s, command->kernel_addr) ? 0 : -1;
+}
+
 static bool gpgpu_ring_process_one(GPGPUState *s)
 {
     uint64_t offset;
     GPGPUCommand command;
-    int result;
-    bool is_dma;
-    bool is_event;
+    uint32_t fault_bits = GPGPU_ERR_INVALID_CMD;
+    bool used_dma = false;
+    bool indirect;
+    int result = 0;
 
     if (s->ring.head == s->ring.tail) {
         return false;
@@ -122,43 +238,11 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     offset = s->ring.base +
         ((s->ring.head & (s->ring.size - 1)) * GPGPU_CMD_SIZE);
     memcpy(&command, s->vram_ptr + offset, sizeof(command));
-    command.version = le32_to_cpu(command.version);
-    command.opcode = le32_to_cpu(command.opcode);
-    command.seqno = le64_to_cpu(command.seqno);
-    command.kernel_addr = le64_to_cpu(command.kernel_addr);
-    command.kernel_args = le64_to_cpu(command.kernel_args);
-    for (unsigned i = 0; i < 3; i++) {
-        command.grid_dim[i] = le32_to_cpu(command.grid_dim[i]);
-        command.block_dim[i] = le32_to_cpu(command.block_dim[i]);
-    }
-    command.shared_mem_size = le32_to_cpu(command.shared_mem_size);
-    command.flags = le32_to_cpu(command.flags);
-
-    is_dma = command.opcode == GPGPU_CMD_DMA ||
-             command.opcode == GPGPU_CMD_DMA_2D;
-    is_event = command.opcode == GPGPU_CMD_EVENT_RECORD;
-    if (command.version != GPGPU_CMD_VERSION ||
-        (command.opcode != GPGPU_CMD_DISPATCH && !is_dma && !is_event) ||
-        (command.flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
-        !(command.flags & GPGPU_CMD_FLAG_VM) ||
-        (command.flags & GPGPU_CMD_CONTEXT_MASK) >= GPGPU_VM_MAX_CONTEXTS ||
-        !command.seqno || command.seqno <= s->ring.last_seq ||
-        (!is_dma && (command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM)) ||
-        (command.opcode == GPGPU_CMD_DMA &&
-         (!command.grid_dim[0] ||
-          command.grid_dim[0] > GPGPU_DMA_MAX_BYTES)) ||
-        (command.opcode == GPGPU_CMD_DMA_2D &&
-         (!command.grid_dim[0] || !command.grid_dim[1] ||
-          command.grid_dim[0] > command.grid_dim[2] ||
-          command.grid_dim[0] > command.block_dim[0] ||
-          (uint64_t)command.grid_dim[0] * command.grid_dim[1] >
-              GPGPU_DMA_MAX_BYTES)) ||
-        (is_event &&
-         (!command.kernel_addr || (command.kernel_addr & 7) ||
-          command.kernel_args || command.grid_dim[0] ||
-          command.grid_dim[1] || command.grid_dim[2] ||
-          command.block_dim[0] || command.block_dim[1] ||
-          command.block_dim[2] || command.shared_mem_size))) {
+    gpgpu_command_from_le(&command);
+    indirect = command.opcode == GPGPU_CMD_INDIRECT;
+    if ((!indirect && !gpgpu_command_valid(&command, false)) ||
+        (indirect && !gpgpu_indirect_valid(&command)) ||
+        command.seqno <= s->ring.last_seq) {
         s->ring.fault_seq = command.seqno;
         s->ring.head++;
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -168,26 +252,6 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     }
 
     s->ring.last_seq = command.seqno;
-    if (!is_dma && !is_event) {
-        s->kernel.kernel_addr = command.kernel_addr;
-        s->kernel.kernel_args = command.kernel_args;
-        memcpy(s->kernel.grid_dim, command.grid_dim,
-               sizeof(s->kernel.grid_dim));
-        memcpy(s->kernel.block_dim, command.block_dim,
-               sizeof(s->kernel.block_dim));
-        s->kernel.shared_mem_size = command.shared_mem_size;
-        s->kernel.context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
-    }
-
-    if (!is_dma && !is_event && !gpgpu_dispatch_validate(s)) {
-        s->ring.fault_seq = command.seqno;
-        s->ring.head++;
-        s->global_status &= ~GPGPU_STATUS_BUSY;
-        s->global_status |= GPGPU_STATUS_READY;
-        gpgpu_raise_error(s, GPGPU_ERR_INVALID_CMD);
-        return false;
-    }
-
     if (s->fault_inject & GPGPU_FAULT_HANG_NEXT) {
         s->fault_inject &= ~GPGPU_FAULT_HANG_NEXT;
         s->global_status &= ~GPGPU_STATUS_READY;
@@ -199,40 +263,57 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     s->global_status &= ~GPGPU_STATUS_READY;
     s->global_status |= GPGPU_STATUS_BUSY;
     s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
-    if (command.opcode == GPGPU_CMD_DMA) {
-        result = gpgpu_dma_transfer(
-            s, command.kernel_addr, command.kernel_args,
-            command.grid_dim[0],
-            command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
-        s->perf.commands++;
-    } else if (command.opcode == GPGPU_CMD_DMA_2D) {
-        result = gpgpu_dma_transfer_2d(
-            s, command.kernel_addr, command.kernel_args,
-            command.grid_dim[0], command.grid_dim[1],
-            command.grid_dim[2], command.block_dim[0],
-            command.flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? 0 : -1;
-        s->perf.commands++;
-    } else if (is_event) {
-        result = gpgpu_event_record_timestamp(s, command.kernel_addr)
-               ? 0 : -1;
-        s->perf.commands++;
+    if (indirect) {
+        uint32_t context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
+        MemTxResult tx_result = pci_dma_read(
+            PCI_DEVICE(s), command.kernel_addr, s->ib_commands,
+            command.grid_dim[0] * sizeof(s->ib_commands[0]));
+
+        if (tx_result != MEMTX_OK) {
+            result = -1;
+            fault_bits = GPGPU_ERR_DMA_FAULT;
+        }
+        for (uint32_t index = 0;
+             result == 0 && index < command.grid_dim[0]; index++) {
+            GPGPUCommand *embedded = &s->ib_commands[index];
+
+            gpgpu_command_from_le(embedded);
+            if (!gpgpu_command_valid(embedded, true) ||
+                (embedded->flags & GPGPU_CMD_CONTEXT_MASK) != context_id) {
+                result = -1;
+                fault_bits = GPGPU_ERR_BAD_ABI | GPGPU_ERR_RING_FAULT;
+                break;
+            }
+            result = gpgpu_execute_command(s, embedded, &used_dma);
+            if (result < 0) {
+                fault_bits = result == -2 ? GPGPU_ERR_INVALID_CMD :
+                    ((embedded->opcode == GPGPU_CMD_DMA ||
+                      embedded->opcode == GPGPU_CMD_DMA_2D ||
+                      embedded->opcode == GPGPU_CMD_EVENT_RECORD) ?
+                     GPGPU_ERR_DMA_FAULT : GPGPU_ERR_KERNEL_FAULT);
+            }
+        }
     } else {
-        result = gpgpu_execute_current(s);
+        result = gpgpu_execute_command(s, &command, &used_dma);
+        fault_bits = result == -2 ? GPGPU_ERR_INVALID_CMD :
+            (used_dma || command.opcode == GPGPU_CMD_EVENT_RECORD ?
+             GPGPU_ERR_DMA_FAULT : GPGPU_ERR_KERNEL_FAULT);
     }
     s->ring.head++;
     if (result < 0) {
         s->ring.fault_seq = command.seqno;
         s->global_status &= ~GPGPU_STATUS_BUSY;
         s->global_status |= GPGPU_STATUS_READY;
-        gpgpu_raise_error(s, (is_dma || is_event) ? GPGPU_ERR_DMA_FAULT
-                                                  : GPGPU_ERR_KERNEL_FAULT);
+        gpgpu_raise_error(s, fault_bits);
         return false;
     }
 
     s->ring.completed_seq = command.seqno;
-    s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
-    if (is_dma) {
-        s->irq_status |= GPGPU_IRQ_DMA_DONE;
+    if (!(command.flags & GPGPU_CMD_FLAG_NO_IRQ)) {
+        s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
+        if (used_dma) {
+            s->irq_status |= GPGPU_IRQ_DMA_DONE;
+        }
     }
     if (s->ring.head == s->ring.tail) {
         s->global_status &= ~GPGPU_STATUS_BUSY;
@@ -257,9 +338,18 @@ static void gpgpu_ring_process(GPGPUState *s)
 
 static void gpgpu_ring_async_schedule(GPGPUState *s)
 {
-    timer_mod_ns(s->ring_timer,
-                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                 GPGPU_RING_ASYNC_DELAY_NS);
+    if (s->async_delay_once_ns) {
+        uint32_t delay_ns = s->async_delay_once_ns;
+
+        s->async_delay_once_ns = 0;
+        timer_mod_ns(s->ring_timer,
+                     qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay_ns);
+        return;
+    }
+    /* A normal doorbell schedules command-processor work immediately after
+     * the MMIO callback returns.  A virtual-clock +1ns timer can stall while
+     * all guest vCPUs are in WFI, even though host Fast workers are ready. */
+    qemu_bh_schedule(s->ring_bh);
 }
 
 static void gpgpu_ring_async_tick(void *opaque)
@@ -272,9 +362,12 @@ static void gpgpu_ring_async_tick(void *opaque)
         s->global_status |= GPGPU_STATUS_READY;
         return;
     }
-    if (gpgpu_ring_process_one(s) && s->ring.head != s->ring.tail) {
-        gpgpu_ring_async_schedule(s);
-    }
+    /* The doorbell-to-fetch boundary is asynchronous.  Once awake, a real
+     * command processor keeps fetching the already-published ring until it
+     * reaches tail; it does not pay a fresh host timer latency per packet.
+     * Draining here is also what makes one captured graph a true batch while
+     * preserving FIFO, final-fence and fault-at-first-bad-node semantics. */
+    gpgpu_ring_process(s);
 }
 
 static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
@@ -490,6 +583,8 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->reset_generation;
         case GPGPU_REG_FAULT_INJECT:
             return s->fault_inject;
+        case GPGPU_REG_ASYNC_DELAY_ONCE:
+            return s->async_delay_once_ns;
         case GPGPU_REG_PERF_CTRL:
             return 0;
         case GPGPU_REG_PERF_COMMANDS_LO:
@@ -770,6 +865,9 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
         case GPGPU_REG_FAULT_INJECT:
             s->fault_inject = val & GPGPU_FAULT_HANG_NEXT;
             break;
+        case GPGPU_REG_ASYNC_DELAY_ONCE:
+            s->async_delay_once_ns = MIN((uint64_t)val, 10000000ULL);
+            break;
         case GPGPU_REG_PERF_CTRL:
             if (val & GPGPU_PERF_RESET) {
                 memset(&s->perf, 0, sizeof(s->perf));
@@ -1037,6 +1135,7 @@ static void gpgpu_kernel_complete(void *opaque)
         s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
     }
     s->kernel_failed = false;
+    s->async_delay_once_ns = 0;
     s->fault_inject = 0;
     gpgpu_update_intx(s);
 }
@@ -1072,10 +1171,23 @@ static int gpgpu_load_blob(GPGPUState *s, const char *path,
 
 #ifdef CONFIG_POSIX
     if (s->vram_is_mmap && !(offset & (qemu_real_host_page_size() - 1))) {
+        int map_flags = MAP_PRIVATE | MAP_FIXED;
+#ifdef MAP_POPULATE
+        /* Qwen touches almost the complete FP32 weight file for every token.
+         * Populate it once during device realization so first-touch faults
+         * and WSL file-cache readahead are outside the measured decode path. */
+        map_flags |= MAP_POPULATE;
+#endif
+#ifdef POSIX_FADV_WILLNEED
+        posix_fadvise(fileno(file), 0, file_size, POSIX_FADV_WILLNEED);
+#endif
         void *mapped = mmap(s->vram_ptr + offset, file_size,
-                            PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_FIXED, fileno(file), 0);
+                            PROT_READ,
+                            map_flags, fileno(file), 0);
         if (mapped != MAP_FAILED) {
+#ifdef MADV_WILLNEED
+            madvise(mapped, file_size, MADV_WILLNEED);
+#endif
             fclose(file);
             *size = file_size;
             return 0;
@@ -1141,7 +1253,7 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
 
     if (!GPGPU_WARP_WORKERS_VALID(s->warp_workers)) {
         error_setg(errp,
-                   "gpgpu: warp_workers must be exactly 1, 2, or 4 (got %u)",
+                   "gpgpu: warp_workers is fixed at 8 (got %u)",
                    s->warp_workers);
         return;
     }
@@ -1205,8 +1317,20 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
                                    gpgpu_kernel_complete, s);
     s->ring_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                  gpgpu_ring_async_tick, s);
+    s->ring_bh = qemu_bh_new(gpgpu_ring_async_tick, s);
     gpgpu_core_pool_init(s);
-    gpgpu_fast_init(s);
+    if (!gpgpu_fast_init(s)) {
+        gpgpu_core_pool_cleanup(s);
+        qemu_bh_delete(s->ring_bh);
+        timer_free(s->ring_timer);
+        timer_free(s->kernel_timer);
+        timer_free(s->dma_timer);
+        msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
+        msi_uninit(pdev);
+        gpgpu_vram_free(s);
+        error_setg(errp, "gpgpu: fixed 8-thread fast pool unavailable");
+        return;
+    }
 
     s->global_status = GPGPU_STATUS_READY;
 }
@@ -1218,6 +1342,7 @@ static void gpgpu_exit(PCIDevice *pdev)
     timer_free(s->dma_timer);
     timer_free(s->kernel_timer);
     timer_free(s->ring_timer);
+    qemu_bh_delete(s->ring_bh);
     gpgpu_core_pool_cleanup(s);
     gpgpu_fast_cleanup(s);
     gpgpu_vram_free(s);
@@ -1256,6 +1381,7 @@ static void gpgpu_reset(DeviceState *dev)
     timer_del(s->dma_timer);
     timer_del(s->kernel_timer);
     timer_del(s->ring_timer);
+    qemu_bh_cancel(s->ring_bh);
     gpgpu_update_intx(s);
     if (s->vram_ptr && !s->preload_file && !s->sincos_file) {
         memset(s->vram_ptr, 0, s->vram_size);
@@ -1275,7 +1401,7 @@ static const Property gpgpu_properties[] = {
     DEFINE_PROP_UINT64("preload-offset", GPGPUState, preload_offset, 0),
     DEFINE_PROP_STRING("sincos-file", GPGPUState, sincos_file),
     DEFINE_PROP_UINT64("sincos-offset", GPGPUState, sincos_offset, 0),
-    DEFINE_PROP_UINT32("fast_threads", GPGPUState, fast_threads, 4),
+    DEFINE_PROP_UINT32("fast_threads", GPGPUState, fast_threads, 8),
     DEFINE_PROP_UINT32("warp_workers", GPGPUState, warp_workers,
                        GPGPU_WARP_WORKERS_DEFAULT),
 };

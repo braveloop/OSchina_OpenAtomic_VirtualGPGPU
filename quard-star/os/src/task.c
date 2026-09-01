@@ -11,6 +11,7 @@ static u64 _switches;
 static u64 _blocks;
 static u64 _wakes;
 static int _wakeup_hint = -1;
+static volatile bool _boot_gate_complete;
 
 uint8_t KernelStack[MAX_TASKS][KERNEL_STACK_SIZE];
 uint8_t UserStack[MAX_TASKS][USER_STACK_SIZE];
@@ -208,6 +209,63 @@ bool task_block_current(void)
     _switches++;
     __switch(&tasks[blocked].task_context, &tasks[next].task_context);
     return true;
+}
+
+void task_exit_current(void)
+{
+    int exited;
+    int next = -1;
+
+    if (!_started || _top <= 0 || tasks[_current].task_state != Running) {
+        panic("invalid task exit");
+    }
+    exited = _current;
+    tasks[exited].task_state = Exited;
+    for (int offset = 1; offset < _top; offset++) {
+        int candidate = (exited + offset) % _top;
+
+        if (tasks[candidate].task_state == Ready) {
+            next = candidate;
+            break;
+        }
+    }
+    if (next < 0) {
+        /* The final task has completed.  Keep interrupts enabled so the
+         * platform remains debuggable, but never re-enter the run queue. */
+        for (;;) {
+            asm volatile("wfi" ::: "memory");
+        }
+    }
+
+    tasks[next].task_state = Running;
+    _current = next;
+    _switches++;
+    __switch(&tasks[exited].task_context, &tasks[next].task_context);
+    panic("exited task resumed");
+    for (;;) {
+        asm volatile("wfi" ::: "memory");
+    }
+}
+
+void task_boot_gate_complete(void)
+{
+    _boot_gate_complete = true;
+}
+
+void task_boot_gate_wait(void)
+{
+    while (!_boot_gate_complete) {
+        int before = _current;
+
+        schedule();
+        if (_current == before) {
+            reg_t old_sstatus = r_sstatus();
+
+            w_sstatus(old_sstatus | SSTATUS_SIE);
+            asm volatile("wfi" ::: "memory");
+            w_sstatus(old_sstatus);
+        }
+    }
 }
 
 void task_wake(TaskControlBlock *task)

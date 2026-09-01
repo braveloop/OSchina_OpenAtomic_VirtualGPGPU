@@ -9,6 +9,8 @@
 #define CUDA_FACADE_2D_HEIGHT 4U
 #define CUDA_FACADE_HOST_PITCH 19U
 #define CUDA_FACADE_DEVICE_PITCH 23U
+#define TGPU_GRAPH_BENCH_ROUNDS 8U
+#define TGPU_GRAPH_BENCH_NODES 12U
 
 typedef struct {
     u32 a;
@@ -25,6 +27,10 @@ static int run_cuda_facade_test(void)
     tgpuEvent_t timing_start;
     tgpuEvent_t timing_stop;
     tgpuEvent_t untimed;
+    tgpuGraph_t graph;
+    tgpuGraphExec_t graph_exec;
+    tgpuGraph_t benchmark_graph;
+    tgpuGraphExec_t benchmark_exec;
     TgpuContext context;
     TgpuVaReservation reservation;
     TgpuMemory vm_memory;
@@ -42,6 +48,8 @@ static int run_cuda_facade_test(void)
     void *args1_device;
     void *image_device;
     u8 *pinned_source;
+    TgpuFacadeVecAddArgs *graph_args;
+    u32 *graph_output;
     u8 registered_destination[
         CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT];
     u8 pageable_source[
@@ -66,6 +74,8 @@ static int run_cuda_facade_test(void)
     u32 elapsed_bits = 0;
     bool pinned_freed_early = false;
     bool registered_unregistered_early = false;
+    u64 ordinary_submit_us = 0;
+    u64 graph_submit_us = 0;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
         device_count != 1) {
@@ -86,7 +96,9 @@ static int run_cuda_facade_test(void)
         !(properties.capabilities & TGPU_CAP_MEMCPY_2D_ASYNC) ||
         !(properties.capabilities & TGPU_CAP_HOST_PINNED) ||
         !(properties.capabilities & TGPU_CAP_EVENT_MARKER) ||
-        !(properties.capabilities & TGPU_CAP_EVENT_TIMING)) {
+        !(properties.capabilities & TGPU_CAP_EVENT_TIMING) ||
+        !(properties.capabilities & TGPU_CAP_GRAPH) ||
+        !(properties.capabilities & TGPU_CAP_PRELOAD_IMPORT)) {
         return -104;
     }
     if (tgpuGetCurrentContext(&context) != tgpuSuccess) {
@@ -127,6 +139,10 @@ static int run_cuda_facade_test(void)
             tgpuSuccess ||
         tgpuMallocHost(&pinned_source,
                        CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT) !=
+            tgpuSuccess ||
+        tgpuMallocHost(&graph_args, sizeof(*graph_args)) != tgpuSuccess ||
+        tgpuMallocHost(&graph_output,
+                       CUDA_FACADE_ELEMENTS * sizeof(*graph_output)) !=
             tgpuSuccess) {
         return -2;
     }
@@ -184,6 +200,7 @@ static int run_cuda_facade_test(void)
         b[index] = CUDA_FACADE_ELEMENTS - index;
         c0[index] = 0;
         c1[index] = 0;
+        graph_output[index] = 0xdeadbeefU;
     }
     args0 = (TgpuFacadeVecAddArgs) {
         .a = (u32)(u64)a_device,
@@ -195,6 +212,7 @@ static int run_cuda_facade_test(void)
         .b = (u32)(u64)b_device,
         .c = (u32)(u64)c1_device,
     };
+    *graph_args = args1;
 
     if (tgpuMemcpy(a_device, a, bytes, tgpuMemcpyHostToDevice) !=
             tgpuSuccess ||
@@ -299,6 +317,134 @@ static int run_cuda_facade_test(void)
             }
         }
     }
+    /* Capture builds A->B and A->C->D across two streams.  No operation is
+     * submitted until graph launch; graph_exec remains valid after the graph
+     * template is destroyed and can be launched repeatedly. */
+    if (tgpuStreamBeginCapture(stream0,
+                               tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
+        tgpuMemcpyAsync(args1_device, graph_args, sizeof(*graph_args),
+                        tgpuMemcpyHostToDevice, stream0) != tgpuSuccess ||
+        tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args0_device,
+                             TGPU_GRID(1, 1, 1),
+                             TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
+                             0, stream0) != tgpuSuccess ||
+        tgpuEventRecord(dependency, stream0) != tgpuSuccess ||
+        tgpuStreamWaitEvent(stream1, dependency, 0) != tgpuSuccess ||
+        tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args1_device,
+                             TGPU_GRID(1, 1, 1),
+                             TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
+                             0, stream1) != tgpuSuccess ||
+        tgpuEventRecord(timing_stop, stream1) != tgpuSuccess ||
+        tgpuStreamWaitEvent(stream0, timing_stop, 0) != tgpuSuccess ||
+        tgpuMemcpyAsync(graph_output, c1_device,
+                        CUDA_FACADE_ELEMENTS * sizeof(*graph_output),
+                        tgpuMemcpyDeviceToHost, stream0) != tgpuSuccess ||
+        tgpuStreamEndCapture(stream0, &graph) != tgpuSuccess) {
+        return -151;
+    }
+    if (graph_output[0] != 0xdeadbeefU ||
+        tgpuGraphInstantiate(&graph_exec, graph, NULL, NULL, 0) !=
+            tgpuSuccess ||
+        tgpuGraphDestroy(graph) != tgpuSuccess ||
+        tgpuGraphLaunch(graph_exec, stream0) != tgpuSuccess ||
+        tgpuGraphLaunch(graph_exec, stream0) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+        return -152;
+    }
+    for (u32 index = 0; index < CUDA_FACADE_ELEMENTS; index++) {
+        if (graph_output[index] != CUDA_FACADE_ELEMENTS) {
+            return -153;
+        }
+    }
+    if (tgpuGraphExecDestroy(graph_exec) != tgpuSuccess ||
+        tgpuGraphLaunch(graph_exec, stream0) != tgpuErrorInvalidValue ||
+        tgpuFreeHost(graph_output) != tgpuSuccess ||
+        tgpuFreeHost(graph_args) != tgpuSuccess) {
+        return -154;
+    }
+    /* A secondary capture stream must rejoin the origin.  Also preserve the
+     * first capture error instead of replacing it with a generic empty-graph
+     * error when an unsupported pageable host copy is the first operation. */
+    graph = 0;
+    if (tgpuStreamBeginCapture(stream0,
+                               tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
+        tgpuEventRecord(dependency, stream0) != tgpuSuccess ||
+        tgpuStreamWaitEvent(stream1, dependency, 0) != tgpuSuccess ||
+        tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args1_device,
+                             TGPU_GRID(1, 1, 1),
+                             TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
+                             0, stream1) != tgpuSuccess ||
+        tgpuStreamEndCapture(stream0, &graph) != tgpuErrorInvalidValue ||
+        graph != 0) {
+        return -155;
+    }
+    graph = 0;
+    if (tgpuStreamBeginCapture(stream0,
+                               tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
+        tgpuMemcpyAsync(args1_device, &args1, sizeof(args1),
+                        tgpuMemcpyHostToDevice, stream0) !=
+            tgpuErrorNotSupported ||
+        tgpuStreamEndCapture(stream0, &graph) != tgpuErrorNotSupported ||
+        graph != 0 ||
+        tgpuStreamBeginCapture(tgpuStreamDefault,
+                               tgpuStreamCaptureModeGlobal) !=
+            tgpuErrorInvalidValue) {
+        return -156;
+    }
+    /* Use identical EVENT_RECORD descriptors to isolate recurring host-side
+     * submission cost.  Synchronize outside each measured window so both
+     * paths execute the same device work, while the timer covers only twelve
+     * ordinary API submissions versus one GraphLaunch API submission. */
+    benchmark_graph = 0;
+    if (tgpuStreamBeginCapture(stream0,
+                               tgpuStreamCaptureModeGlobal) != tgpuSuccess) {
+        return -157;
+    }
+    for (u32 node = 0; node < TGPU_GRAPH_BENCH_NODES; node++) {
+        if (tgpuEventRecord(dependency, stream0) != tgpuSuccess) {
+            return -158;
+        }
+    }
+    if (tgpuStreamEndCapture(stream0, &benchmark_graph) != tgpuSuccess ||
+        tgpuGraphInstantiate(&benchmark_exec, benchmark_graph,
+                             NULL, NULL, 0) != tgpuSuccess ||
+        tgpuGraphDestroy(benchmark_graph) != tgpuSuccess) {
+        return -159;
+    }
+    for (u32 round = 0; round < TGPU_GRAPH_BENCH_ROUNDS; round++) {
+        u64 start;
+
+        if (tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+            return -160;
+        }
+        start = sys_gettime();
+        for (u32 node = 0; node < TGPU_GRAPH_BENCH_NODES; node++) {
+            if (tgpuEventRecord(dependency, stream0) != tgpuSuccess) {
+                return -161;
+            }
+        }
+        ordinary_submit_us += sys_gettime() - start;
+    }
+    if (tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+        return -162;
+    }
+    for (u32 round = 0; round < TGPU_GRAPH_BENCH_ROUNDS; round++) {
+        u64 start;
+
+        start = sys_gettime();
+        if (tgpuGraphLaunch(benchmark_exec, stream0) != tgpuSuccess) {
+            return -163;
+        }
+        graph_submit_us += sys_gettime() - start;
+        if (tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+            return -164;
+        }
+    }
+    if (tgpuGraphExecDestroy(benchmark_exec) != tgpuSuccess ||
+        !ordinary_submit_us || !graph_submit_us) {
+        return -165;
+    }
+    (void)tgpuGetLastError();
     /* Destroy must invalidate the handle without waiting for c1 D2H. */
     if (tgpuStreamDestroy(stream1) != tgpuSuccess ||
         tgpuStreamQuery(stream1) != tgpuErrorInvalidValue ||
@@ -390,12 +536,19 @@ static int run_cuda_facade_test(void)
 
     printf("TGPU CUDA FACADE PASS uapi=%d streams=%d vm_fence=%lx "
            "generation=%d async_bytes=%d async_query=%d 2d=%dx%d "
-           "grid=%dx%dx%d block=%dx%dx%d event_ms_bits=%x value=%d\n",
+           "grid=%dx%dx%d block=%dx%dx%d event_ms_bits=%x graph=6x2 "
+           "value=%d\n",
            TGPU_UAPI_VERSION, sync_info.stream_fence_count,
            sync_info.vm_fence, sync_info.reset_generation,
            (int)(2 * sizeof(args0) + 2 * bytes), async_query,
            CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
            1, 1, 1, CUDA_FACADE_ELEMENTS, 1, 1, elapsed_bits, c0[0]);
+    printf("TGPU GRAPH PERF rounds=%d nodes=%d ordinary_submit_us=%ld "
+           "graph_submit_us=%ld submit_speedup_milli=%ld\n",
+           TGPU_GRAPH_BENCH_ROUNDS, TGPU_GRAPH_BENCH_NODES,
+           (long)ordinary_submit_us, (long)graph_submit_us,
+           (long)(ordinary_submit_us * 1000ULL / graph_submit_us));
+    sys_boot_gate_complete();
     return 0;
 }
 
@@ -407,8 +560,5 @@ int main(void)
         printf("TGPU CUDA FACADE FAIL status=%d error=%s\n",
                status, tgpuGetErrorName(tgpuPeekAtLastError()));
     }
-    while (1) {
-        sys_yield();
-    }
-    return status;
+    sys_exit(status);
 }

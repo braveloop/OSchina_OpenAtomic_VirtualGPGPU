@@ -65,6 +65,11 @@ void load_app(size_t app_id)
                                 ehdr->e_phentsize * i + metadata.start);
         if(phdr->p_type == PT_LOAD)
         {
+            if (phdr->p_filesz > phdr->p_memsz ||
+                phdr->p_offset > metadata.size ||
+                phdr->p_filesz > metadata.size - phdr->p_offset) {
+                panic("invalid ELF PT_LOAD range");
+            }
             // 获取映射内存段开始位置
             u64 start_va = phdr->p_vaddr;
             // 获取映射内存段结束位置
@@ -79,9 +84,22 @@ void load_app(size_t app_id)
                 PhysPageNum ppn = kalloc();
                     //获取到分配的物理内存的地址
                 u64 paddr = phys_addr_from_phys_page_num(ppn).value;
-                memcpy((void *)paddr,
-                       (const void *)(metadata.start + phdr->p_offset + j),
-                       PAGE_SIZE);
+                /* ELF defines bytes in [p_filesz, p_memsz) as zero-filled
+                 * storage (normally .bss).  Never copy a full page past
+                 * p_filesz: embedded applications are adjacent in the
+                 * kernel image, so doing so leaks the next ELF into BSS. */
+                memset((void *)paddr, 0, PAGE_SIZE);
+                if (j < phdr->p_filesz) {
+                    u64 file_bytes = phdr->p_filesz - j;
+
+                    if (file_bytes > PAGE_SIZE) {
+                        file_bytes = PAGE_SIZE;
+                    }
+                    memcpy((void *)paddr,
+                           (const void *)(metadata.start +
+                                          phdr->p_offset + j),
+                           file_bytes);
+                }
                     //内存逻辑段内存映射
                 PageTable_map(&proc->pagetable,virt_addr_from_size_t(start_va + j), \
                                 phys_addr_from_size_t(paddr), PAGE_SIZE , map_perm);
@@ -95,6 +113,7 @@ void load_app(size_t app_id)
     proc->ustack =  2 * PAGE_SIZE + PGROUNDUP(proc->ustack);
     PhysPageNum ppn = kalloc();
     u64 paddr = phys_addr_from_phys_page_num(ppn).value;
+    memset((void *)paddr, 0, PAGE_SIZE);
     PageTable_map(&proc->pagetable,virt_addr_from_size_t(proc->ustack - PAGE_SIZE),phys_addr_from_size_t(paddr), \
                   PAGE_SIZE, PTE_R | PTE_W | PTE_U);
                

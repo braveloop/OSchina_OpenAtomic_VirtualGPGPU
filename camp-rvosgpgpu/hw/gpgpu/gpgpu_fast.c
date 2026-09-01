@@ -1,13 +1,11 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/memalign.h"
 #include "qemu/timer.h"
-
 #include "gpgpu.h"
-
 #include <math.h>
 #include <stdint.h>
-
 #if (defined(__x86_64__) || defined(__i386__)) && \
     (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -15,16 +13,14 @@
 #else
 #define GPGPU_FAST_X86_AVX2 0
 #endif
-
 #define FAST_GEMV_TILE_COLUMNS 64U
+#define FAST_GEMV_K_BLOCK 128U
 #define FAST_GATED_MLP_TILE_COLUMNS 32U
 #define FAST_GEMV_BLOCK_COLUMNS 4096U
 #define FAST_GATED_MLP_BLOCK_COLUMNS 1024U
 #define FAST_GEMV_MIN_COLUMNS_PER_JOB 256U
-
 typedef void (*GPGPUFastRangeFn)(void *opaque, uint32_t begin,
                                  uint32_t end);
-
 typedef struct GPGPUFastBatch {
     GMutex lock;
     GCond done;
@@ -32,18 +28,15 @@ typedef struct GPGPUFastBatch {
     void *opaque;
     uint32_t pending;
 } GPGPUFastBatch;
-
 typedef struct GPGPUFastJob {
     GPGPUFastBatch *batch;
     uint32_t begin;
     uint32_t end;
 } GPGPUFastJob;
-
 static void fast_pool_worker(gpointer data, gpointer user_data)
 {
     GPGPUFastJob *job = data;
     GPGPUFastBatch *batch = job->batch;
-
     (void)user_data;
     batch->fn(batch->opaque, job->begin, job->end);
     g_mutex_lock(&batch->lock);
@@ -53,36 +46,54 @@ static void fast_pool_worker(gpointer data, gpointer user_data)
     }
     g_mutex_unlock(&batch->lock);
 }
-
-void gpgpu_fast_init(GPGPUState *s)
+bool gpgpu_fast_init(GPGPUState *s)
 {
     g_autoptr(GError) error = NULL;
-
     s->fast_active_op = GPGPU_FAST_OP_NONE;
+    s->fast_scratch = NULL;
+    s->fast_scratch_floats = 0;
     gpgpu_fast_mapping_reset(s);
-    if (s->fast_threads < 2) {
-        return;
-    }
-    s->fast_threads = MIN(s->fast_threads, 32U);
+    s->fast_threads = 8;
     s->fast_pool = g_thread_pool_new(fast_pool_worker, NULL,
                                      s->fast_threads, TRUE, &error);
     if (!s->fast_pool) {
-        warn_report("gpgpu: cannot create fast-kernel pool: %s; "
-                    "falling back to one thread",
+        error_report("gpgpu: cannot create fixed 8-thread fast pool: %s",
                     error ? error->message : "unknown error");
-        s->fast_threads = 1;
+        return false;
     }
+    return true;
 }
-
 void gpgpu_fast_cleanup(GPGPUState *s)
 {
     if (s->fast_pool) {
         g_thread_pool_free(s->fast_pool, FALSE, TRUE);
         s->fast_pool = NULL;
     }
+    qemu_vfree(s->fast_scratch);
+    s->fast_scratch = NULL;
+    s->fast_scratch_floats = 0;
     gpgpu_fast_mapping_reset(s);
 }
 
+static float *fast_scratch_reserve(GPGPUState *s, uint64_t floats)
+{
+    float *scratch;
+
+    if (floats <= s->fast_scratch_floats) {
+        return s->fast_scratch;
+    }
+    if (floats > SIZE_MAX / sizeof(float)) {
+        return NULL;
+    }
+    scratch = qemu_try_memalign(64, (size_t)floats * sizeof(float));
+    if (!scratch) {
+        return NULL;
+    }
+    qemu_vfree(s->fast_scratch);
+    s->fast_scratch = scratch;
+    s->fast_scratch_floats = floats;
+    return scratch;
+}
 void gpgpu_fast_mapping_reset(GPGPUState *s)
 {
     s->perf.fast_mapping_invalidates += s->fast_mapping_entries;
@@ -90,13 +101,11 @@ void gpgpu_fast_mapping_reset(GPGPUState *s)
     s->fast_mapping_clock = 0;
     s->fast_mapping_entries = 0;
 }
-
 void gpgpu_fast_mapping_invalidate_context(GPGPUState *s,
                                            uint32_t context_id)
 {
     for (uint32_t index = 0; index < GPGPU_FAST_MAPPING_ENTRIES; index++) {
         GPGPUFastMapping *mapping = &s->fast_mappings[index];
-
         if (mapping->valid && mapping->context_id == context_id) {
             mapping->valid = false;
             s->fast_mapping_entries--;
@@ -104,7 +113,6 @@ void gpgpu_fast_mapping_invalidate_context(GPGPUState *s,
         }
     }
 }
-
 void gpgpu_fast_mapping_invalidate_range(GPGPUState *s,
                                          uint32_t context_id,
                                          uint32_t va_start,
@@ -113,11 +121,9 @@ void gpgpu_fast_mapping_invalidate_range(GPGPUState *s,
     uint64_t invalid_start = va_start;
     uint64_t invalid_end = invalid_start +
         (uint64_t)page_count * GPGPU_VM_PAGE_SIZE;
-
     for (uint32_t index = 0; index < GPGPU_FAST_MAPPING_ENTRIES; index++) {
         GPGPUFastMapping *mapping = &s->fast_mappings[index];
         uint64_t mapping_end;
-
         if (!mapping->valid || mapping->context_id != context_id) {
             continue;
         }
@@ -129,51 +135,39 @@ void gpgpu_fast_mapping_invalidate_range(GPGPUState *s,
         }
     }
 }
-
 static GPGPUFastOpPerf *fast_active_perf(GPGPUState *s)
 {
     return s->fast_active_op < GPGPU_FAST_OP_COUNT
          ? &s->perf.fast_ops[s->fast_active_op] : NULL;
 }
-
 /* Split independent output columns only.  Each column still accumulates the
  * inner dimension in its original order, so parallel execution does not
  * change the FP32 reduction order or the generated token stream. */
 static uint32_t fast_parallel_worker_target(uint32_t columns, uint64_t work)
 {
-    /* Keep small projections out of the pool.  The two higher tiers match
-     * the Qwen decode hotspots: GatedMLP is large enough for eight jobs and
-     * LM Head has enough independent columns to keep sixteen jobs useful. */
+    /* The pool width is an ABI-fixed eight workers.  Tiny projections stay
+     * synchronous because queueing eight jobs costs more than their work. */
     if (work < 262144 || columns < FAST_GEMV_MIN_COLUMNS_PER_JOB * 2) {
         return 1;
     }
-    if (work >= 32ULL * 1024 * 1024 && columns >= 4096) {
-        return 16;
-    }
-    if (work >= 4ULL * 1024 * 1024 && columns >= 2048) {
-        return 8;
-    }
-    return 4;
+    return 8;
 }
-
 static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
                                   uint64_t work, GPGPUFastRangeFn fn,
                                   void *opaque)
 {
-    enum { FAST_MAX_JOBS = 16 };
+    enum { FAST_MAX_JOBS = 8 };
     GPGPUFastJob jobs[FAST_MAX_JOBS];
     GPGPUFastBatch batch;
     uint32_t worker_target;
     uint32_t job_count;
     uint32_t chunk;
     int64_t wait_started_ns;
-
     worker_target = fast_parallel_worker_target(columns, work);
     if (!s->fast_pool || worker_target == 1) {
         fn(opaque, 0, columns);
         return;
     }
-
     job_count = MIN(s->fast_threads, worker_target);
     job_count = MIN(job_count,
                     DIV_ROUND_UP(columns, FAST_GEMV_MIN_COLUMNS_PER_JOB));
@@ -181,17 +175,14 @@ static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
     chunk = ROUND_UP(DIV_ROUND_UP(columns, job_count),
                      FAST_GEMV_TILE_COLUMNS);
     job_count = DIV_ROUND_UP(columns, chunk);
-
     g_mutex_init(&batch.lock);
     g_cond_init(&batch.done);
     batch.fn = fn;
     batch.opaque = opaque;
     batch.pending = job_count;
     wait_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
-
     for (uint32_t index = 0; index < job_count; index++) {
         g_autoptr(GError) error = NULL;
-
         jobs[index].batch = &batch;
         jobs[index].begin = index * chunk;
         jobs[index].end = MIN(columns, jobs[index].begin + chunk);
@@ -202,7 +193,6 @@ static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
             fast_pool_worker(&jobs[index], NULL);
         }
     }
-
     g_mutex_lock(&batch.lock);
     while (batch.pending) {
         g_cond_wait(&batch.done, &batch.lock);
@@ -217,6 +207,52 @@ static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
     g_mutex_clear(&batch.lock);
 }
 
+/* Submit a fixed set of logical workers as one pool batch.  Fused operators
+ * use this when every worker executes multiple dependent phases and performs
+ * its own column-range calculation. */
+static void fast_parallel_indexed(GPGPUState *s, uint32_t job_count,
+                                  GPGPUFastRangeFn fn, void *opaque)
+{
+    GPGPUFastJob jobs[8];
+    GPGPUFastBatch batch;
+    int64_t wait_started_ns;
+
+    if (!s->fast_pool || job_count <= 1) {
+        fn(opaque, 0, 1);
+        return;
+    }
+    g_mutex_init(&batch.lock);
+    g_cond_init(&batch.done);
+    batch.fn = fn;
+    batch.opaque = opaque;
+    batch.pending = job_count;
+    wait_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    for (uint32_t index = 0; index < job_count; index++) {
+        g_autoptr(GError) error = NULL;
+        jobs[index] = (GPGPUFastJob) {
+            .batch = &batch,
+            .begin = index,
+            .end = index + 1,
+        };
+        if (!g_thread_pool_push(s->fast_pool, &jobs[index], &error)) {
+            error_report("gpgpu: fixed Fast batch enqueue failed: %s",
+                         error ? error->message : "unknown error");
+            abort();
+        }
+    }
+    g_mutex_lock(&batch.lock);
+    while (batch.pending) {
+        g_cond_wait(&batch.done, &batch.lock);
+    }
+    g_mutex_unlock(&batch.lock);
+    GPGPUFastOpPerf *perf = fast_active_perf(s);
+    if (perf) {
+        perf->pool_wait_ns +=
+            qemu_clock_get_ns(QEMU_CLOCK_HOST) - wait_started_ns;
+    }
+    g_cond_clear(&batch.done);
+    g_mutex_clear(&batch.lock);
+}
 static inline float bits_to_float(uint32_t bits)
 {
     union {
@@ -225,7 +261,6 @@ static inline float bits_to_float(uint32_t bits)
     } converted = { .bits = bits };
     return converted.value;
 }
-
 static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
                       uint32_t access)
 {
@@ -236,7 +271,6 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
     GPGPUFastMapping *victim;
     void *host_pointer;
     int64_t check_started_ns;
-
     if (!bytes || offset > UINT32_MAX ||
         bytes > (1ULL << 32) - offset ||
         context_id >= GPGPU_VM_MAX_CONTEXTS) {
@@ -245,7 +279,6 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
     context = &s->vm_contexts[context_id];
     for (uint32_t index = 0; index < GPGPU_FAST_MAPPING_ENTRIES; index++) {
         GPGPUFastMapping *mapping = &s->fast_mappings[index];
-
         if (mapping->valid && mapping->context_id == context_id &&
             mapping->vm_generation == context->generation &&
             mapping->reset_generation == s->reset_generation &&
@@ -267,7 +300,6 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
             oldest_mapping = mapping;
         }
     }
-
     s->perf.fast_mapping_misses++;
     check_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
     host_pointer = gpgpu_vm_span(s, offset, bytes, access);
@@ -275,7 +307,6 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
     if (perf) {
         int64_t elapsed_ns =
             qemu_clock_get_ns(QEMU_CLOCK_HOST) - check_started_ns;
-
         /* A qtest translation can complete inside one host-clock tick.  The
          * operation still happened, so retain it as the smallest observable
          * duration instead of making an executed check indistinguishable
@@ -284,13 +315,11 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
     } else {
         int64_t elapsed_ns =
             qemu_clock_get_ns(QEMU_CLOCK_HOST) - check_started_ns;
-
         s->fast_pending_vm_check_ns += MAX(elapsed_ns, 1);
     }
     if (!host_pointer) {
         return NULL;
     }
-
     victim = free_mapping ? free_mapping : oldest_mapping;
     g_assert(victim);
     if (!victim->valid) {
@@ -309,14 +338,29 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
     };
     return host_pointer;
 }
-
 static float *fast_f32_map(GPGPUState *s, uint32_t offset, uint64_t count,
                            uint32_t access)
 {
     return count <= UINT64_MAX / sizeof(float)
          ? fast_map(s, offset, count * sizeof(float), access) : NULL;
 }
-
+static bool fast_resolve_position(GPGPUState *s, uint32_t inline_position,
+                                  uint32_t position_address,
+                                  uint32_t *position)
+{
+    const uint32_t *mapped;
+    if (!position_address) {
+        *position = inline_position;
+        return true;
+    }
+    mapped = fast_map(s, position_address, sizeof(*mapped),
+                      GPGPU_VM_ACCESS_READ);
+    if (!mapped) {
+        return false;
+    }
+    *position = *mapped;
+    return true;
+}
 /* Non-Qwen compatibility operators still consume system-context identity
  * offsets.  Their validation nevertheless goes through the mapping cache;
  * Qwen hot operators are progressively pointer-based below. */
@@ -325,14 +369,12 @@ static bool fast_range(GPGPUState *s, uint64_t offset, uint64_t bytes)
     return fast_map(s, offset, bytes,
                     GPGPU_VM_ACCESS_READ | GPGPU_VM_ACCESS_WRITE) != NULL;
 }
-
 static bool fast_f32_range(GPGPUState *s, uint32_t offset, uint64_t count)
 {
     return fast_f32_map(s, offset, count,
                         GPGPU_VM_ACCESS_READ |
                         GPGPU_VM_ACCESS_WRITE) != NULL;
 }
-
 static uint32_t fast_op_from_id(uint32_t id)
 {
     switch (id) {
@@ -345,18 +387,48 @@ static uint32_t fast_op_from_id(uint32_t id)
     case GPGPU_FAST_ATTN_DECODE:
         return GPGPU_FAST_OP_ATTENTION;
     case GPGPU_FAST_GATED_MLP:
+    case GPGPU_FAST_MLP_DOWN_RESIDUAL:
         return GPGPU_FAST_OP_GATED_MLP;
     case GPGPU_FAST_ARGMAX:
         return GPGPU_FAST_OP_ARGMAX;
+    case GPGPU_FAST_LM_HEAD_ARGMAX:
+        return GPGPU_FAST_OP_LM_HEAD;
     default:
         return GPGPU_FAST_OP_NONE;
     }
 }
-
+/* The original compatibility operators below still interpret their embedded
+ * tensor addresses as context-0 physical VRAM offsets.  Do not let a user
+ * context turn a valid GPUVA into an unchecked BAR2 host pointer.  All Qwen
+ * operators in this allow-list resolve every embedded address through
+ * fast_map(), so they are safe with context-tagged GPU virtual addresses and
+ * read-only imported BOs. */
+static bool fast_user_context_safe(uint32_t id)
+{
+    switch (id) {
+    case GPGPU_FAST_RMSNORM:
+    case GPGPU_FAST_GEMM:
+    case GPGPU_FAST_ROPE:
+    case GPGPU_FAST_EMBEDDING:
+    case GPGPU_FAST_ARGMAX:
+    case GPGPU_FAST_QKT_DECODE:
+    case GPGPU_FAST_SOFTMAX_DECODE:
+    case GPGPU_FAST_PV_DECODE:
+    case GPGPU_FAST_GEMM_BIAS:
+    case GPGPU_FAST_QKV_PROJ:
+    case GPGPU_FAST_ATTN_DECODE:
+    case GPGPU_FAST_KV_APPEND:
+    case GPGPU_FAST_GATED_MLP:
+    case GPGPU_FAST_LM_HEAD_ARGMAX:
+    case GPGPU_FAST_MLP_DOWN_RESIDUAL:
+        return true;
+    default:
+        return false;
+    }
+}
 static uint32_t fast_op_classify(uint32_t id, const uint32_t *args)
 {
     uint32_t op = fast_op_from_id(id);
-
     if (op != GPGPU_FAST_OP_NONE) {
         return op;
     }
@@ -377,14 +449,12 @@ static uint32_t fast_op_classify(uint32_t id, const uint32_t *args)
         return GPGPU_FAST_OP_NONE;
     }
 }
-
-static void fast_account_traffic(GPGPUState *s, uint32_t op,
+static void fast_account_traffic(GPGPUState *s, uint32_t op, uint32_t id,
                                  const uint32_t *args)
 {
     GPGPUFastOpPerf *perf;
     uint64_t weight_bytes = 0;
     uint64_t write_bytes = 0;
-
     if (op >= GPGPU_FAST_OP_COUNT) {
         return;
     }
@@ -398,7 +468,6 @@ static void fast_account_traffic(GPGPUState *s, uint32_t op,
         const GPGPUQKVArgs *qkv = (const GPGPUQKVArgs *)args;
         uint64_t output_columns =
             (uint64_t)qkv->q_columns + 2ULL * qkv->kv_columns;
-
         weight_bytes =
             ((uint64_t)qkv->inner_size * output_columns + output_columns) *
             sizeof(float);
@@ -414,7 +483,6 @@ static void fast_account_traffic(GPGPUState *s, uint32_t op,
         uint64_t q_heads = s->kernel.grid_dim[0];
         uint64_t live_scores = q_heads *
             ((uint64_t)attention->current_position + 1);
-
         /* QK writes scores once; softmax overwrites them twice; PV writes
          * one head_dimension vector per Q head. */
         write_bytes = (3ULL * live_scores +
@@ -424,16 +492,34 @@ static void fast_account_traffic(GPGPUState *s, uint32_t op,
     case GPGPU_FAST_OP_O_PROJ:
     case GPGPU_FAST_OP_DOWN_PROJ:
     case GPGPU_FAST_OP_LM_HEAD:
-        weight_bytes = (uint64_t)args[4] * args[5] * sizeof(float);
-        write_bytes = (uint64_t)args[3] * args[5] * sizeof(float);
+        if (id == GPGPU_FAST_LM_HEAD_ARGMAX) {
+            const GPGPULMHeadArgmaxArgs *fused =
+                (const GPGPULMHeadArgmaxArgs *)args;
+            weight_bytes = (uint64_t)fused->inner_size * fused->columns *
+                           sizeof(float);
+            write_bytes = sizeof(uint32_t);
+        } else {
+            weight_bytes = (uint64_t)args[4] * args[5] * sizeof(float);
+            write_bytes = (uint64_t)args[3] * args[5] * sizeof(float);
+        }
         break;
     case GPGPU_FAST_OP_GATED_MLP: {
-        const GPGPUGatedMLPArgs *mlp =
-            (const GPGPUGatedMLPArgs *)args;
-
-        weight_bytes = 2ULL * mlp->inner_size * mlp->columns *
-                       sizeof(float);
-        write_bytes = (uint64_t)mlp->rows * mlp->columns * sizeof(float);
+        if (id == GPGPU_FAST_MLP_DOWN_RESIDUAL) {
+            const GPGPUMLPDownResidualArgs *fused =
+                (const GPGPUMLPDownResidualArgs *)args;
+            weight_bytes = (2ULL * fused->inner_size *
+                            fused->intermediate_size +
+                            (uint64_t)fused->intermediate_size *
+                            fused->output_size) * sizeof(float);
+            write_bytes = (uint64_t)fused->output_size * sizeof(float);
+        } else {
+            const GPGPUGatedMLPArgs *mlp =
+                (const GPGPUGatedMLPArgs *)args;
+            weight_bytes = 2ULL * mlp->inner_size * mlp->columns *
+                           sizeof(float);
+            write_bytes = (uint64_t)mlp->rows * mlp->columns *
+                          sizeof(float);
+        }
         break;
     }
     case GPGPU_FAST_OP_ARGMAX:
@@ -445,7 +531,6 @@ static void fast_account_traffic(GPGPUState *s, uint32_t op,
     perf->weight_read_bytes += weight_bytes;
     perf->intermediate_write_bytes += write_bytes;
 }
-
 static int fast_error(GPGPUState *s, uint32_t id)
 {
     qemu_log_mask(LOG_GUEST_ERROR,
@@ -454,7 +539,6 @@ static int fast_error(GPGPUState *s, uint32_t id)
     s->error_status |= GPGPU_ERR_INVALID_CMD;
     return -1;
 }
-
 static int fast_rmsnorm(GPGPUState *s, const uint32_t *args)
 {
     uint32_t input_offset = args[0];
@@ -466,7 +550,6 @@ static int fast_rmsnorm(GPGPUState *s, const uint32_t *args)
     const float *input;
     float *output;
     const float *weight;
-
     if (!dimension ||
         !(input = fast_f32_map(s, input_offset, dimension,
                                GPGPU_VM_ACCESS_READ)) ||
@@ -476,9 +559,7 @@ static int fast_rmsnorm(GPGPUState *s, const uint32_t *args)
                                 GPGPU_VM_ACCESS_READ))) {
         return -1;
     }
-
     float sum = 0.0f;
-
     for (uint32_t index = 0; index < dimension; index++) {
         sum += input[index] * input[index];
     }
@@ -488,7 +569,6 @@ static int fast_rmsnorm(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 typedef struct GPGPUFastGemmWork {
     const float *a_row;
     const float *b;
@@ -498,18 +578,15 @@ typedef struct GPGPUFastGemmWork {
     uint32_t columns;
     bool aligned_64;
 } GPGPUFastGemmWork;
-
 static bool fast_host_ranges_overlap(const void *first, uint64_t first_bytes,
                                      const void *second,
                                      uint64_t second_bytes)
 {
     uintptr_t first_start = (uintptr_t)first;
     uintptr_t second_start = (uintptr_t)second;
-
     return first_start < second_start + second_bytes &&
            second_start < first_start + first_bytes;
 }
-
 static void fast_gemv_tile_scalar(const float *restrict a_row,
                                   const float *restrict b,
                                   float *restrict c_row,
@@ -519,16 +596,13 @@ static void fast_gemv_tile_scalar(const float *restrict a_row,
 {
     _Alignas(64) float accumulators[FAST_GEMV_TILE_COLUMNS] = { 0 };
     uint32_t count = end - begin;
-
     for (uint32_t inner = 0; inner < inner_size; inner++) {
         float value = a_row[inner];
         const float *weight = b + (uint64_t)inner * columns + begin;
-
         for (uint32_t tile = 0; tile < count;
              tile += FAST_GEMV_TILE_COLUMNS) {
             uint32_t tile_end = MIN(count,
                                     tile + FAST_GEMV_TILE_COLUMNS);
-
             for (uint32_t lane = tile; lane < tile_end; lane++) {
                 accumulators[lane] += value * weight[lane];
             }
@@ -536,177 +610,121 @@ static void fast_gemv_tile_scalar(const float *restrict a_row,
     }
     for (uint32_t lane = 0; lane < count; lane++) {
         float value = accumulators[lane];
-
         c_row[begin + lane] = bias ? value + bias[begin + lane] : value;
     }
 }
-
-static void fast_gemv_block_scalar(const float *restrict a_row,
-                                   const float *restrict b,
-                                   float *restrict c_row,
-                                   const float *restrict bias,
-                                   uint32_t inner_size, uint32_t columns,
-                                   uint32_t begin, uint32_t end)
-{
-    _Alignas(64) float accumulators[FAST_GEMV_BLOCK_COLUMNS] = { 0 };
-    uint32_t count = end - begin;
-
-    for (uint32_t inner = 0; inner < inner_size; inner++) {
-        float value = a_row[inner];
-        const float *weight = b + (uint64_t)inner * columns + begin;
-
-        for (uint32_t lane = 0; lane < count; lane++) {
-            accumulators[lane] += value * weight[lane];
-        }
-    }
-    for (uint32_t lane = 0; lane < count; lane++) {
-        float value = accumulators[lane];
-
-        c_row[begin + lane] = bias ? value + bias[begin + lane] : value;
-    }
-}
-
 #if GPGPU_FAST_X86_AVX2
 static gsize fast_avx2_state;
-
 static bool fast_host_has_avx2(void)
 {
     if (g_once_init_enter(&fast_avx2_state)) {
         gsize result;
-
         __builtin_cpu_init();
         result = __builtin_cpu_supports("avx2") ? 2 : 1;
         g_once_init_leave(&fast_avx2_state, result);
     }
     return fast_avx2_state == 2;
 }
-
-/* Deliberately use separate multiply and add instructions.  The project is
- * built with -ffp-contract=off, and avoiding _mm256_fmadd_ps keeps the same
- * one-rounding-per-multiply plus one-rounding-per-add contract as the old
- * scalar inner loop while still processing eight adjacent outputs at once. */
+/* Keep 64 output accumulators in eight YMM registers for one K block.  K is
+ * blocked rather than traversed once per output tile: this retains the
+ * row-major weight locality of the old 4096-column loop while reducing the
+ * accumulator load/store frequency from once per inner element to once per
+ * 128 inner elements.  Reloading an FP32 partial sum between K blocks does not
+ * alter the per-output addition order. */
 __attribute__((target("avx2")))
-static void fast_gemv_block_avx2(const float *restrict a_row,
-                                 const float *restrict b,
-                                 float *restrict c_row,
-                                 const float *restrict bias,
-                                 uint32_t inner_size, uint32_t columns,
-                                 uint32_t begin, uint32_t end,
-                                 bool aligned_64)
+static void fast_gemv_tile_avx2_64_kblock(
+    const float *restrict a_row, const float *restrict b,
+    float *restrict c_row, uint32_t columns, uint32_t begin,
+    uint32_t k_begin, uint32_t k_end, bool aligned_64)
 {
-    _Alignas(64) float accumulators[FAST_GEMV_BLOCK_COLUMNS] = { 0 };
-    uint32_t count = end - begin;
-    uint32_t vectors = count / 8;
-    uint32_t vector_columns = vectors * 8;
+    __m256 acc0;
+    __m256 acc1;
+    __m256 acc2;
+    __m256 acc3;
+    __m256 acc4;
+    __m256 acc5;
+    __m256 acc6;
+    __m256 acc7;
+    float *partial = c_row + begin;
 
-    for (uint32_t inner = 0; inner < inner_size; inner++) {
+    if (k_begin == 0) {
+        acc0 = acc1 = acc2 = acc3 = _mm256_setzero_ps();
+        acc4 = acc5 = acc6 = acc7 = _mm256_setzero_ps();
+    } else if (aligned_64) {
+        acc0 = _mm256_load_ps(partial);
+        acc1 = _mm256_load_ps(partial + 8);
+        acc2 = _mm256_load_ps(partial + 16);
+        acc3 = _mm256_load_ps(partial + 24);
+        acc4 = _mm256_load_ps(partial + 32);
+        acc5 = _mm256_load_ps(partial + 40);
+        acc6 = _mm256_load_ps(partial + 48);
+        acc7 = _mm256_load_ps(partial + 56);
+    } else {
+        acc0 = _mm256_loadu_ps(partial);
+        acc1 = _mm256_loadu_ps(partial + 8);
+        acc2 = _mm256_loadu_ps(partial + 16);
+        acc3 = _mm256_loadu_ps(partial + 24);
+        acc4 = _mm256_loadu_ps(partial + 32);
+        acc5 = _mm256_loadu_ps(partial + 40);
+        acc6 = _mm256_loadu_ps(partial + 48);
+        acc7 = _mm256_loadu_ps(partial + 56);
+    }
+    for (uint32_t inner = k_begin; inner < k_end; inner++) {
         __m256 input = _mm256_set1_ps(a_row[inner]);
         const float *weight = b + (uint64_t)inner * columns + begin;
-
-        for (uint32_t tile = 0; tile < vector_columns;
-             tile += FAST_GEMV_TILE_COLUMNS) {
-            uint32_t tile_end = MIN(vector_columns,
-                                    tile + FAST_GEMV_TILE_COLUMNS);
-
-            for (uint32_t lane = tile; lane < tile_end; lane += 8) {
-                float *accumulator = accumulators + lane;
-                const float *source = weight + lane;
-                __m256 previous = _mm256_load_ps(accumulator);
-                __m256 values = aligned_64 ? _mm256_load_ps(source)
-                                           : _mm256_loadu_ps(source);
-
-                _mm256_store_ps(accumulator, _mm256_add_ps(
-                    previous, _mm256_mul_ps(input, values)));
-            }
-        }
-        for (uint32_t lane = vector_columns; lane < count; lane++) {
-            accumulators[lane] += a_row[inner] * weight[lane];
-        }
+#define FAST_ACCUMULATE(slot, offset) \
+        slot = _mm256_add_ps(slot, _mm256_mul_ps( \
+            input, aligned_64 ? _mm256_load_ps(weight + offset) \
+                              : _mm256_loadu_ps(weight + offset)))
+        FAST_ACCUMULATE(acc0, 0);
+        FAST_ACCUMULATE(acc1, 8);
+        FAST_ACCUMULATE(acc2, 16);
+        FAST_ACCUMULATE(acc3, 24);
+        FAST_ACCUMULATE(acc4, 32);
+        FAST_ACCUMULATE(acc5, 40);
+        FAST_ACCUMULATE(acc6, 48);
+        FAST_ACCUMULATE(acc7, 56);
+#undef FAST_ACCUMULATE
     }
-    for (uint32_t vector = 0; vector < vectors; vector++) {
-        float *destination = c_row + begin + vector * 8;
-        __m256 value = _mm256_load_ps(accumulators + vector * 8);
+    if (aligned_64) {
+        _mm256_store_ps(partial, acc0);
+        _mm256_store_ps(partial + 8, acc1);
+        _mm256_store_ps(partial + 16, acc2);
+        _mm256_store_ps(partial + 24, acc3);
+        _mm256_store_ps(partial + 32, acc4);
+        _mm256_store_ps(partial + 40, acc5);
+        _mm256_store_ps(partial + 48, acc6);
+        _mm256_store_ps(partial + 56, acc7);
+    } else {
+        _mm256_storeu_ps(partial, acc0);
+        _mm256_storeu_ps(partial + 8, acc1);
+        _mm256_storeu_ps(partial + 16, acc2);
+        _mm256_storeu_ps(partial + 24, acc3);
+        _mm256_storeu_ps(partial + 32, acc4);
+        _mm256_storeu_ps(partial + 40, acc5);
+        _mm256_storeu_ps(partial + 48, acc6);
+        _mm256_storeu_ps(partial + 56, acc7);
+    }
+}
 
-        if (bias) {
-            const float *source = bias + begin + vector * 8;
-            __m256 bias_value = aligned_64 ? _mm256_load_ps(source)
-                                           : _mm256_loadu_ps(source);
-
-            value = _mm256_add_ps(value, bias_value);
-        }
+__attribute__((target("avx2")))
+static void fast_gemv_add_bias_avx2(float *restrict output,
+                                    const float *restrict bias,
+                                    uint32_t begin, uint32_t end,
+                                    bool aligned_64)
+{
+    for (uint32_t column = begin; column < end; column += 8) {
+        __m256 value = aligned_64 ? _mm256_load_ps(output + column)
+                                  : _mm256_loadu_ps(output + column);
+        __m256 addend = aligned_64 ? _mm256_load_ps(bias + column)
+                                   : _mm256_loadu_ps(bias + column);
         if (aligned_64) {
-            _mm256_store_ps(destination, value);
+            _mm256_store_ps(output + column, _mm256_add_ps(value, addend));
         } else {
-            _mm256_storeu_ps(destination, value);
+            _mm256_storeu_ps(output + column, _mm256_add_ps(value, addend));
         }
     }
-    for (uint32_t lane = vector_columns; lane < count; lane++) {
-        float value = accumulators[lane];
-
-        c_row[begin + lane] = bias ? value + bias[begin + lane] : value;
-    }
 }
-
-__attribute__((target("avx2")))
-static void fast_gemv_tile_avx2_64(const float *restrict a_row,
-                                   const float *restrict b,
-                                   float *restrict c_row,
-                                   const float *restrict bias,
-                                   uint32_t inner_size, uint32_t columns,
-                                   uint32_t begin)
-{
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps();
-    __m256 acc3 = _mm256_setzero_ps();
-    __m256 acc4 = _mm256_setzero_ps();
-    __m256 acc5 = _mm256_setzero_ps();
-    __m256 acc6 = _mm256_setzero_ps();
-    __m256 acc7 = _mm256_setzero_ps();
-
-    for (uint32_t inner = 0; inner < inner_size; inner++) {
-        __m256 input = _mm256_set1_ps(a_row[inner]);
-        const float *weight = b + (uint64_t)inner * columns + begin;
-
-        acc0 = _mm256_add_ps(acc0,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight)));
-        acc1 = _mm256_add_ps(acc1,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 8)));
-        acc2 = _mm256_add_ps(acc2,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 16)));
-        acc3 = _mm256_add_ps(acc3,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 24)));
-        acc4 = _mm256_add_ps(acc4,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 32)));
-        acc5 = _mm256_add_ps(acc5,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 40)));
-        acc6 = _mm256_add_ps(acc6,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 48)));
-        acc7 = _mm256_add_ps(acc7,
-                             _mm256_mul_ps(input, _mm256_load_ps(weight + 56)));
-    }
-    if (bias) {
-        const float *bias_tile = bias + begin;
-
-        acc0 = _mm256_add_ps(acc0, _mm256_load_ps(bias_tile));
-        acc1 = _mm256_add_ps(acc1, _mm256_load_ps(bias_tile + 8));
-        acc2 = _mm256_add_ps(acc2, _mm256_load_ps(bias_tile + 16));
-        acc3 = _mm256_add_ps(acc3, _mm256_load_ps(bias_tile + 24));
-        acc4 = _mm256_add_ps(acc4, _mm256_load_ps(bias_tile + 32));
-        acc5 = _mm256_add_ps(acc5, _mm256_load_ps(bias_tile + 40));
-        acc6 = _mm256_add_ps(acc6, _mm256_load_ps(bias_tile + 48));
-        acc7 = _mm256_add_ps(acc7, _mm256_load_ps(bias_tile + 56));
-    }
-    _mm256_store_ps(c_row + begin, acc0);
-    _mm256_store_ps(c_row + begin + 8, acc1);
-    _mm256_store_ps(c_row + begin + 16, acc2);
-    _mm256_store_ps(c_row + begin + 24, acc3);
-    _mm256_store_ps(c_row + begin + 32, acc4);
-    _mm256_store_ps(c_row + begin + 40, acc5);
-    _mm256_store_ps(c_row + begin + 48, acc6);
-    _mm256_store_ps(c_row + begin + 56, acc7);
-}
-
 __attribute__((target("avx2")))
 static void fast_gemv_tile_avx2(const float *restrict a_row,
                                 const float *restrict b,
@@ -721,19 +739,16 @@ static void fast_gemv_tile_avx2(const float *restrict a_row,
     uint32_t count = end - begin;
     uint32_t vectors = count / 8;
     uint32_t vector_columns = vectors * 8;
-
     for (uint32_t vector = 0; vector < vectors; vector++) {
         accumulators[vector] = _mm256_setzero_ps();
     }
     for (uint32_t inner = 0; inner < inner_size; inner++) {
         __m256 input = _mm256_set1_ps(a_row[inner]);
         const float *weight = b + (uint64_t)inner * columns + begin;
-
         for (uint32_t vector = 0; vector < vectors; vector++) {
             const float *source = weight + vector * 8;
             __m256 values = aligned_64 ? _mm256_load_ps(source)
                                        : _mm256_loadu_ps(source);
-
             accumulators[vector] = _mm256_add_ps(
                 accumulators[vector], _mm256_mul_ps(input, values));
         }
@@ -744,12 +759,10 @@ static void fast_gemv_tile_avx2(const float *restrict a_row,
     for (uint32_t vector = 0; vector < vectors; vector++) {
         float *destination = c_row + begin + vector * 8;
         __m256 value = accumulators[vector];
-
         if (bias) {
             const float *source = bias + begin + vector * 8;
             __m256 bias_value = aligned_64 ? _mm256_load_ps(source)
                                            : _mm256_loadu_ps(source);
-
             value = _mm256_add_ps(value, bias_value);
         }
         if (aligned_64) {
@@ -760,7 +773,6 @@ static void fast_gemv_tile_avx2(const float *restrict a_row,
     }
     for (uint32_t lane = vector_columns; lane < count; lane++) {
         float value = tail[lane - vector_columns];
-
         c_row[begin + lane] = bias ? value + bias[begin + lane] : value;
     }
 }
@@ -770,52 +782,47 @@ static bool fast_host_has_avx2(void)
     return false;
 }
 #endif
-
 static void fast_gemm_columns(void *opaque, uint32_t begin, uint32_t end)
 {
     GPGPUFastGemmWork *work = opaque;
-
-    for (uint32_t block_begin = begin; block_begin < end;
-         block_begin += FAST_GEMV_BLOCK_COLUMNS) {
-        uint32_t block_end = MIN(end,
-                                 block_begin + FAST_GEMV_BLOCK_COLUMNS);
-        uint32_t block_columns = block_end - block_begin;
-
 #if GPGPU_FAST_X86_AVX2
-        if (fast_host_has_avx2() && block_columns >= 8) {
-            if (block_columns > FAST_GEMV_TILE_COLUMNS) {
-                fast_gemv_block_avx2(
-                    work->a_row, work->b, work->c_row, work->bias,
-                    work->inner_size, work->columns, block_begin, block_end,
-                    work->aligned_64);
-                continue;
+    if (fast_host_has_avx2()) {
+        uint32_t full_end = begin +
+            ((end - begin) / FAST_GEMV_TILE_COLUMNS) *
+            FAST_GEMV_TILE_COLUMNS;
+
+        for (uint32_t k_begin = 0; k_begin < work->inner_size;
+             k_begin += FAST_GEMV_K_BLOCK) {
+            uint32_t k_end = MIN(work->inner_size,
+                                 k_begin + FAST_GEMV_K_BLOCK);
+            for (uint32_t tile = begin; tile < full_end;
+                 tile += FAST_GEMV_TILE_COLUMNS) {
+                fast_gemv_tile_avx2_64_kblock(
+                    work->a_row, work->b, work->c_row, work->columns,
+                    tile, k_begin, k_end, work->aligned_64);
             }
-            if (work->aligned_64 &&
-                block_columns == FAST_GEMV_TILE_COLUMNS) {
-                fast_gemv_tile_avx2_64(
-                    work->a_row, work->b, work->c_row, work->bias,
-                    work->inner_size, work->columns, block_begin);
-                continue;
-            }
-            fast_gemv_tile_avx2(work->a_row, work->b, work->c_row,
-                                 work->bias, work->inner_size,
-                                 work->columns, block_begin, block_end,
-                                 work->aligned_64);
-            continue;
         }
+        if (work->bias && full_end > begin) {
+            fast_gemv_add_bias_avx2(work->c_row, work->bias,
+                                    begin, full_end, work->aligned_64);
+        }
+        if (full_end < end) {
+            fast_gemv_tile_avx2(
+                work->a_row, work->b, work->c_row, work->bias,
+                work->inner_size, work->columns, full_end, end,
+                work->aligned_64);
+        }
+        return;
+    }
 #endif
-        if (block_columns > FAST_GEMV_TILE_COLUMNS) {
-            fast_gemv_block_scalar(
-                work->a_row, work->b, work->c_row, work->bias,
-                work->inner_size, work->columns, block_begin, block_end);
-        } else {
-            fast_gemv_tile_scalar(
-                work->a_row, work->b, work->c_row, work->bias,
-                work->inner_size, work->columns, block_begin, block_end);
-        }
+    for (uint32_t tile_begin = begin; tile_begin < end;
+         tile_begin += FAST_GEMV_TILE_COLUMNS) {
+        uint32_t tile_end = MIN(end, tile_begin + FAST_GEMV_TILE_COLUMNS);
+        fast_gemv_tile_scalar(work->a_row, work->b, work->c_row,
+                              work->bias, work->inner_size, work->columns,
+                              tile_begin, tile_end);
     }
 }
-
 static int fast_gemm_impl(GPGPUState *s, const uint32_t *args,
                           bool add_bias)
 {
@@ -837,7 +844,6 @@ static int fast_gemm_impl(GPGPUState *s, const uint32_t *args,
     uint64_t b_bytes = b_count * sizeof(float);
     uint64_t c_bytes = c_count * sizeof(float);
     uint64_t bias_bytes = (uint64_t)columns * sizeof(float);
-
     if (!rows || !inner_size || !columns ||
         !(a = fast_f32_map(s, a_offset, a_count,
                            GPGPU_VM_ACCESS_READ)) ||
@@ -850,7 +856,6 @@ static int fast_gemm_impl(GPGPUState *s, const uint32_t *args,
                                GPGPU_VM_ACCESS_READ)))) {
         return -1;
     }
-
     /* The tiled helpers expose a restrict contract to the compiler.  Reject
      * overlapping tensors instead of entering C undefined behaviour or
      * overwriting weights that a later output tile still needs. */
@@ -862,7 +867,6 @@ static int fast_gemm_impl(GPGPUState *s, const uint32_t *args,
                   fast_host_ranges_overlap(c, c_bytes, bias, bias_bytes)))) {
         return -1;
     }
-
     for (uint32_t row = 0; row < rows; row++) {
         GPGPUFastGemmWork work = {
             .a_row = a + (uint64_t)row * inner_size,
@@ -884,42 +888,107 @@ static int fast_gemm_impl(GPGPUState *s, const uint32_t *args,
     }
     return 0;
 }
-
 static int fast_gemm(GPGPUState *s, const uint32_t *args)
 {
     return fast_gemm_impl(s, args, false);
 }
-
 static int fast_gemm_bias(GPGPUState *s, const uint32_t *args)
 {
     return fast_gemm_impl(s, args, true);
+}
+typedef struct GPGPUFastQKVWork {
+    GPGPUFastGemmWork projection[3];
+    uint32_t q_columns;
+    uint32_t kv_columns;
+} GPGPUFastQKVWork;
+
+static void fast_qkv_columns(void *opaque, uint32_t begin, uint32_t end)
+{
+    GPGPUFastQKVWork *work = opaque;
+    uint32_t boundaries[4] = {
+        0,
+        work->q_columns,
+        work->q_columns + work->kv_columns,
+        work->q_columns + 2U * work->kv_columns,
+    };
+
+    for (uint32_t projection = 0; projection < 3; projection++) {
+        uint32_t part_begin = MAX(begin, boundaries[projection]);
+        uint32_t part_end = MIN(end, boundaries[projection + 1]);
+
+        if (part_begin < part_end) {
+            fast_gemm_columns(&work->projection[projection],
+                              part_begin - boundaries[projection],
+                              part_end - boundaries[projection]);
+        }
+    }
 }
 
 static int fast_qkv_projection(GPGPUState *s, const uint32_t *raw_args)
 {
     const GPGPUQKVArgs *args = (const GPGPUQKVArgs *)raw_args;
-    uint32_t q_args[8] = {
-        args->input, args->q_weight, args->q_output, 1,
-        args->inner_size, args->q_columns, args->q_bias, 0,
+    const float *input;
+    const float *weight[3];
+    const float *bias[3];
+    float *output[3];
+    uint32_t columns[3] = {
+        args->q_columns, args->kv_columns, args->kv_columns,
     };
-    uint32_t k_args[8] = {
-        args->input, args->k_weight, args->k_output, 1,
-        args->inner_size, args->kv_columns, args->k_bias, 0,
+    uint32_t weight_address[3] = {
+        args->q_weight, args->k_weight, args->v_weight,
     };
-    uint32_t v_args[8] = {
-        args->input, args->v_weight, args->v_output, 1,
-        args->inner_size, args->kv_columns, args->v_bias, 0,
+    uint32_t bias_address[3] = {
+        args->q_bias, args->k_bias, args->v_bias,
+    };
+    uint32_t output_address[3] = {
+        args->q_output, args->k_output, args->v_output,
+    };
+    GPGPUFastQKVWork work = {
+        .q_columns = args->q_columns,
+        .kv_columns = args->kv_columns,
     };
 
     if (!args->inner_size || !args->q_columns || !args->kv_columns ||
-        fast_gemm_impl(s, q_args, true) < 0 ||
-        fast_gemm_impl(s, k_args, true) < 0 ||
-        fast_gemm_impl(s, v_args, true) < 0) {
+        !(input = fast_f32_map(s, args->input, args->inner_size,
+                               GPGPU_VM_ACCESS_READ))) {
         return -1;
     }
+    for (uint32_t projection = 0; projection < 3; projection++) {
+        weight[projection] = fast_f32_map(
+            s, weight_address[projection],
+            (uint64_t)args->inner_size * columns[projection],
+            GPGPU_VM_ACCESS_READ);
+        bias[projection] = fast_f32_map(
+            s, bias_address[projection], columns[projection],
+            GPGPU_VM_ACCESS_READ);
+        output[projection] = fast_f32_map(
+            s, output_address[projection], columns[projection],
+            GPGPU_VM_ACCESS_WRITE);
+        if (!weight[projection] || !bias[projection] ||
+            !output[projection]) {
+            return -1;
+        }
+        work.projection[projection] = (GPGPUFastGemmWork) {
+            .a_row = input,
+            .b = weight[projection],
+            .c_row = output[projection],
+            .bias = bias[projection],
+            .inner_size = args->inner_size,
+            .columns = columns[projection],
+            .aligned_64 =
+                QEMU_IS_ALIGNED((uintptr_t)weight[projection], 64) &&
+                QEMU_IS_ALIGNED((uintptr_t)bias[projection], 64) &&
+                QEMU_IS_ALIGNED((uintptr_t)output[projection], 64) &&
+                QEMU_IS_ALIGNED((uint64_t)columns[projection] *
+                                sizeof(float), 64),
+        };
+    }
+    uint32_t total_columns = args->q_columns + 2U * args->kv_columns;
+    fast_parallel_columns(s, total_columns,
+                          (uint64_t)args->inner_size * total_columns,
+                          fast_qkv_columns, &work);
     return 0;
 }
-
 static int fast_broadcast_add(GPGPUState *s, const uint32_t *args)
 {
     uint32_t x_offset = args[0];
@@ -928,13 +997,11 @@ static int fast_broadcast_add(GPGPUState *s, const uint32_t *args)
     uint32_t rows = args[3];
     uint32_t columns = args[4];
     uint64_t count = (uint64_t)rows * columns;
-
     if (!rows || !columns || !fast_f32_range(s, x_offset, count) ||
         !fast_f32_range(s, output_offset, count) ||
         !fast_f32_range(s, bias_offset, columns)) {
         return -1;
     }
-
     float *x = (float *)(s->vram_ptr + x_offset);
     float *output = (float *)(s->vram_ptr + output_offset);
     float *bias = (float *)(s->vram_ptr + bias_offset);
@@ -943,18 +1010,15 @@ static int fast_broadcast_add(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_silu(GPGPUState *s, const uint32_t *args)
 {
     uint32_t input_offset = args[0];
     uint32_t output_offset = args[1];
     uint32_t count = args[2];
-
     if (!count || !fast_f32_range(s, input_offset, count) ||
         !fast_f32_range(s, output_offset, count)) {
         return -1;
     }
-
     float *input = (float *)(s->vram_ptr + input_offset);
     float *output = (float *)(s->vram_ptr + output_offset);
     for (uint32_t index = 0; index < count; index++) {
@@ -963,20 +1027,17 @@ static int fast_silu(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_vmul(GPGPUState *s, const uint32_t *args)
 {
     uint32_t a_offset = args[0];
     uint32_t b_offset = args[1];
     uint32_t c_offset = args[2];
     uint32_t count = args[3];
-
     if (!count || !fast_f32_range(s, a_offset, count) ||
         !fast_f32_range(s, b_offset, count) ||
         !fast_f32_range(s, c_offset, count)) {
         return -1;
     }
-
     float *a = (float *)(s->vram_ptr + a_offset);
     float *b = (float *)(s->vram_ptr + b_offset);
     float *c = (float *)(s->vram_ptr + c_offset);
@@ -985,20 +1046,17 @@ static int fast_vmul(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_swiglu(GPGPUState *s, const uint32_t *args)
 {
     uint32_t gate_offset = args[0];
     uint32_t up_offset = args[1];
     uint32_t output_offset = args[2];
     uint32_t count = args[3];
-
     if (!count || !fast_f32_range(s, gate_offset, count) ||
         !fast_f32_range(s, up_offset, count) ||
         !fast_f32_range(s, output_offset, count)) {
         return -1;
     }
-
     const float *gate = (const float *)(s->vram_ptr + gate_offset);
     const float *up = (const float *)(s->vram_ptr + up_offset);
     float *output = (float *)(s->vram_ptr + output_offset);
@@ -1009,7 +1067,6 @@ static int fast_swiglu(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 /* Fuses gate projection, up projection and SwiGLU while preserving the
  * accumulation order of the three original operators.  Gate/up temporaries
  * live in host scratch memory, so only the final tensor is written to VRAM. */
@@ -1022,7 +1079,6 @@ typedef struct GPGPUFastGatedMLPWork {
     uint32_t columns;
     bool aligned_64;
 } GPGPUFastGatedMLPWork;
-
 static void fast_gated_mlp_tile_scalar(
     const float *restrict input, const float *restrict gate_weight,
     const float *restrict up_weight, float *restrict output,
@@ -1031,19 +1087,16 @@ static void fast_gated_mlp_tile_scalar(
     _Alignas(64) float gate[FAST_GEMV_TILE_COLUMNS] = { 0 };
     _Alignas(64) float up[FAST_GEMV_TILE_COLUMNS] = { 0 };
     uint32_t count = end - begin;
-
     for (uint32_t inner = 0; inner < inner_size; inner++) {
         float value = input[inner];
         const float *gate_row = gate_weight +
                                 (uint64_t)inner * columns + begin;
         const float *up_row = up_weight +
                               (uint64_t)inner * columns + begin;
-
         for (uint32_t tile = 0; tile < count;
              tile += FAST_GATED_MLP_TILE_COLUMNS) {
             uint32_t tile_end = MIN(
                 count, tile + FAST_GATED_MLP_TILE_COLUMNS);
-
             for (uint32_t lane = tile; lane < tile_end; lane++) {
                 gate[lane] += value * gate_row[lane];
                 up[lane] += value * up_row[lane];
@@ -1053,11 +1106,9 @@ static void fast_gated_mlp_tile_scalar(
     for (uint32_t lane = 0; lane < count; lane++) {
         float value = gate[lane];
         float activated = value / (1.0f + expf(-value));
-
         output[begin + lane] = activated * up[lane];
     }
 }
-
 static void fast_gated_mlp_block_scalar(
     const float *restrict input, const float *restrict gate_weight,
     const float *restrict up_weight, float *restrict output,
@@ -1066,14 +1117,12 @@ static void fast_gated_mlp_block_scalar(
     _Alignas(64) float gate[FAST_GATED_MLP_BLOCK_COLUMNS] = { 0 };
     _Alignas(64) float up[FAST_GATED_MLP_BLOCK_COLUMNS] = { 0 };
     uint32_t count = end - begin;
-
     for (uint32_t inner = 0; inner < inner_size; inner++) {
         float value = input[inner];
         const float *gate_row = gate_weight +
                                 (uint64_t)inner * columns + begin;
         const float *up_row = up_weight +
                               (uint64_t)inner * columns + begin;
-
         for (uint32_t lane = 0; lane < count; lane++) {
             gate[lane] += value * gate_row[lane];
             up[lane] += value * up_row[lane];
@@ -1081,11 +1130,9 @@ static void fast_gated_mlp_block_scalar(
     }
     for (uint32_t lane = 0; lane < count; lane++) {
         float activated = gate[lane] / (1.0f + expf(-gate[lane]));
-
         output[begin + lane] = activated * up[lane];
     }
 }
-
 #if GPGPU_FAST_X86_AVX2
 __attribute__((target("avx2")))
 static void fast_gated_mlp_block_avx2(
@@ -1099,39 +1146,25 @@ static void fast_gated_mlp_block_avx2(
     uint32_t count = end - begin;
     uint32_t vectors = count / 8;
     uint32_t vector_columns = vectors * 8;
-
     for (uint32_t inner = 0; inner < inner_size; inner++) {
         __m256 input_vector = _mm256_set1_ps(input[inner]);
         const float *gate_row = gate_weight +
                                 (uint64_t)inner * columns + begin;
         const float *up_row = up_weight +
                               (uint64_t)inner * columns + begin;
-
-        for (uint32_t tile = 0; tile < vector_columns;
-             tile += FAST_GATED_MLP_TILE_COLUMNS) {
-            uint32_t tile_end = MIN(
-                vector_columns, tile + FAST_GATED_MLP_TILE_COLUMNS);
-
-            for (uint32_t lane = tile; lane < tile_end; lane += 8) {
-                float *gate_accumulator = gate + lane;
-                float *up_accumulator = up + lane;
-                const float *gate_source = gate_row + lane;
-                const float *up_source = up_row + lane;
-                __m256 gate_value = _mm256_load_ps(gate_accumulator);
-                __m256 up_value = _mm256_load_ps(up_accumulator);
-                __m256 gate_weights = aligned_64
-                    ? _mm256_load_ps(gate_source)
-                    : _mm256_loadu_ps(gate_source);
-                __m256 up_weights = aligned_64
-                    ? _mm256_load_ps(up_source)
-                    : _mm256_loadu_ps(up_source);
-
-                _mm256_store_ps(gate_accumulator, _mm256_add_ps(
-                    gate_value, _mm256_mul_ps(
-                        input_vector, gate_weights)));
-                _mm256_store_ps(up_accumulator, _mm256_add_ps(
-                    up_value, _mm256_mul_ps(input_vector, up_weights)));
-            }
+        for (uint32_t lane = 0; lane < vector_columns; lane += 8) {
+            __m256 gate_value = _mm256_load_ps(gate + lane);
+            __m256 up_value = _mm256_load_ps(up + lane);
+            __m256 gate_weights = aligned_64
+                ? _mm256_load_ps(gate_row + lane)
+                : _mm256_loadu_ps(gate_row + lane);
+            __m256 up_weights = aligned_64
+                ? _mm256_load_ps(up_row + lane)
+                : _mm256_loadu_ps(up_row + lane);
+            _mm256_store_ps(gate + lane, _mm256_add_ps(
+                gate_value, _mm256_mul_ps(input_vector, gate_weights)));
+            _mm256_store_ps(up + lane, _mm256_add_ps(
+                up_value, _mm256_mul_ps(input_vector, up_weights)));
         }
         for (uint32_t lane = vector_columns; lane < count; lane++) {
             gate[lane] += input[inner] * gate_row[lane];
@@ -1140,11 +1173,9 @@ static void fast_gated_mlp_block_avx2(
     }
     for (uint32_t lane = 0; lane < count; lane++) {
         float activated = gate[lane] / (1.0f + expf(-gate[lane]));
-
         output[begin + lane] = activated * up[lane];
     }
 }
-
 __attribute__((target("avx2")))
 static void fast_gated_mlp_tile_avx2_32(
     const float *restrict input, const float *restrict gate_weight,
@@ -1161,14 +1192,12 @@ static void fast_gated_mlp_tile_avx2_32(
     __m256 up3 = _mm256_setzero_ps();
     _Alignas(64) float gate[FAST_GATED_MLP_TILE_COLUMNS];
     _Alignas(64) float up[FAST_GATED_MLP_TILE_COLUMNS];
-
     for (uint32_t inner = 0; inner < inner_size; inner++) {
         __m256 input_vector = _mm256_set1_ps(input[inner]);
         const float *gate_row = gate_weight +
                                 (uint64_t)inner * columns + begin;
         const float *up_row = up_weight +
                               (uint64_t)inner * columns + begin;
-
         gate0 = _mm256_add_ps(gate0, _mm256_mul_ps(
             input_vector, _mm256_load_ps(gate_row)));
         gate1 = _mm256_add_ps(gate1, _mm256_mul_ps(
@@ -1196,11 +1225,9 @@ static void fast_gated_mlp_tile_avx2_32(
     _mm256_store_ps(up + 24, up3);
     for (uint32_t lane = 0; lane < FAST_GATED_MLP_TILE_COLUMNS; lane++) {
         float activated = gate[lane] / (1.0f + expf(-gate[lane]));
-
         output[begin + lane] = activated * up[lane];
     }
 }
-
 __attribute__((target("avx2")))
 static void fast_gated_mlp_tile_avx2(
     const float *restrict input, const float *restrict gate_weight,
@@ -1215,7 +1242,6 @@ static void fast_gated_mlp_tile_avx2(
     uint32_t count = end - begin;
     uint32_t vectors = count / 8;
     uint32_t vector_columns = vectors * 8;
-
     for (uint32_t vector = 0; vector < vectors; vector++) {
         gate_accumulators[vector] = _mm256_setzero_ps();
         up_accumulators[vector] = _mm256_setzero_ps();
@@ -1226,7 +1252,6 @@ static void fast_gated_mlp_tile_avx2(
                                 (uint64_t)inner * columns + begin;
         const float *up_row = up_weight +
                               (uint64_t)inner * columns + begin;
-
         for (uint32_t vector = 0; vector < vectors; vector++) {
             const float *gate_source = gate_row + vector * 8;
             const float *up_source = up_row + vector * 8;
@@ -1234,7 +1259,6 @@ static void fast_gated_mlp_tile_avx2(
                 ? _mm256_load_ps(gate_source) : _mm256_loadu_ps(gate_source);
             __m256 up_values = aligned_64
                 ? _mm256_load_ps(up_source) : _mm256_loadu_ps(up_source);
-
             gate_accumulators[vector] = _mm256_add_ps(
                 gate_accumulators[vector],
                 _mm256_mul_ps(input_vector, gate_values));
@@ -1253,61 +1277,56 @@ static void fast_gated_mlp_tile_avx2(
     }
     for (uint32_t lane = 0; lane < count; lane++) {
         float activated = gate[lane] / (1.0f + expf(-gate[lane]));
-
         output[begin + lane] = activated * up[lane];
     }
 }
 #endif
-
 static void fast_gated_mlp_columns(void *opaque, uint32_t begin,
                                    uint32_t end)
 {
     GPGPUFastGatedMLPWork *work = opaque;
-
-    for (uint32_t block_begin = begin; block_begin < end;
-         block_begin += FAST_GATED_MLP_BLOCK_COLUMNS) {
-        uint32_t block_end = MIN(
-            end, block_begin + FAST_GATED_MLP_BLOCK_COLUMNS);
-        uint32_t block_columns = block_end - block_begin;
-
+    for (uint32_t tile_begin = begin; tile_begin < end;
+         tile_begin += FAST_GATED_MLP_BLOCK_COLUMNS) {
+        uint32_t tile_end = MIN(
+            end, tile_begin + FAST_GATED_MLP_BLOCK_COLUMNS);
+        uint32_t tile_columns = tile_end - tile_begin;
 #if GPGPU_FAST_X86_AVX2
-        if (fast_host_has_avx2() && block_columns >= 8) {
-            if (block_columns > FAST_GATED_MLP_TILE_COLUMNS) {
+        if (fast_host_has_avx2() && tile_columns >= 8) {
+            if (tile_columns > FAST_GATED_MLP_TILE_COLUMNS) {
                 fast_gated_mlp_block_avx2(
                     work->input, work->gate_weight, work->up_weight,
                     work->output, work->inner_size, work->columns,
-                    block_begin, block_end, work->aligned_64);
+                    tile_begin, tile_end, work->aligned_64);
                 continue;
             }
             if (work->aligned_64 &&
-                block_columns == FAST_GATED_MLP_TILE_COLUMNS) {
+                tile_columns == FAST_GATED_MLP_TILE_COLUMNS) {
                 fast_gated_mlp_tile_avx2_32(
                     work->input, work->gate_weight, work->up_weight,
                     work->output, work->inner_size, work->columns,
-                    block_begin);
+                    tile_begin);
                 continue;
             }
             fast_gated_mlp_tile_avx2(
                 work->input, work->gate_weight, work->up_weight,
                 work->output, work->inner_size, work->columns,
-                block_begin, block_end, work->aligned_64);
+                tile_begin, tile_end, work->aligned_64);
             continue;
         }
 #endif
-        if (block_columns > FAST_GATED_MLP_TILE_COLUMNS) {
+        if (tile_columns > FAST_GATED_MLP_TILE_COLUMNS) {
             fast_gated_mlp_block_scalar(
                 work->input, work->gate_weight, work->up_weight,
                 work->output, work->inner_size, work->columns,
-                block_begin, block_end);
+                tile_begin, tile_end);
         } else {
             fast_gated_mlp_tile_scalar(
                 work->input, work->gate_weight, work->up_weight,
                 work->output, work->inner_size, work->columns,
-                block_begin, block_end);
+                tile_begin, tile_end);
         }
     }
 }
-
 static int fast_gated_mlp(GPGPUState *s, const uint32_t *raw_args)
 {
     const GPGPUGatedMLPArgs *args =
@@ -1319,7 +1338,6 @@ static int fast_gated_mlp(GPGPUState *s, const uint32_t *raw_args)
     const float *gate_weight;
     const float *up_weight;
     float *output;
-
     if (!args->rows || !args->inner_size || !args->columns ||
         !(input = fast_f32_map(s, args->input, input_count,
                                GPGPU_VM_ACCESS_READ)) ||
@@ -1331,11 +1349,9 @@ static int fast_gated_mlp(GPGPUState *s, const uint32_t *raw_args)
                                 GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
     uint64_t input_bytes = input_count * sizeof(float);
     uint64_t weight_bytes = weight_count * sizeof(float);
     uint64_t output_bytes = output_count * sizeof(float);
-
     if (fast_host_ranges_overlap(input, input_bytes,
                                  gate_weight, weight_bytes) ||
         fast_host_ranges_overlap(input, input_bytes,
@@ -1349,7 +1365,6 @@ static int fast_gated_mlp(GPGPUState *s, const uint32_t *raw_args)
                                  output, output_bytes)) {
         return -1;
     }
-
     for (uint32_t row = 0; row < args->rows; row++) {
         GPGPUFastGatedMLPWork work = {
             .input = input + (uint64_t)row * args->inner_size,
@@ -1372,27 +1387,246 @@ static int fast_gated_mlp(GPGPUState *s, const uint32_t *raw_args)
     return 0;
 }
 
+typedef struct GPGPUFastMLPDownWork {
+    GPGPUFastGatedMLPWork gate;
+    GPGPUFastGemmWork down;
+    float *gate_partial;
+    float *up_partial;
+    GMutex phase_lock;
+    GCond phase_ready;
+    uint32_t phase_arrived;
+    uint32_t workers;
+} GPGPUFastMLPDownWork;
+
+#if GPGPU_FAST_X86_AVX2
+/* AVX2 exposes sixteen YMM registers.  A 32-column Gate+Up tile consumes
+ * eight accumulators and leaves registers for the broadcast input and loaded
+ * weights.  Keeping 128 K values per visit preserves row-major locality while
+ * reducing partial-sum memory traffic by 128x versus the old 640-column array
+ * update on every inner iteration. */
+__attribute__((target("avx2")))
+static void fast_gated_pair_tile_avx2_kblock(
+    const float *restrict input, const float *restrict gate_weight,
+    const float *restrict up_weight, float *restrict gate_partial,
+    float *restrict up_partial, uint32_t columns, uint32_t begin,
+    uint32_t k_begin, uint32_t k_end, bool aligned_64)
+{
+    __m256 gate0, gate1, gate2, gate3;
+    __m256 up0, up1, up2, up3;
+
+    if (k_begin == 0) {
+        gate0 = gate1 = gate2 = gate3 = _mm256_setzero_ps();
+        up0 = up1 = up2 = up3 = _mm256_setzero_ps();
+    } else {
+        gate0 = _mm256_load_ps(gate_partial + begin);
+        gate1 = _mm256_load_ps(gate_partial + begin + 8);
+        gate2 = _mm256_load_ps(gate_partial + begin + 16);
+        gate3 = _mm256_load_ps(gate_partial + begin + 24);
+        up0 = _mm256_load_ps(up_partial + begin);
+        up1 = _mm256_load_ps(up_partial + begin + 8);
+        up2 = _mm256_load_ps(up_partial + begin + 16);
+        up3 = _mm256_load_ps(up_partial + begin + 24);
+    }
+    for (uint32_t inner = k_begin; inner < k_end; inner++) {
+        __m256 x = _mm256_set1_ps(input[inner]);
+        const float *gate = gate_weight + (uint64_t)inner * columns + begin;
+        const float *up = up_weight + (uint64_t)inner * columns + begin;
+#define FAST_PAIR_LOAD(base, offset) \
+        (aligned_64 ? _mm256_load_ps((base) + (offset)) \
+                    : _mm256_loadu_ps((base) + (offset)))
+        gate0 = _mm256_add_ps(gate0, _mm256_mul_ps(x, FAST_PAIR_LOAD(gate, 0)));
+        gate1 = _mm256_add_ps(gate1, _mm256_mul_ps(x, FAST_PAIR_LOAD(gate, 8)));
+        gate2 = _mm256_add_ps(gate2, _mm256_mul_ps(x, FAST_PAIR_LOAD(gate, 16)));
+        gate3 = _mm256_add_ps(gate3, _mm256_mul_ps(x, FAST_PAIR_LOAD(gate, 24)));
+        up0 = _mm256_add_ps(up0, _mm256_mul_ps(x, FAST_PAIR_LOAD(up, 0)));
+        up1 = _mm256_add_ps(up1, _mm256_mul_ps(x, FAST_PAIR_LOAD(up, 8)));
+        up2 = _mm256_add_ps(up2, _mm256_mul_ps(x, FAST_PAIR_LOAD(up, 16)));
+        up3 = _mm256_add_ps(up3, _mm256_mul_ps(x, FAST_PAIR_LOAD(up, 24)));
+#undef FAST_PAIR_LOAD
+    }
+    _mm256_store_ps(gate_partial + begin, gate0);
+    _mm256_store_ps(gate_partial + begin + 8, gate1);
+    _mm256_store_ps(gate_partial + begin + 16, gate2);
+    _mm256_store_ps(gate_partial + begin + 24, gate3);
+    _mm256_store_ps(up_partial + begin, up0);
+    _mm256_store_ps(up_partial + begin + 8, up1);
+    _mm256_store_ps(up_partial + begin + 16, up2);
+    _mm256_store_ps(up_partial + begin + 24, up3);
+}
+#endif
+
+static void fast_mlp_down_worker(void *opaque, uint32_t begin,
+                                 uint32_t end)
+{
+    GPGPUFastMLPDownWork *work = opaque;
+    uint32_t worker = begin;
+    uint32_t gate_chunk = ROUND_UP(
+        DIV_ROUND_UP(work->gate.columns, work->workers),
+        FAST_GEMV_TILE_COLUMNS);
+    uint32_t down_chunk = ROUND_UP(
+        DIV_ROUND_UP(work->down.columns, work->workers),
+        FAST_GEMV_TILE_COLUMNS);
+    uint32_t gate_begin = MIN(work->gate.columns, worker * gate_chunk);
+    uint32_t gate_end = MIN(work->gate.columns, gate_begin + gate_chunk);
+    uint32_t down_begin = MIN(work->down.columns, worker * down_chunk);
+    uint32_t down_end = MIN(work->down.columns, down_begin + down_chunk);
+    (void)end;
+
+    if (gate_begin < gate_end) {
+#if GPGPU_FAST_X86_AVX2
+        if (fast_host_has_avx2()) {
+            uint32_t full_end = gate_begin +
+                ((gate_end - gate_begin) / FAST_GATED_MLP_TILE_COLUMNS) *
+                FAST_GATED_MLP_TILE_COLUMNS;
+
+            for (uint32_t k_begin = 0; k_begin < work->gate.inner_size;
+                 k_begin += FAST_GEMV_K_BLOCK) {
+                uint32_t k_end = MIN(work->gate.inner_size,
+                                     k_begin + FAST_GEMV_K_BLOCK);
+
+                for (uint32_t tile = gate_begin; tile < full_end;
+                     tile += FAST_GATED_MLP_TILE_COLUMNS) {
+                    fast_gated_pair_tile_avx2_kblock(
+                        work->gate.input, work->gate.gate_weight,
+                        work->gate.up_weight, work->gate_partial,
+                        work->up_partial, work->gate.columns, tile,
+                        k_begin, k_end, work->gate.aligned_64);
+                }
+            }
+            for (uint32_t column = gate_begin; column < full_end; column++) {
+                float gate = work->gate_partial[column];
+                work->gate.output[column] =
+                    gate / (1.0f + expf(-gate)) * work->up_partial[column];
+            }
+            if (full_end < gate_end) {
+                fast_gated_mlp_tile_scalar(
+                    work->gate.input, work->gate.gate_weight,
+                    work->gate.up_weight, work->gate.output,
+                    work->gate.inner_size, work->gate.columns,
+                    full_end, gate_end);
+            }
+        } else
+#endif
+        {
+            fast_gated_mlp_columns(&work->gate, gate_begin, gate_end);
+        }
+    }
+    g_mutex_lock(&work->phase_lock);
+    work->phase_arrived++;
+    if (work->phase_arrived == work->workers) {
+        g_cond_broadcast(&work->phase_ready);
+    } else {
+        while (work->phase_arrived != work->workers) {
+            g_cond_wait(&work->phase_ready, &work->phase_lock);
+        }
+    }
+    g_mutex_unlock(&work->phase_lock);
+
+    if (down_begin < down_end) {
+        fast_gemm_columns(&work->down, down_begin, down_end);
+    }
+}
+
+static int fast_mlp_down_residual(GPGPUState *s, const uint32_t *raw_args)
+{
+    const GPGPUMLPDownResidualArgs *args =
+        (const GPGPUMLPDownResidualArgs *)raw_args;
+    const float *input;
+    const float *gate_weight;
+    const float *up_weight;
+    const float *down_weight;
+    const float *residual;
+    float *output;
+    float *hidden;
+
+    if (!args->inner_size || !args->intermediate_size ||
+        !args->output_size ||
+        !(input = fast_f32_map(s, args->input, args->inner_size,
+                               GPGPU_VM_ACCESS_READ)) ||
+        !(gate_weight = fast_f32_map(
+            s, args->gate_weight,
+            (uint64_t)args->inner_size * args->intermediate_size,
+            GPGPU_VM_ACCESS_READ)) ||
+        !(up_weight = fast_f32_map(
+            s, args->up_weight,
+            (uint64_t)args->inner_size * args->intermediate_size,
+            GPGPU_VM_ACCESS_READ)) ||
+        !(down_weight = fast_f32_map(
+            s, args->down_weight,
+            (uint64_t)args->intermediate_size * args->output_size,
+            GPGPU_VM_ACCESS_READ)) ||
+        !(residual = fast_f32_map(s, args->residual, args->output_size,
+                                  GPGPU_VM_ACCESS_READ)) ||
+        !(output = fast_f32_map(s, args->output, args->output_size,
+                                GPGPU_VM_ACCESS_WRITE))) {
+        return -1;
+    }
+    hidden = fast_scratch_reserve(s, 3ULL * args->intermediate_size);
+    if (!hidden) {
+        return -1;
+    }
+    GPGPUFastMLPDownWork work = {
+        .gate = {
+            .input = input,
+            .gate_weight = gate_weight,
+            .up_weight = up_weight,
+            .output = hidden + 2ULL * args->intermediate_size,
+            .inner_size = args->inner_size,
+            .columns = args->intermediate_size,
+            .aligned_64 = QEMU_IS_ALIGNED((uintptr_t)gate_weight, 64) &&
+                          QEMU_IS_ALIGNED((uintptr_t)up_weight, 64) &&
+                          QEMU_IS_ALIGNED(
+                              (uint64_t)args->intermediate_size *
+                              sizeof(float), 64),
+        },
+        .gate_partial = hidden,
+        .up_partial = hidden + args->intermediate_size,
+        .down = {
+            .a_row = hidden + 2ULL * args->intermediate_size,
+            .b = down_weight,
+            .c_row = output,
+            .bias = residual,
+            .inner_size = args->intermediate_size,
+            .columns = args->output_size,
+            .aligned_64 = QEMU_IS_ALIGNED((uintptr_t)down_weight, 64) &&
+                          QEMU_IS_ALIGNED((uintptr_t)output, 64) &&
+                          QEMU_IS_ALIGNED((uintptr_t)residual, 64) &&
+                          QEMU_IS_ALIGNED((uint64_t)args->output_size *
+                                          sizeof(float), 64),
+        },
+        .workers = s->fast_threads,
+    };
+    g_mutex_init(&work.phase_lock);
+    g_cond_init(&work.phase_ready);
+    fast_parallel_indexed(s, work.workers, fast_mlp_down_worker, &work);
+    g_cond_clear(&work.phase_ready);
+    g_mutex_clear(&work.phase_lock);
+    return 0;
+}
 static int fast_rope(GPGPUState *s, const uint32_t *args)
 {
     uint32_t vector_offset = args[0];
     uint32_t sincos_offset = args[1];
     uint32_t num_heads = args[2];
     uint32_t head_dimension = args[3];
-    uint32_t token_position = args[4];
+    uint32_t token_position;
     uint64_t vector_count = (uint64_t)num_heads * head_dimension;
-    uint64_t table_count = ((uint64_t)token_position + 1) * head_dimension;
+    uint64_t table_count;
     float *vectors;
     const float *table;
-
-    if (!num_heads || !head_dimension || (head_dimension & 1) ||
+    if (!fast_resolve_position(s, args[4], args[5], &token_position) ||
+        !num_heads || !head_dimension || (head_dimension & 1) ||
         !(vectors = fast_f32_map(s, vector_offset, vector_count,
                                  GPGPU_VM_ACCESS_READ |
-                                 GPGPU_VM_ACCESS_WRITE)) ||
-        !(table = fast_f32_map(s, sincos_offset, table_count,
-                               GPGPU_VM_ACCESS_READ))) {
+                                 GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
+    table_count = ((uint64_t)token_position + 1) * head_dimension;
+    table = fast_f32_map(s, sincos_offset, table_count,
+                         GPGPU_VM_ACCESS_READ);
+    if (!table) {
+        return -1;
+    }
     const float *position =
         table + (uint64_t)token_position * head_dimension;
     uint32_t half = head_dimension / 2;
@@ -1409,29 +1643,32 @@ static int fast_rope(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_embedding(GPGPUState *s, const uint32_t *args)
 {
     uint32_t table_offset = args[0];
     uint32_t token_offset = args[1];
     uint32_t output_offset = args[2];
     uint32_t dimension = args[3];
-
-    if (!dimension || !fast_range(s, token_offset, sizeof(uint32_t)) ||
-        !fast_f32_range(s, output_offset, dimension)) {
+    const uint32_t *token;
+    float *output;
+    if (!dimension ||
+        !(token = fast_map(s, token_offset, sizeof(*token),
+                           GPGPU_VM_ACCESS_READ)) ||
+        !(output = fast_f32_map(s, output_offset, dimension,
+                                GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-    uint32_t token = *(uint32_t *)(s->vram_ptr + token_offset);
+    uint32_t token_value = *token;
     uint64_t row_offset = (uint64_t)table_offset +
-                          (uint64_t)token * dimension * sizeof(float);
-    if (!fast_range(s, row_offset, (uint64_t)dimension * sizeof(float))) {
+                          (uint64_t)token_value * dimension * sizeof(float);
+    const float *row = fast_f32_map(s, row_offset, dimension,
+                                    GPGPU_VM_ACCESS_READ);
+    if (!row) {
         return -1;
     }
-    memcpy(s->vram_ptr + output_offset, s->vram_ptr + row_offset,
-           (size_t)dimension * sizeof(float));
+    memcpy(output, row, (size_t)dimension * sizeof(float));
     return 0;
 }
-
 static int fast_argmax(GPGPUState *s, const uint32_t *args)
 {
     uint32_t logits_offset = args[0];
@@ -1439,7 +1676,6 @@ static int fast_argmax(GPGPUState *s, const uint32_t *args)
     uint32_t output_offset = args[2];
     const float *logits;
     uint32_t *output;
-
     if (!count ||
         !(logits = fast_f32_map(s, logits_offset, count,
                                 GPGPU_VM_ACCESS_READ)) ||
@@ -1447,7 +1683,6 @@ static int fast_argmax(GPGPUState *s, const uint32_t *args)
                             GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
     float maximum = -INFINITY;
     uint32_t result = UINT32_MAX;
     for (uint32_t index = 0; index < count; index++) {
@@ -1459,7 +1694,52 @@ static int fast_argmax(GPGPUState *s, const uint32_t *args)
     *output = result;
     return 0;
 }
+static int fast_lm_head_argmax(GPGPUState *s, const uint32_t *raw_args)
+{
+    const GPGPULMHeadArgmaxArgs *args =
+        (const GPGPULMHeadArgmaxArgs *)raw_args;
+    const float *input;
+    const float *weight;
+    float *logits;
+    uint32_t *output;
 
+    if (!args->inner_size || !args->columns ||
+        !(input = fast_f32_map(s, args->input, args->inner_size,
+                               GPGPU_VM_ACCESS_READ)) ||
+        !(weight = fast_f32_map(s, args->weight,
+                                (uint64_t)args->inner_size * args->columns,
+                                GPGPU_VM_ACCESS_READ)) ||
+        !(logits = fast_scratch_reserve(s, args->columns)) ||
+        !(output = fast_map(s, args->token_output, sizeof(*output),
+                            GPGPU_VM_ACCESS_WRITE))) {
+        return -1;
+    }
+    GPGPUFastGemmWork work = {
+        .a_row = input,
+        .b = weight,
+        .c_row = logits,
+        .bias = NULL,
+        .inner_size = args->inner_size,
+        .columns = args->columns,
+        .aligned_64 = QEMU_IS_ALIGNED((uintptr_t)weight, 64) &&
+                      QEMU_IS_ALIGNED((uintptr_t)logits, 64) &&
+                      QEMU_IS_ALIGNED((uint64_t)args->columns *
+                                      sizeof(float), 64),
+    };
+    fast_parallel_columns(s, args->columns,
+                          (uint64_t)args->inner_size * args->columns,
+                          fast_gemm_columns, &work);
+    float maximum = -INFINITY;
+    uint32_t token = UINT32_MAX;
+    for (uint32_t column = 0; column < args->columns; column++) {
+        if (logits[column] > maximum) {
+            maximum = logits[column];
+            token = column;
+        }
+    }
+    *output = token;
+    return 0;
+}
 static int fast_qkt_decode(GPGPUState *s, const uint32_t *args)
 {
     uint32_t q_offset = args[0];
@@ -1475,7 +1755,6 @@ static int fast_qkt_decode(GPGPUState *s, const uint32_t *args)
     const float *q;
     const float *cache;
     float *scores;
-
     if (!q_heads || !q_per_kv || !head_dimension ||
         current_position >= max_sequence ||
         !(q = fast_f32_map(s, q_offset,
@@ -1490,7 +1769,6 @@ static int fast_qkt_decode(GPGPUState *s, const uint32_t *args)
                                 GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
     for (uint32_t q_head = 0; q_head < q_heads; q_head++) {
         uint32_t kv_head = q_head / q_per_kv;
         const float *q_row = q + (uint64_t)q_head * head_dimension;
@@ -1509,7 +1787,6 @@ static int fast_qkt_decode(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_softmax_decode(GPGPUState *s, const uint32_t *args)
 {
     uint32_t scores_offset = args[0];
@@ -1517,7 +1794,6 @@ static int fast_softmax_decode(GPGPUState *s, const uint32_t *args)
     uint32_t max_sequence = args[2];
     uint32_t q_heads = s->kernel.grid_dim[0];
     float *scores;
-
     if (!q_heads || current_position >= max_sequence ||
         !(scores = fast_f32_map(s, scores_offset,
                                 (uint64_t)q_heads * max_sequence,
@@ -1525,7 +1801,6 @@ static int fast_softmax_decode(GPGPUState *s, const uint32_t *args)
                                 GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
     for (uint32_t head = 0; head < q_heads; head++) {
         float *row = scores + (uint64_t)head * max_sequence;
         float maximum = -INFINITY;
@@ -1545,7 +1820,6 @@ static int fast_softmax_decode(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_pv_decode(GPGPUState *s, const uint32_t *args)
 {
     uint32_t probability_offset = args[0];
@@ -1560,7 +1834,6 @@ static int fast_pv_decode(GPGPUState *s, const uint32_t *args)
     const float *probability;
     const float *cache;
     float *output;
-
     if (!q_heads || !q_per_kv || !head_dimension ||
         current_position >= max_sequence ||
         !(probability = fast_f32_map(
@@ -1575,7 +1848,6 @@ static int fast_pv_decode(GPGPUState *s, const uint32_t *args)
                                 GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
     for (uint32_t q_head = 0; q_head < q_heads; q_head++) {
         uint32_t kv_head = q_head / q_per_kv;
         const float *probability_row = probability +
@@ -1595,26 +1867,30 @@ static int fast_pv_decode(GPGPUState *s, const uint32_t *args)
     }
     return 0;
 }
-
 static int fast_attention_decode(GPGPUState *s, const uint32_t *raw_args)
 {
     const GPGPUAttentionArgs *args =
         (const GPGPUAttentionArgs *)raw_args;
+    uint32_t current_position;
+    if (!fast_resolve_position(s, args->current_position,
+                               args->position_address,
+                               &current_position)) {
+        return -1;
+    }
     uint32_t qkt_args[8] = {
         args->q, args->key_cache, args->scores,
-        args->current_position, args->max_sequence,
+        current_position, args->max_sequence,
         args->head_dimension, args->q_per_kv, args->scale_bits,
     };
     uint32_t softmax_args[8] = {
-        args->scores, args->current_position, args->max_sequence,
+        args->scores, current_position, args->max_sequence,
         0, 0, 0, 0, 0,
     };
     uint32_t pv_args[8] = {
         args->scores, args->value_cache, args->output,
-        args->current_position, args->max_sequence,
+        current_position, args->max_sequence,
         args->head_dimension, args->q_per_kv, 0,
     };
-
     if (fast_qkt_decode(s, qkt_args) < 0 ||
         fast_softmax_decode(s, softmax_args) < 0 ||
         fast_pv_decode(s, pv_args) < 0) {
@@ -1622,7 +1898,6 @@ static int fast_attention_decode(GPGPUState *s, const uint32_t *raw_args)
     }
     return 0;
 }
-
 static int fast_kv_append(GPGPUState *s, const uint32_t *raw_args)
 {
     const GPGPUKVAppendArgs *args =
@@ -1630,43 +1905,44 @@ static int fast_kv_append(GPGPUState *s, const uint32_t *raw_args)
     uint64_t input_count = (uint64_t)args->kv_heads *
                            args->head_dimension;
     uint64_t cache_count = input_count * args->max_sequence;
-
-    if (!args->kv_heads || !args->head_dimension ||
+    const float *key_input;
+    const float *value_input;
+    float *key_cache;
+    float *value_cache;
+    uint32_t current_position;
+    if (!fast_resolve_position(s, args->current_position,
+                               args->position_address,
+                               &current_position) ||
+        !args->kv_heads || !args->head_dimension ||
         !args->max_sequence ||
-        args->current_position >= args->max_sequence ||
-        !fast_f32_range(s, args->key_input, input_count) ||
-        !fast_f32_range(s, args->value_input, input_count) ||
-        !fast_f32_range(s, args->key_cache, cache_count) ||
-        !fast_f32_range(s, args->value_cache, cache_count)) {
+        current_position >= args->max_sequence ||
+        !(key_input = fast_f32_map(s, args->key_input, input_count,
+                                   GPGPU_VM_ACCESS_READ)) ||
+        !(value_input = fast_f32_map(s, args->value_input, input_count,
+                                     GPGPU_VM_ACCESS_READ)) ||
+        !(key_cache = fast_f32_map(s, args->key_cache, cache_count,
+                                   GPGPU_VM_ACCESS_WRITE)) ||
+        !(value_cache = fast_f32_map(s, args->value_cache, cache_count,
+                                     GPGPU_VM_ACCESS_WRITE))) {
         return -1;
     }
-
-    const float *key_input =
-        (const float *)(s->vram_ptr + args->key_input);
-    const float *value_input =
-        (const float *)(s->vram_ptr + args->value_input);
-    float *key_cache = (float *)(s->vram_ptr + args->key_cache);
-    float *value_cache = (float *)(s->vram_ptr + args->value_cache);
     size_t row_bytes = (size_t)args->head_dimension * sizeof(float);
-
     for (uint32_t head = 0; head < args->kv_heads; head++) {
         uint64_t input_row = (uint64_t)head * args->head_dimension;
         uint64_t cache_row =
             ((uint64_t)head * args->max_sequence +
-             args->current_position) * args->head_dimension;
+             current_position) * args->head_dimension;
         memmove(key_cache + cache_row, key_input + input_row, row_bytes);
         memmove(value_cache + cache_row, value_input + input_row, row_bytes);
     }
     return 0;
 }
-
 static int fast_memcpy(GPGPUState *s, const uint32_t *args)
 {
     uint32_t source_offset = args[0];
     uint32_t destination_offset = args[1];
     uint32_t count = args[2];
     uint64_t bytes = (uint64_t)count * sizeof(uint32_t);
-
     if (!count || !fast_range(s, source_offset, bytes) ||
         !fast_range(s, destination_offset, bytes)) {
         return -1;
@@ -1675,28 +1951,19 @@ static int fast_memcpy(GPGPUState *s, const uint32_t *args)
             (size_t)bytes);
     return 0;
 }
-
 int gpgpu_fast_exec_kernel(GPGPUState *s)
 {
     uint32_t request = s->kernel.shared_mem_size;
     int64_t started_ns;
     uint32_t op;
     uint32_t id;
-
     if ((request & GPGPU_FAST_KERNEL_MASK) != GPGPU_FAST_KERNEL_MAGIC) {
         return 0;
     }
-
-    /* The host-equivalent fast path currently consumes system-context
-     * identity mappings.  User contexts use the RV32 path until every host
-     * operator has a scatter-safe VM implementation.  This is a capability
-     * boundary, not a physical-address bypass: all spans below are validated
-     * through the same page walker and context-tagged TLB. */
-    if (s->kernel.context_id != 0) {
-        return fast_error(s, request & ~GPGPU_FAST_KERNEL_MASK);
-    }
-
     id = request & ~GPGPU_FAST_KERNEL_MASK;
+    if (s->kernel.context_id != 0 && !fast_user_context_safe(id)) {
+        return fast_error(s, id);
+    }
     op = fast_op_from_id(id);
     s->fast_active_op = op;
     s->fast_pending_vm_check_ns = 0;
@@ -1705,7 +1972,9 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
         (id == GPGPU_FAST_QKV_PROJ ||
          id == GPGPU_FAST_ATTN_DECODE ||
          id == GPGPU_FAST_KV_APPEND ||
-         id == GPGPU_FAST_GATED_MLP) ? 16 : 8;
+         id == GPGPU_FAST_GATED_MLP ||
+         id == GPGPU_FAST_LM_HEAD_ARGMAX ||
+         id == GPGPU_FAST_MLP_DOWN_RESIDUAL) ? 16 : 8;
     const uint32_t *mapped_args = fast_map(
         s, s->kernel.kernel_args, arg_words * sizeof(uint32_t),
         GPGPU_VM_ACCESS_READ);
@@ -1722,7 +1991,6 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
     memcpy(args_copy, mapped_args, arg_words * sizeof(uint32_t));
     const uint32_t *args = args_copy;
     int result;
-
     op = fast_op_classify(id, args);
     s->fast_active_op = op;
     if (op < GPGPU_FAST_OP_COUNT) {
@@ -1786,12 +2054,17 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
     case GPGPU_FAST_GATED_MLP:
         result = fast_gated_mlp(s, args);
         break;
+    case GPGPU_FAST_LM_HEAD_ARGMAX:
+        result = fast_lm_head_argmax(s, args);
+        break;
+    case GPGPU_FAST_MLP_DOWN_RESIDUAL:
+        result = fast_mlp_down_residual(s, args);
+        break;
     default:
         s->fast_active_op = GPGPU_FAST_OP_NONE;
         s->fast_pending_vm_check_ns = 0;
         return fast_error(s, id);
     }
-
     if (op < GPGPU_FAST_OP_COUNT) {
         s->perf.fast_ops[op].exec_ns +=
             qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
@@ -1801,13 +2074,19 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
     if (result < 0) {
         return fast_error(s, id);
     }
-    fast_account_traffic(s, op, args);
+    fast_account_traffic(s, op, id, args);
     if (id == GPGPU_FAST_GATED_MLP) {
         const GPGPUGatedMLPArgs *mlp =
             (const GPGPUGatedMLPArgs *)args;
         s->perf.mlp_fused++;
         s->perf.vram_bytes_saved +=
             (uint64_t)mlp->rows * mlp->columns * 16;
+    } else if (id == GPGPU_FAST_MLP_DOWN_RESIDUAL) {
+        const GPGPUMLPDownResidualArgs *mlp =
+            (const GPGPUMLPDownResidualArgs *)args;
+        s->perf.mlp_fused++;
+        s->perf.vram_bytes_saved +=
+            (uint64_t)mlp->intermediate_size * sizeof(float) * 2;
     }
     return 1;
 }

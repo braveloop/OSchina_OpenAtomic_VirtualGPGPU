@@ -4,7 +4,6 @@
 #include <rvos/gpu_kernels.h>
 #include <rvos/vram.h>
 #include <rvos/weights.h>
-#include <rvos/qwen.h>
 #include <rvos/plic.h>
 extern int sbi_console_getchar(void);
 
@@ -68,11 +67,6 @@ void os_main()
    if (weight_status == 0) {
       test_preloaded_resources();
       test_gpu_ras();
-      qwen_reference_test();
-      /* Freeze the regression counters before the independent, no-oracle
-       * challenge so the P18 command and VRAM-traffic contract stays exact. */
-      gpu_dump_stats();
-      qwen_challenge_test();
    }
 
    if (gpu_enable_async_ring() != 0) {

@@ -59,6 +59,15 @@ int tgpuEventQuery(TgpuContext context, TgpuEvent event);
 int tgpuEventSynchronize(TgpuContext context, TgpuEvent event);
 int tgpuEventElapsedTimeNs(TgpuContext context, u64 *elapsed_ns,
                            TgpuEvent start, TgpuEvent stop);
+int tgpuGraphInstantiateNodes(TgpuContext context,
+                              const TgpuGraphNode *nodes, u32 node_count,
+                              TgpuGraphExecutable *graph_exec);
+int tgpuGraphLaunchExecutable(TgpuContext context, TgpuStream stream,
+                              TgpuGraphExecutable graph_exec);
+int tgpuGraphDestroyExecutable(TgpuContext context,
+                               TgpuGraphExecutable graph_exec);
+int tgpuPreloadImport(TgpuContext context, TgpuPreloadKind kind,
+                      TgpuMemory *memory, u64 *device_ptr, u64 *size);
 int tgpuVaReserve(TgpuContext context, TgpuVaReservation *reservation,
                   u64 *address, size_t size, size_t alignment, u32 flags);
 int tgpuVaFree(TgpuContext context, TgpuVaReservation reservation);

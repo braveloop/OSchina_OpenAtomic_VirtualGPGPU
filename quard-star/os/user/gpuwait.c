@@ -11,8 +11,5 @@ int main(void)
     } else {
         printf("GPUWAIT USER FAIL status=%d\n", status);
     }
-    while (1) {
-        sys_yield();
-    }
-    return status;
+    sys_exit(status);
 }

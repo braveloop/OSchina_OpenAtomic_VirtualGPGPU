@@ -1,6 +1,5 @@
 #include <rvos/tgpu_runtime_api.h>
 #include <rvos/string.h>
-
 /* Access the explicit-context implementation hidden by facade macros. */
 #undef tgpuGetDeviceProperties
 #undef tgpuMalloc
@@ -28,12 +27,21 @@
 #undef tgpuEventQuery
 #undef tgpuEventSynchronize
 #undef tgpuEventElapsedTime
-
+#undef tgpuStreamBeginCapture
+#undef tgpuStreamEndCapture
+#undef tgpuGraphInstantiate
+#undef tgpuGraphLaunch
+#undef tgpuGraphDestroy
+#undef tgpuGraphExecDestroy
 #define TGPU_RUNTIME_MAX_ALLOCATIONS 64U
 #define TGPU_RUNTIME_MAX_HOST_REGIONS 16U
+#define TGPU_RUNTIME_MAX_GRAPHS 8U
+#define TGPU_RUNTIME_MAX_GRAPH_EXECS 8U
+#define TGPU_RUNTIME_CAPTURE_STREAMS 9U
+#define TGPU_RUNTIME_CAPTURE_EVENTS 16U
+#define TGPU_RUNTIME_NODE_WORDS ((TGPU_GRAPH_MAX_NODES + 63U) / 64U)
 #define TGPU_RUNTIME_STATE_COLD 0x54474330U
 #define TGPU_RUNTIME_STATE_READY 0x54474331U
-
 typedef struct {
     bool active;
     TgpuContext context;
@@ -41,7 +49,6 @@ typedef struct {
     u64 address;
     u64 size;
 } TgpuRuntimeAllocation;
-
 typedef struct {
     bool active;
     bool allocated;
@@ -50,7 +57,46 @@ typedef struct {
     u64 address;
     u64 size;
 } TgpuRuntimeHostRegion;
-
+typedef struct {
+    u64 words[TGPU_RUNTIME_NODE_WORDS];
+} TgpuRuntimeNodeSet;
+typedef struct {
+    TgpuGraphNode node;
+    TgpuRuntimeNodeSet dependencies;
+} TgpuRuntimeGraphNode;
+typedef struct {
+    bool active;
+    u32 generation;
+    u32 node_count;
+    TgpuRuntimeGraphNode nodes[TGPU_GRAPH_MAX_NODES];
+} TgpuRuntimeGraph;
+typedef struct {
+    bool active;
+    u32 generation;
+    TgpuGraphExecutable kmd_exec;
+} TgpuRuntimeGraphExec;
+typedef struct {
+    bool active;
+    tgpuStream_t stream;
+    bool has_last;
+    u32 last_node;
+    TgpuRuntimeNodeSet pending_dependencies;
+} TgpuRuntimeCaptureStream;
+typedef struct {
+    bool active;
+    tgpuEvent_t event;
+    TgpuRuntimeNodeSet dependencies;
+} TgpuRuntimeCaptureEvent;
+typedef struct {
+    bool active;
+    bool invalidated;
+    tgpuError_t error;
+    tgpuStream_t origin_stream;
+    u32 node_count;
+    TgpuRuntimeGraphNode nodes[TGPU_GRAPH_MAX_NODES];
+    TgpuRuntimeCaptureStream streams[TGPU_RUNTIME_CAPTURE_STREAMS];
+    TgpuRuntimeCaptureEvent events[TGPU_RUNTIME_CAPTURE_EVENTS];
+} TgpuRuntimeCapture;
 static int runtime_device = -1;
 static TgpuContext runtime_context;
 static tgpuError_t runtime_last_error = tgpuSuccess;
@@ -58,9 +104,15 @@ static TgpuRuntimeAllocation runtime_allocations[
     TGPU_RUNTIME_MAX_ALLOCATIONS];
 static TgpuRuntimeHostRegion runtime_host_regions[
     TGPU_RUNTIME_MAX_HOST_REGIONS];
+static TgpuRuntimeGraph runtime_graphs[TGPU_RUNTIME_MAX_GRAPHS];
+static TgpuRuntimeGraphExec runtime_graph_execs[
+    TGPU_RUNTIME_MAX_GRAPH_EXECS];
+/* Topological output is needed only during synchronous Instantiate.  A
+ * single workspace avoids duplicating 64 nodes in every executable handle. */
+static TgpuGraphNode runtime_instantiate_nodes[TGPU_GRAPH_MAX_NODES];
+static TgpuRuntimeCapture runtime_capture;
 /* Non-zero initializers stay in .data even on the minimal RVOS ELF loader. */
 static u32 runtime_state = TGPU_RUNTIME_STATE_COLD;
-
 static void runtime_initialize(void)
 {
     if (runtime_state == TGPU_RUNTIME_STATE_READY) {
@@ -71,20 +123,20 @@ static void runtime_initialize(void)
     runtime_last_error = tgpuSuccess;
     memset(runtime_allocations, 0, sizeof(runtime_allocations));
     memset(runtime_host_regions, 0, sizeof(runtime_host_regions));
+    memset(runtime_graphs, 0, sizeof(runtime_graphs));
+    memset(runtime_graph_execs, 0, sizeof(runtime_graph_execs));
+    memset(&runtime_capture, 0, sizeof(runtime_capture));
     runtime_state = TGPU_RUNTIME_STATE_READY;
 }
-
 static tgpuError_t remember_error(tgpuError_t status)
 {
     runtime_initialize();
     runtime_last_error = status;
     return status;
 }
-
 static tgpuError_t ensure_context(void)
 {
     tgpuError_t status;
-
     runtime_initialize();
     if (runtime_context) {
         return tgpuSuccess;
@@ -101,17 +153,14 @@ static tgpuError_t ensure_context(void)
     }
     return status;
 }
-
 static TgpuRuntimeAllocation *find_allocation(const void *pointer,
                                               size_t size,
                                               bool exact_start)
 {
     u64 address = (u64)pointer;
-
     for (u32 index = 0; index < TGPU_RUNTIME_MAX_ALLOCATIONS; index++) {
         TgpuRuntimeAllocation *allocation = &runtime_allocations[index];
         u64 offset;
-
         if (!allocation->active || allocation->context != runtime_context ||
             address < allocation->address) {
             continue;
@@ -125,17 +174,14 @@ static TgpuRuntimeAllocation *find_allocation(const void *pointer,
     }
     return NULL;
 }
-
 static TgpuRuntimeHostRegion *find_host_region(const void *pointer,
                                                size_t size,
                                                bool exact_start)
 {
     u64 address = (u64)pointer;
-
     for (u32 index = 0; index < TGPU_RUNTIME_MAX_HOST_REGIONS; index++) {
         TgpuRuntimeHostRegion *region = &runtime_host_regions[index];
         u64 offset;
-
         if (!region->active || region->context != runtime_context ||
             address < region->address) {
             continue;
@@ -149,12 +195,10 @@ static TgpuRuntimeHostRegion *find_host_region(const void *pointer,
     }
     return NULL;
 }
-
 static int runtime_rectangle_span(size_t pitch, size_t width,
                                   size_t height, size_t *span)
 {
     size_t rows;
-
     if (!span || !width || !height || width > pitch) {
         return -1;
     }
@@ -165,12 +209,205 @@ static int runtime_rectangle_span(size_t pitch, size_t width,
     *span = rows * pitch + width;
     return 0;
 }
-
+static u32 runtime_next_generation(u32 generation)
+{
+    generation++;
+    return generation ? generation : 1U;
+}
+static u32 runtime_graph_handle(u32 index, u32 generation)
+{
+    return generation << 8 | (index + 1U);
+}
+static int runtime_graph_decode(u32 handle, u32 limit,
+                                u32 *index, u32 *generation)
+{
+    u32 slot = handle & 0xffU;
+    if (!slot || slot > limit || !(handle >> 8)) {
+        return -1;
+    }
+    *index = slot - 1U;
+    *generation = handle >> 8;
+    return 0;
+}
+static TgpuRuntimeGraph *runtime_get_graph(tgpuGraph_t handle)
+{
+    u32 index;
+    u32 generation;
+    if (runtime_graph_decode(handle, TGPU_RUNTIME_MAX_GRAPHS,
+                             &index, &generation) != 0 ||
+        !runtime_graphs[index].active ||
+        runtime_graphs[index].generation != generation) {
+        return NULL;
+    }
+    return &runtime_graphs[index];
+}
+static TgpuRuntimeGraphExec *runtime_get_graph_exec(
+    tgpuGraphExec_t handle)
+{
+    u32 index;
+    u32 generation;
+    if (runtime_graph_decode(handle, TGPU_RUNTIME_MAX_GRAPH_EXECS,
+                             &index, &generation) != 0 ||
+        !runtime_graph_execs[index].active ||
+        runtime_graph_execs[index].generation != generation) {
+        return NULL;
+    }
+    return &runtime_graph_execs[index];
+}
+static TgpuRuntimeCaptureStream *capture_find_stream(tgpuStream_t stream)
+{
+    if (!runtime_capture.active) {
+        return NULL;
+    }
+    for (u32 index = 0; index < TGPU_RUNTIME_CAPTURE_STREAMS; index++) {
+        TgpuRuntimeCaptureStream *state = &runtime_capture.streams[index];
+        if (state->active && state->stream == stream) {
+            return state;
+        }
+    }
+    return NULL;
+}
+static TgpuRuntimeCaptureStream *capture_add_stream(tgpuStream_t stream)
+{
+    TgpuRuntimeCaptureStream *state = capture_find_stream(stream);
+    if (state) {
+        return state;
+    }
+    for (u32 index = 0; index < TGPU_RUNTIME_CAPTURE_STREAMS; index++) {
+        state = &runtime_capture.streams[index];
+        if (!state->active) {
+            memset(state, 0, sizeof(*state));
+            state->active = true;
+            state->stream = stream;
+            return state;
+        }
+    }
+    return NULL;
+}
+static TgpuRuntimeCaptureEvent *capture_find_event(tgpuEvent_t event)
+{
+    for (u32 index = 0; index < TGPU_RUNTIME_CAPTURE_EVENTS; index++) {
+        TgpuRuntimeCaptureEvent *state = &runtime_capture.events[index];
+        if (state->active && state->event == event) {
+            return state;
+        }
+    }
+    return NULL;
+}
+static void capture_invalidate(tgpuError_t error)
+{
+    if (runtime_capture.active) {
+        runtime_capture.invalidated = true;
+        if (runtime_capture.error == tgpuSuccess) {
+            runtime_capture.error = error;
+        }
+    }
+}
+static void runtime_nodes_set(TgpuRuntimeNodeSet *set, u32 node)
+{
+    set->words[node / 64U] |= 1ULL << (node % 64U);
+}
+static void runtime_nodes_clear(TgpuRuntimeNodeSet *set, u32 node)
+{
+    set->words[node / 64U] &= ~(1ULL << (node % 64U));
+}
+static bool runtime_nodes_has(const TgpuRuntimeNodeSet *set, u32 node)
+{
+    return set->words[node / 64U] & (1ULL << (node % 64U));
+}
+static bool runtime_nodes_empty(const TgpuRuntimeNodeSet *set)
+{
+    for (u32 word = 0; word < TGPU_RUNTIME_NODE_WORDS; word++) {
+        if (set->words[word]) {
+            return false;
+        }
+    }
+    return true;
+}
+static bool runtime_nodes_intersect(const TgpuRuntimeNodeSet *left,
+                                    const TgpuRuntimeNodeSet *right)
+{
+    for (u32 word = 0; word < TGPU_RUNTIME_NODE_WORDS; word++) {
+        if (left->words[word] & right->words[word]) {
+            return true;
+        }
+    }
+    return false;
+}
+static void runtime_nodes_or(TgpuRuntimeNodeSet *destination,
+                             const TgpuRuntimeNodeSet *source)
+{
+    for (u32 word = 0; word < TGPU_RUNTIME_NODE_WORDS; word++) {
+        destination->words[word] |= source->words[word];
+    }
+}
+static bool runtime_nodes_equal(const TgpuRuntimeNodeSet *left,
+                                const TgpuRuntimeNodeSet *right)
+{
+    for (u32 word = 0; word < TGPU_RUNTIME_NODE_WORDS; word++) {
+        if (left->words[word] != right->words[word]) {
+            return false;
+        }
+    }
+    return true;
+}
+static TgpuRuntimeNodeSet runtime_node_mask(u32 node_count)
+{
+    TgpuRuntimeNodeSet result = { 0 };
+    for (u32 node = 0; node < node_count; node++) {
+        runtime_nodes_set(&result, node);
+    }
+    return result;
+}
+/* Returns 1 when the node was captured, 0 when the stream is not part of the
+ * active capture, and a negative tgpu error when capture was invalidated. */
+static int capture_append_node(tgpuStream_t stream,
+                               const TgpuGraphNode *node)
+{
+    TgpuRuntimeCaptureStream *state = capture_find_stream(stream);
+    TgpuRuntimeGraphNode *destination;
+    u32 index;
+    if (!state) {
+        return 0;
+    }
+    if (runtime_capture.invalidated || !node ||
+        runtime_capture.node_count >= TGPU_GRAPH_MAX_NODES) {
+        capture_invalidate(tgpuErrorResourceBusy);
+        return runtime_capture.error;
+    }
+    index = runtime_capture.node_count++;
+    destination = &runtime_capture.nodes[index];
+    memset(destination, 0, sizeof(*destination));
+    destination->node = *node;
+    destination->dependencies = state->pending_dependencies;
+    if (state->has_last) {
+        runtime_nodes_set(&destination->dependencies, state->last_node);
+    }
+    memset(&state->pending_dependencies, 0,
+           sizeof(state->pending_dependencies));
+    state->has_last = true;
+    state->last_node = index;
+    return 1;
+}
+static void capture_ancestor_set(u32 node, TgpuRuntimeNodeSet *result)
+{
+    TgpuRuntimeNodeSet previous;
+    memset(result, 0, sizeof(*result));
+    runtime_nodes_set(result, node);
+    do {
+        previous = *result;
+        for (u32 index = 0; index < runtime_capture.node_count; index++) {
+            if (runtime_nodes_has(result, index)) {
+                runtime_nodes_or(result,
+                    &runtime_capture.nodes[index].dependencies);
+            }
+        }
+    } while (!runtime_nodes_equal(result, &previous));
+}
 tgpuError_t tgpuGetDeviceCount(int *count)
 {
     TgpuDeviceProperties properties;
     tgpuError_t status;
-
     runtime_initialize();
     if (!count) {
         return remember_error(tgpuErrorInvalidValue);
@@ -179,7 +416,6 @@ tgpuError_t tgpuGetDeviceCount(int *count)
     *count = status == tgpuSuccess ? 1 : 0;
     return remember_error(status);
 }
-
 tgpuError_t tgpuRuntimeGetDeviceProperties(tgpuDeviceProp *properties,
                                            int device)
 {
@@ -189,11 +425,9 @@ tgpuError_t tgpuRuntimeGetDeviceProperties(tgpuDeviceProp *properties,
     }
     return remember_error(tgpuGetDeviceProperties(properties));
 }
-
 tgpuError_t tgpuSetDevice(int device)
 {
     tgpuError_t status;
-
     runtime_initialize();
     if (device != 0 || (runtime_context && runtime_device != device)) {
         return remember_error(tgpuErrorInvalidValue);
@@ -202,11 +436,9 @@ tgpuError_t tgpuSetDevice(int device)
     status = ensure_context();
     return remember_error(status);
 }
-
 tgpuError_t tgpuGetDevice(int *device)
 {
     tgpuError_t status;
-
     if (!device) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -216,11 +448,9 @@ tgpuError_t tgpuGetDevice(int *device)
     }
     return remember_error(status);
 }
-
 tgpuError_t tgpuGetCurrentContext(TgpuContext *context)
 {
     tgpuError_t status;
-
     if (!context) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -230,24 +460,20 @@ tgpuError_t tgpuGetCurrentContext(TgpuContext *context)
     }
     return remember_error(status);
 }
-
 tgpuError_t tgpuDeviceSynchronize(void)
 {
     tgpuError_t status = ensure_context();
-
     if (status == tgpuSuccess) {
         status = tgpuContextSynchronize(runtime_context);
     }
     return remember_error(status);
 }
-
 tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size)
 {
     TgpuRuntimeAllocation *slot = NULL;
     TgpuMemory memory;
     u64 address;
     tgpuError_t status;
-
     if (!device_pointer || !size) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -278,12 +504,53 @@ tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size)
     *device_pointer = (void *)address;
     return remember_error(tgpuSuccess);
 }
-
+tgpuError_t tgpuImportPreloaded(TgpuPreloadKind kind,
+                                void **device_pointer, size_t *size)
+{
+    TgpuRuntimeAllocation *slot = NULL;
+    TgpuMemory memory;
+    u64 address;
+    u64 imported_size;
+    tgpuError_t status;
+    if (!device_pointer || !size ||
+        (kind != TGPU_PRELOAD_WEIGHTS && kind != TGPU_PRELOAD_SINCOS)) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    *device_pointer = NULL;
+    *size = 0;
+    status = ensure_context();
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    for (u32 index = 0; index < TGPU_RUNTIME_MAX_ALLOCATIONS; index++) {
+        if (!runtime_allocations[index].active) {
+            slot = &runtime_allocations[index];
+            break;
+        }
+    }
+    if (!slot) {
+        return remember_error(tgpuErrorMemoryAllocation);
+    }
+    status = tgpuPreloadImport(runtime_context, kind, &memory,
+                               &address, &imported_size);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    *slot = (TgpuRuntimeAllocation) {
+        .active = true,
+        .context = runtime_context,
+        .memory = memory,
+        .address = address,
+        .size = imported_size,
+    };
+    *device_pointer = (void *)address;
+    *size = imported_size;
+    return remember_error(tgpuSuccess);
+}
 tgpuError_t tgpuRuntimeFree(void *device_pointer)
 {
     TgpuRuntimeAllocation *allocation;
     tgpuError_t status;
-
     if (!device_pointer || ensure_context() != tgpuSuccess) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -297,14 +564,12 @@ tgpuError_t tgpuRuntimeFree(void *device_pointer)
     }
     return remember_error(status);
 }
-
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
                               size_t size, tgpuMemcpyKind kind)
 {
     TgpuRuntimeAllocation *allocation;
     u64 offset;
     tgpuError_t status;
-
     if (!destination || !source || !size) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -320,7 +585,6 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
         bool destination_device =
             find_allocation(destination, size, false) != NULL;
         bool source_device = find_allocation(source, size, false) != NULL;
-
         kind = destination_device && !source_device
              ? tgpuMemcpyHostToDevice :
                !destination_device && source_device
@@ -357,7 +621,6 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
     return remember_error(kind == tgpuMemcpyDeviceToDevice
         ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
 }
-
 tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
                                    size_t size, tgpuMemcpyKind kind,
                                    tgpuStream_t stream)
@@ -365,7 +628,6 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
     TgpuRuntimeAllocation *allocation;
     u64 offset;
     tgpuError_t status;
-
     if (!destination || !source || !size) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -377,13 +639,49 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
         bool destination_device =
             find_allocation(destination, size, false) != NULL;
         bool source_device = find_allocation(source, size, false) != NULL;
-
         kind = destination_device && !source_device
              ? tgpuMemcpyHostToDevice :
                !destination_device && source_device
              ? tgpuMemcpyDeviceToHost :
                !destination_device && !source_device
              ? tgpuMemcpyHostToHost : tgpuMemcpyDeviceToDevice;
+    }
+    if (runtime_capture.active && capture_find_stream(stream)) {
+        TgpuGraphNode node;
+        const void *host_pointer;
+        int captured;
+        if (kind == tgpuMemcpyHostToDevice) {
+            allocation = find_allocation(destination, size, false);
+            host_pointer = source;
+            if (!allocation ||
+                !find_host_region(host_pointer, size, false)) {
+                capture_invalidate(tgpuErrorNotSupported);
+                return remember_error(tgpuErrorNotSupported);
+            }
+            offset = (u64)destination - allocation->address;
+        } else if (kind == tgpuMemcpyDeviceToHost) {
+            allocation = find_allocation(source, size, false);
+            host_pointer = destination;
+            if (!allocation ||
+                !find_host_region(host_pointer, size, false)) {
+                capture_invalidate(tgpuErrorNotSupported);
+                return remember_error(tgpuErrorNotSupported);
+            }
+            offset = (u64)source - allocation->address;
+        } else {
+            capture_invalidate(tgpuErrorNotSupported);
+            return remember_error(tgpuErrorNotSupported);
+        }
+        memset(&node, 0, sizeof(node));
+        node.type = TGPU_GRAPH_NODE_MEMCPY;
+        node.payload.memcpy.memory = allocation->memory;
+        node.payload.memcpy.kind = kind == tgpuMemcpyHostToDevice
+            ? TGPU_MEMCPY_HOST_TO_DEVICE : TGPU_MEMCPY_DEVICE_TO_HOST;
+        node.payload.memcpy.memory_offset = offset;
+        node.payload.memcpy.user_ptr = (u64)host_pointer;
+        node.payload.memcpy.size = size;
+        captured = capture_append_node(stream, &node);
+        return remember_error(captured == 1 ? tgpuSuccess : captured);
     }
     if (kind == tgpuMemcpyHostToHost) {
         /* NVIDIA likewise defines H2H Async as host-synchronous.  Validate
@@ -420,7 +718,6 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
     return remember_error(kind == tgpuMemcpyDeviceToDevice
         ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
 }
-
 tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
                                      size_t destination_pitch,
                                      const void *source,
@@ -434,7 +731,6 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
     size_t source_span;
     u64 offset;
     tgpuError_t status;
-
     if (!destination || !source ||
         runtime_rectangle_span(destination_pitch, width, height,
                                &destination_span) != 0 ||
@@ -451,13 +747,16 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
             find_allocation(destination, destination_span, false) != NULL;
         bool source_device =
             find_allocation(source, source_span, false) != NULL;
-
         kind = destination_device && !source_device
              ? tgpuMemcpyHostToDevice :
                !destination_device && source_device
              ? tgpuMemcpyDeviceToHost :
                !destination_device && !source_device
              ? tgpuMemcpyHostToHost : tgpuMemcpyDeviceToDevice;
+    }
+    if (runtime_capture.active && capture_find_stream(stream)) {
+        capture_invalidate(tgpuErrorNotSupported);
+        return remember_error(tgpuErrorNotSupported);
     }
     if (kind == tgpuMemcpyHostToHost) {
         status = tgpuStreamQuery(runtime_context, stream);
@@ -497,13 +796,11 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
     return remember_error(kind == tgpuMemcpyDeviceToDevice
         ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
 }
-
 tgpuError_t tgpuRuntimeMallocHost(void **pointer, size_t size)
 {
     TgpuRuntimeHostRegion *slot = NULL;
     TgpuHostMemory host_memory;
     tgpuError_t status;
-
     if (!pointer || !size) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -537,12 +834,10 @@ tgpuError_t tgpuRuntimeMallocHost(void **pointer, size_t size)
     };
     return remember_error(tgpuSuccess);
 }
-
 tgpuError_t tgpuRuntimeFreeHost(void *pointer)
 {
     TgpuRuntimeHostRegion *region;
     tgpuError_t status;
-
     if (!pointer) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -560,13 +855,11 @@ tgpuError_t tgpuRuntimeFreeHost(void *pointer)
     }
     return remember_error(status);
 }
-
 tgpuError_t tgpuRuntimeHostRegister(void *pointer, size_t size, u32 flags)
 {
     TgpuRuntimeHostRegion *slot = NULL;
     TgpuHostMemory host_memory;
     tgpuError_t status;
-
     if (!pointer || !size || flags != tgpuHostRegisterDefault) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -601,12 +894,10 @@ tgpuError_t tgpuRuntimeHostRegister(void *pointer, size_t size, u32 flags)
     };
     return remember_error(tgpuSuccess);
 }
-
 tgpuError_t tgpuRuntimeHostUnregister(void *pointer)
 {
     TgpuRuntimeHostRegion *region;
     tgpuError_t status;
-
     if (!pointer) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -625,96 +916,37 @@ tgpuError_t tgpuRuntimeHostUnregister(void *pointer)
     }
     return remember_error(status);
 }
-
-tgpuError_t tgpuRuntimeStreamCreate(tgpuStream_t *stream)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamCreate(runtime_context, stream);
-    }
-    return remember_error(status);
+#define RUNTIME_FORWARD(name, declaration, call) \
+tgpuError_t name declaration \
+{ \
+    tgpuError_t status = ensure_context(); \
+    return remember_error(status == tgpuSuccess ? (call) : status); \
 }
-
-tgpuError_t tgpuRuntimeStreamCreateWithFlags(tgpuStream_t *stream,
-                                             u32 flags)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamCreateWithFlags(runtime_context, stream, flags);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeStreamCreateWithPriority(tgpuStream_t *stream,
-                                                u32 flags, int priority)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamCreateWithPriority(runtime_context, stream,
-                                              flags, priority);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeStreamDestroy(tgpuStream_t stream)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamDestroy(runtime_context, stream);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeStreamQuery(tgpuStream_t stream)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamQuery(runtime_context, stream);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeStreamSynchronize(tgpuStream_t stream)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamSynchronize(runtime_context, stream);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeStreamGetFlags(tgpuStream_t stream, u32 *flags)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamGetFlags(runtime_context, stream, flags);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeStreamGetPriority(tgpuStream_t stream,
-                                         int *priority)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamGetPriority(runtime_context, stream, priority);
-    }
-    return remember_error(status);
-}
-
+RUNTIME_FORWARD(tgpuRuntimeStreamCreate, (tgpuStream_t *stream),
+                tgpuStreamCreate(runtime_context, stream))
+RUNTIME_FORWARD(tgpuRuntimeStreamCreateWithFlags,
+                (tgpuStream_t *stream, u32 flags),
+                tgpuStreamCreateWithFlags(runtime_context, stream, flags))
+RUNTIME_FORWARD(tgpuRuntimeStreamCreateWithPriority,
+                (tgpuStream_t *stream, u32 flags, int priority),
+                tgpuStreamCreateWithPriority(runtime_context, stream,
+                                             flags, priority))
+RUNTIME_FORWARD(tgpuRuntimeStreamDestroy, (tgpuStream_t stream),
+                tgpuStreamDestroy(runtime_context, stream))
+RUNTIME_FORWARD(tgpuRuntimeStreamQuery, (tgpuStream_t stream),
+                tgpuStreamQuery(runtime_context, stream))
+RUNTIME_FORWARD(tgpuRuntimeStreamSynchronize, (tgpuStream_t stream),
+                tgpuStreamSynchronize(runtime_context, stream))
+RUNTIME_FORWARD(tgpuRuntimeStreamGetFlags,
+                (tgpuStream_t stream, u32 *flags),
+                tgpuStreamGetFlags(runtime_context, stream, flags))
+RUNTIME_FORWARD(tgpuRuntimeStreamGetPriority,
+                (tgpuStream_t stream, int *priority),
+                tgpuStreamGetPriority(runtime_context, stream, priority))
 tgpuError_t tgpuDeviceGetStreamPriorityRange(int *least_priority,
                                              int *greatest_priority)
 {
     tgpuError_t status = ensure_context();
-
     if (status == tgpuSuccess) {
         status = tgpuStreamGetPriorityRange(runtime_context,
                                             least_priority,
@@ -722,80 +954,167 @@ tgpuError_t tgpuDeviceGetStreamPriorityRange(int *least_priority,
     }
     return remember_error(status);
 }
-
 tgpuError_t tgpuRuntimeStreamWaitEvent(tgpuStream_t stream,
                                        tgpuEvent_t event, u32 flags)
 {
     tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuStreamWaitEvent(runtime_context, stream,
-                                     event, flags);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
     }
+    if (runtime_capture.active) {
+        TgpuRuntimeCaptureEvent *captured = capture_find_event(event);
+        TgpuRuntimeCaptureStream *target = capture_find_stream(stream);
+        if (flags || (!captured && target)) {
+            capture_invalidate(tgpuErrorInvalidValue);
+            return remember_error(tgpuErrorInvalidValue);
+        }
+        if (captured) {
+            target = capture_add_stream(stream);
+            if (!target) {
+                capture_invalidate(tgpuErrorResourceBusy);
+                return remember_error(tgpuErrorResourceBusy);
+            }
+            runtime_nodes_or(&target->pending_dependencies,
+                             &captured->dependencies);
+            return remember_error(tgpuSuccess);
+        }
+    }
+    status = tgpuStreamWaitEvent(runtime_context, stream, event, flags);
     return remember_error(status);
 }
-
-tgpuError_t tgpuRuntimeEventCreate(tgpuEvent_t *event)
+tgpuError_t tgpuRuntimeStreamBeginCapture(tgpuStream_t stream,
+                                          tgpuStreamCaptureMode mode)
 {
     tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuEventCreate(runtime_context, event);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
     }
-    return remember_error(status);
+    if (runtime_capture.active || stream == tgpuStreamDefault ||
+        (mode != tgpuStreamCaptureModeGlobal &&
+         mode != tgpuStreamCaptureModeThreadLocal &&
+         mode != tgpuStreamCaptureModeRelaxed)) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    status = tgpuStreamQuery(runtime_context, stream);
+    if (status != tgpuSuccess && status != tgpuErrorNotReady) {
+        return remember_error(status);
+    }
+    memset(&runtime_capture, 0, sizeof(runtime_capture));
+    runtime_capture.active = true;
+    runtime_capture.origin_stream = stream;
+    runtime_capture.error = tgpuSuccess;
+    if (!capture_add_stream(stream)) {
+        memset(&runtime_capture, 0, sizeof(runtime_capture));
+        return remember_error(tgpuErrorResourceBusy);
+    }
+    return remember_error(tgpuSuccess);
 }
-
-tgpuError_t tgpuRuntimeEventCreateWithFlags(tgpuEvent_t *event, u32 flags)
+tgpuError_t tgpuRuntimeStreamEndCapture(tgpuStream_t stream,
+                                        tgpuGraph_t *graph)
 {
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuEventCreateWithFlags(runtime_context, event, flags);
+    TgpuRuntimeCaptureStream *origin;
+    TgpuRuntimeGraph *slot = NULL;
+    TgpuRuntimeNodeSet ancestors;
+    tgpuError_t status = tgpuSuccess;
+    if (!graph || !runtime_capture.active ||
+        stream != runtime_capture.origin_stream) {
+        return remember_error(tgpuErrorInvalidValue);
     }
+    *graph = 0;
+    origin = capture_find_stream(stream);
+    if (runtime_capture.invalidated) {
+        status = runtime_capture.error;
+    } else if (!origin || !origin->has_last || !runtime_capture.node_count) {
+        status = tgpuErrorInvalidValue;
+    } else {
+        capture_ancestor_set(origin->last_node, &ancestors);
+        for (u32 index = 0;
+             index < TGPU_RUNTIME_CAPTURE_STREAMS; index++) {
+            TgpuRuntimeCaptureStream *state =
+                &runtime_capture.streams[index];
+            if (state->active && state->stream != stream &&
+                state->has_last &&
+                !runtime_nodes_has(&ancestors, state->last_node)) {
+                status = tgpuErrorInvalidValue;
+                break;
+            }
+        }
+    }
+    if (status == tgpuSuccess) {
+        for (u32 index = 0; index < TGPU_RUNTIME_MAX_GRAPHS; index++) {
+            if (!runtime_graphs[index].active) {
+                slot = &runtime_graphs[index];
+                slot->generation = runtime_next_generation(
+                    slot->generation);
+                slot->active = true;
+                slot->node_count = runtime_capture.node_count;
+                memcpy(slot->nodes, runtime_capture.nodes,
+                       slot->node_count * sizeof(slot->nodes[0]));
+                *graph = runtime_graph_handle(index, slot->generation);
+                break;
+            }
+        }
+        if (!slot) {
+            status = tgpuErrorMemoryAllocation;
+        }
+    }
+    memset(&runtime_capture, 0, sizeof(runtime_capture));
     return remember_error(status);
 }
-
-tgpuError_t tgpuRuntimeEventDestroy(tgpuEvent_t event)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuEventDestroy(runtime_context, event);
-    }
-    return remember_error(status);
-}
-
+RUNTIME_FORWARD(tgpuRuntimeEventCreate, (tgpuEvent_t *event),
+                tgpuEventCreate(runtime_context, event))
+RUNTIME_FORWARD(tgpuRuntimeEventCreateWithFlags,
+                (tgpuEvent_t *event, u32 flags),
+                tgpuEventCreateWithFlags(runtime_context, event, flags))
+RUNTIME_FORWARD(tgpuRuntimeEventDestroy, (tgpuEvent_t event),
+                tgpuEventDestroy(runtime_context, event))
 tgpuError_t tgpuRuntimeEventRecord(tgpuEvent_t event,
                                    tgpuStream_t stream)
 {
     tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuEventRecord(runtime_context, event, stream);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
     }
+    if (runtime_capture.active && capture_find_stream(stream)) {
+        TgpuRuntimeCaptureStream *source = capture_find_stream(stream);
+        TgpuRuntimeCaptureEvent *captured = capture_find_event(event);
+        TgpuGraphNode node;
+        int node_status;
+        if (!captured) {
+            for (u32 index = 0;
+                 index < TGPU_RUNTIME_CAPTURE_EVENTS; index++) {
+                if (!runtime_capture.events[index].active) {
+                    captured = &runtime_capture.events[index];
+                    break;
+                }
+            }
+        }
+        if (!captured) {
+            capture_invalidate(tgpuErrorResourceBusy);
+            return remember_error(tgpuErrorResourceBusy);
+        }
+        memset(&node, 0, sizeof(node));
+        node.type = TGPU_GRAPH_NODE_EVENT_RECORD;
+        node.payload.event.event = event;
+        node_status = capture_append_node(stream, &node);
+        if (node_status != 1) {
+            return remember_error(node_status);
+        }
+        source = capture_find_stream(stream);
+        captured->active = true;
+        captured->event = event;
+        memset(&captured->dependencies, 0,
+               sizeof(captured->dependencies));
+        runtime_nodes_set(&captured->dependencies, source->last_node);
+        return remember_error(tgpuSuccess);
+    }
+    status = tgpuEventRecord(runtime_context, event, stream);
     return remember_error(status);
 }
-
-tgpuError_t tgpuRuntimeEventQuery(tgpuEvent_t event)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuEventQuery(runtime_context, event);
-    }
-    return remember_error(status);
-}
-
-tgpuError_t tgpuRuntimeEventSynchronize(tgpuEvent_t event)
-{
-    tgpuError_t status = ensure_context();
-
-    if (status == tgpuSuccess) {
-        status = tgpuEventSynchronize(runtime_context, event);
-    }
-    return remember_error(status);
-}
-
+RUNTIME_FORWARD(tgpuRuntimeEventQuery, (tgpuEvent_t event),
+                tgpuEventQuery(runtime_context, event))
+RUNTIME_FORWARD(tgpuRuntimeEventSynchronize, (tgpuEvent_t event),
+                tgpuEventSynchronize(runtime_context, event))
 /* Convert nanoseconds/1,000,000 to a positive IEEE-754 binary32 value using
  * integer arithmetic.  RVOS user programs use an RV64IMAC soft-float ABI and
  * are linked without libgcc, so emitting an ordinary float division here
@@ -805,20 +1124,17 @@ static u32 event_milliseconds_bits(u64 nanoseconds)
     const u64 divisor = 1000000ULL;
     u64 significand;
     int exponent;
-
     if (!nanoseconds) {
         return 0;
     }
     if (nanoseconds >= divisor) {
         u64 whole = nanoseconds / divisor;
-
         exponent = 0;
         while (whole >>= 1) {
             exponent++;
         }
     } else {
         u64 scaled = nanoseconds;
-
         exponent = 0;
         do {
             scaled <<= 1;
@@ -828,7 +1144,6 @@ static u32 event_milliseconds_bits(u64 nanoseconds)
     if (exponent >= 23) {
         u64 rounding_divisor = divisor << (exponent - 23);
         u64 remainder;
-
         significand = nanoseconds / rounding_divisor;
         remainder = nanoseconds % rounding_divisor;
         if (remainder > rounding_divisor / 2 ||
@@ -840,7 +1155,6 @@ static u32 event_milliseconds_bits(u64 nanoseconds)
         u32 shift = (u32)(23 - exponent);
         u64 numerator = nanoseconds << shift;
         u64 remainder;
-
         significand = numerator / divisor;
         remainder = numerator % divisor;
         if (remainder > divisor / 2 ||
@@ -855,7 +1169,6 @@ static u32 event_milliseconds_bits(u64 nanoseconds)
     return (u32)(exponent + 127) << 23 |
            ((u32)significand & 0x7fffffU);
 }
-
 tgpuError_t tgpuRuntimeEventElapsedTime(float *milliseconds,
                                         tgpuEvent_t start,
                                         tgpuEvent_t stop)
@@ -863,7 +1176,6 @@ tgpuError_t tgpuRuntimeEventElapsedTime(float *milliseconds,
     u64 elapsed_ns;
     u32 bits;
     tgpuError_t status;
-
     if (!milliseconds) {
         return remember_error(tgpuErrorInvalidValue);
     }
@@ -878,7 +1190,125 @@ tgpuError_t tgpuRuntimeEventElapsedTime(float *milliseconds,
     }
     return remember_error(status);
 }
-
+tgpuError_t tgpuRuntimeGraphInstantiate(tgpuGraphExec_t *graph_exec,
+                                        tgpuGraph_t graph)
+{
+    TgpuRuntimeGraph *source;
+    TgpuRuntimeGraphExec *destination = NULL;
+    TgpuRuntimeNodeSet remaining;
+    TgpuRuntimeNodeSet valid;
+    u32 ordered_count = 0;
+    if (!graph_exec) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    *graph_exec = 0;
+    runtime_initialize();
+    source = runtime_get_graph(graph);
+    if (!source || !source->node_count ||
+        source->node_count > TGPU_GRAPH_MAX_NODES) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    for (u32 index = 0; index < TGPU_RUNTIME_MAX_GRAPH_EXECS; index++) {
+        if (!runtime_graph_execs[index].active) {
+            destination = &runtime_graph_execs[index];
+            destination->generation = runtime_next_generation(
+                destination->generation);
+            break;
+        }
+    }
+    if (!destination) {
+        return remember_error(tgpuErrorMemoryAllocation);
+    }
+    remaining = runtime_node_mask(source->node_count);
+    valid = remaining;
+    while (!runtime_nodes_empty(&remaining)) {
+        bool progress = false;
+        for (u32 index = 0; index < source->node_count; index++) {
+            const TgpuRuntimeNodeSet *dependencies =
+                &source->nodes[index].dependencies;
+            if (!runtime_nodes_has(&remaining, index)) {
+                continue;
+            }
+            for (u32 word = 0; word < TGPU_RUNTIME_NODE_WORDS; word++) {
+                if (dependencies->words[word] & ~valid.words[word]) {
+                    return remember_error(tgpuErrorInvalidValue);
+                }
+            }
+            if (runtime_nodes_intersect(dependencies, &remaining)) {
+                continue;
+            }
+            runtime_instantiate_nodes[ordered_count++] =
+                source->nodes[index].node;
+            runtime_nodes_clear(&remaining, index);
+            progress = true;
+        }
+        if (!progress) {
+            return remember_error(tgpuErrorInvalidValue);
+        }
+    }
+    tgpuError_t instantiate_status = tgpuGraphInstantiateNodes(
+        runtime_context, runtime_instantiate_nodes, ordered_count,
+        &destination->kmd_exec);
+    if (instantiate_status != tgpuSuccess) {
+        destination->kmd_exec = 0;
+        return remember_error(instantiate_status);
+    }
+    destination->active = true;
+    *graph_exec = runtime_graph_handle(
+        (u32)(destination - runtime_graph_execs),
+        destination->generation);
+    return remember_error(tgpuSuccess);
+}
+tgpuError_t tgpuRuntimeGraphLaunch(tgpuGraphExec_t graph_exec,
+                                   tgpuStream_t stream)
+{
+    TgpuRuntimeGraphExec *executable;
+    tgpuError_t status = ensure_context();
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    if (runtime_capture.active && capture_find_stream(stream)) {
+        capture_invalidate(tgpuErrorNotSupported);
+        return remember_error(tgpuErrorNotSupported);
+    }
+    executable = runtime_get_graph_exec(graph_exec);
+    if (!executable) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    status = tgpuGraphLaunchExecutable(runtime_context, stream,
+                                       executable->kmd_exec);
+    return remember_error(status);
+}
+tgpuError_t tgpuRuntimeGraphDestroy(tgpuGraph_t graph)
+{
+    TgpuRuntimeGraph *object;
+    runtime_initialize();
+    object = runtime_get_graph(graph);
+    if (!object) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    object->active = false;
+    object->node_count = 0;
+    memset(object->nodes, 0, sizeof(object->nodes));
+    return remember_error(tgpuSuccess);
+}
+tgpuError_t tgpuRuntimeGraphExecDestroy(tgpuGraphExec_t graph_exec)
+{
+    TgpuRuntimeGraphExec *object;
+    runtime_initialize();
+    object = runtime_get_graph_exec(graph_exec);
+    if (!object) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    tgpuError_t status = tgpuGraphDestroyExecutable(
+        runtime_context, object->kmd_exec);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    object->active = false;
+    object->kmd_exec = 0;
+    return remember_error(tgpuSuccess);
+}
 tgpuError_t tgpuLaunchKernelById(u32 kernel_id,
                                  const void *device_arguments,
                                  tgpuDim3 grid_dimension,
@@ -895,7 +1325,6 @@ tgpuError_t tgpuLaunchKernelById(u32 kernel_id,
     };
     u64 offset;
     tgpuError_t status = ensure_context();
-
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
@@ -904,12 +1333,29 @@ tgpuError_t tgpuLaunchKernelById(u32 kernel_id,
         return remember_error(tgpuErrorInvalidValue);
     }
     offset = (u64)device_arguments - allocation->address;
+    if (runtime_capture.active && capture_find_stream(stream)) {
+        TgpuGraphNode node;
+        int captured;
+        memset(&node, 0, sizeof(node));
+        node.type = TGPU_GRAPH_NODE_KERNEL;
+        node.payload.kernel.kernel_id = kernel_id;
+        node.payload.kernel.args_memory = allocation->memory;
+        node.payload.kernel.args_offset = offset;
+        node.payload.kernel.grid[0] = grid_dimension.x;
+        node.payload.kernel.grid[1] = grid_dimension.y;
+        node.payload.kernel.grid[2] = grid_dimension.z;
+        node.payload.kernel.block[0] = block_dimension.x;
+        node.payload.kernel.block[1] = block_dimension.y;
+        node.payload.kernel.block[2] = block_dimension.z;
+        node.payload.kernel.shared_memory = (u32)shared_memory;
+        captured = capture_append_node(stream, &node);
+        return remember_error(captured == 1 ? tgpuSuccess : captured);
+    }
     status = tgpuLaunchKernel(runtime_context, stream, kernel_id,
                               allocation->memory, offset,
                               grid, block, (u32)shared_memory);
     return remember_error(status);
 }
-
 const char *tgpuGetErrorName(tgpuError_t error)
 {
     runtime_initialize();
@@ -926,7 +1372,6 @@ const char *tgpuGetErrorName(tgpuError_t error)
     default: return "tgpuErrorUnknown";
     }
 }
-
 const char *tgpuGetErrorString(tgpuError_t error)
 {
     runtime_initialize();
@@ -943,16 +1388,13 @@ const char *tgpuGetErrorString(tgpuError_t error)
     default: return "unrecognized tgpu error";
     }
 }
-
 tgpuError_t tgpuGetLastError(void)
 {
     runtime_initialize();
     tgpuError_t error = runtime_last_error;
-
     runtime_last_error = tgpuSuccess;
     return error;
 }
-
 tgpuError_t tgpuPeekAtLastError(void)
 {
     runtime_initialize();

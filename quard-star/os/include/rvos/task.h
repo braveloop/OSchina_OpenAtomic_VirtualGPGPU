@@ -38,6 +38,10 @@ u64 current_user_token();
 void schedule();
 /* 调度器启动后，阻塞当前任务；没有其它可运行任务时返回 false。 */
 bool task_block_current(void);
+/* Permanently remove the current user task from the run queue. */
+void task_exit_current(void) __attribute__((noreturn));
+void task_boot_gate_complete(void);
+void task_boot_gate_wait(void);
 /* IRQ/定时器上下文只负责把 Blocked 任务重新放回 Ready。 */
 void task_wake(TaskControlBlock *task);
 TaskControlBlock *task_current(void);

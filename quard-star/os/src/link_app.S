@@ -3,13 +3,12 @@
 .section .data
 .global _num_app
 _num_app:
-.quad 5
+.quad 4
 .quad app_0_start
 .quad app_1_start
 .quad app_2_start
 .quad app_3_start
-.quad app_4_start
-.quad app_4_end
+.quad app_3_end
 .section .data
 .global app_0_start
 .global app_0_end
@@ -36,12 +35,5 @@ app_2_end:
 .global app_3_end
 .align 3
 app_3_start:
-.incbin "../user/bin/time"
+.incbin "../user/bin/tgpuqwen"
 app_3_end:
-.section .data
-.global app_4_start
-.global app_4_end
-.align 3
-app_4_start:
-.incbin "../user/bin/write"
-app_4_end:

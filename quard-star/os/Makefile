@@ -78,7 +78,6 @@ SRCS_C = \
 	weights.c \
 	test_preload.c \
 	test_dma.c \
-	qwen.c \
 
 INCLUDE:=-I./include
 SRC:=./src

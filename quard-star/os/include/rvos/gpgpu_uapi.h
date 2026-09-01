@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          7U
+#define TGPU_UAPI_VERSION          10U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -29,6 +29,7 @@ typedef u32 TgpuStream;
 typedef u32 TgpuEvent;
 typedef u32 TgpuVaReservation;
 typedef u32 TgpuHostMemory;
+typedef u32 TgpuGraphExecutable;
 typedef u64 TgpuVmFence;
 
 typedef enum {
@@ -70,6 +71,10 @@ typedef enum {
     TGPU_OP_HOST_UNREGISTER,
     TGPU_OP_EVENT_CREATE_FLAGS,
     TGPU_OP_EVENT_ELAPSED_TIME,
+    TGPU_OP_GRAPH_LAUNCH,
+    TGPU_OP_PRELOAD_IMPORT,
+    TGPU_OP_GRAPH_INSTANTIATE,
+    TGPU_OP_GRAPH_EXEC_DESTROY,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -85,6 +90,8 @@ typedef enum {
 #define TGPU_CAP_HOST_PINNED       (1U << 10)
 #define TGPU_CAP_EVENT_MARKER      (1U << 11)
 #define TGPU_CAP_EVENT_TIMING      (1U << 12)
+#define TGPU_CAP_GRAPH             (1U << 13)
+#define TGPU_CAP_PRELOAD_IMPORT    (1U << 14)
 #define TGPU_STREAM_NON_BLOCKING   (1U << 0)
 #define TGPU_STREAM_FLAG_MASK      TGPU_STREAM_NON_BLOCKING
 #define TGPU_STREAM_PRIORITY_GREATEST (-1)
@@ -102,6 +109,7 @@ typedef enum {
 #define TGPU_VM_PERMISSION_MASK    (TGPU_VM_READ | TGPU_VM_WRITE | \
                                     TGPU_VM_EXEC)
 #define TGPU_VM_BIND_MAX_OPS       32U
+#define TGPU_GRAPH_MAX_NODES       256U
 
 typedef enum {
     TGPU_VM_BIND_MAP = 1,
@@ -113,6 +121,17 @@ typedef enum {
     TGPU_MEMCPY_HOST_TO_DEVICE = 1,
     TGPU_MEMCPY_DEVICE_TO_HOST = 2,
 } TgpuMemcpyKind;
+
+typedef enum {
+    TGPU_GRAPH_NODE_KERNEL = 1,
+    TGPU_GRAPH_NODE_MEMCPY = 2,
+    TGPU_GRAPH_NODE_EVENT_RECORD = 3,
+} TgpuGraphNodeType;
+
+typedef enum {
+    TGPU_PRELOAD_WEIGHTS = 1,
+    TGPU_PRELOAD_SINCOS = 2,
+} TgpuPreloadKind;
 
 typedef struct {
     u32 version;
@@ -279,6 +298,76 @@ typedef struct {
     u64 elapsed_ns;
 } TgpuEventElapsedTimeRequest;
 
+/* Instantiation transfers the topologically sorted template once.  KMD owns
+ * the resulting executable until GRAPH_EXEC_DESTROY or context teardown. */
+typedef struct {
+    u32 type;
+    u32 flags;
+    union {
+        struct {
+            u32 kernel_id;
+            TgpuMemory args_memory;
+            u64 args_offset;
+            u32 grid[3];
+            u32 block[3];
+            u32 shared_memory;
+            u32 reserved;
+        } kernel;
+        struct {
+            TgpuMemory memory;
+            u32 kind;
+            u64 memory_offset;
+            u64 user_ptr;
+            u64 size;
+            u64 reserved[2];
+        } memcpy;
+        struct {
+            TgpuEvent event;
+            u32 reserved0;
+            u64 reserved[5];
+        } event;
+    } payload;
+} TgpuGraphNode;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 node_count;
+    u32 flags;
+    u64 nodes;
+    TgpuGraphExecutable graph_exec;
+    u32 reserved;
+} TgpuGraphInstantiateRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuGraphExecutable graph_exec;
+    u32 flags;
+} TgpuGraphExecRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuStream stream;
+    TgpuGraphExecutable graph_exec;
+} TgpuGraphLaunchRequest;
+
+/* Import one immutable resource that the virtual device preloaded into
+ * VRAM.  The KMD selects the physical range from kind; user mode never gets
+ * to choose a BAR2 offset.  The returned BO is mapped read-only into the
+ * calling context's GPUVA and is released with the normal tgpuFree path. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 kind;
+    u32 flags;
+    TgpuMemory memory;
+    u32 reserved;
+    u64 device_ptr;
+    u64 size;
+} TgpuPreloadImportRequest;
+
 typedef struct {
     u32 version;
     TgpuContext context;
@@ -367,6 +456,16 @@ _Static_assert(sizeof(TgpuEventCreateRequest) == 16,
                "TgpuEventCreateRequest UAPI size changed");
 _Static_assert(sizeof(TgpuEventElapsedTimeRequest) == 24,
                "TgpuEventElapsedTimeRequest UAPI size changed");
+_Static_assert(sizeof(TgpuGraphNode) == 56,
+               "TgpuGraphNode UAPI size changed");
+_Static_assert(sizeof(TgpuGraphInstantiateRequest) == 32,
+               "TgpuGraphInstantiateRequest UAPI size changed");
+_Static_assert(sizeof(TgpuGraphExecRequest) == 16,
+               "TgpuGraphExecRequest UAPI size changed");
+_Static_assert(sizeof(TgpuGraphLaunchRequest) == 16,
+               "TgpuGraphLaunchRequest UAPI size changed");
+_Static_assert(sizeof(TgpuPreloadImportRequest) == 40,
+               "TgpuPreloadImportRequest UAPI size changed");
 _Static_assert(sizeof(TgpuVaRequest) == 40,
                "TgpuVaRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemoryCreateRequest) == 24,

@@ -431,6 +431,8 @@ struct GPGPUState {
     uint8_t *vram_ptr;              /* 显存数据指针 */
     bool vram_is_mmap;              /* 稀疏地址空间/文件后备权重 */
     GThreadPool *fast_pool;         /* 持久化host算子工作线程 */
+    float *fast_scratch;            /* 串行Fast命令共享的64字节对齐scratch */
+    uint64_t fast_scratch_floats;
     GPGPUFastMapping fast_mappings[GPGPU_FAST_MAPPING_ENTRIES];
     uint64_t fast_mapping_clock;
     uint32_t fast_mapping_entries;
@@ -460,9 +462,12 @@ struct GPGPUState {
 
     /*-- RVOS command ring (VRAM descriptors + BAR4 doorbell) --*/
     GPGPURingState ring;
+    GPGPUCommand ib_commands[GPGPU_IB_MAX_COMMANDS];
     QEMUTimer *ring_timer;
+    QEMUBH *ring_bh;
     uint32_t reset_generation;
     uint32_t fault_inject;
+    uint32_t async_delay_once_ns;
 
     /* Explicitly reset performance/traffic attribution counters. */
     GPGPUPerfState perf;
@@ -486,7 +491,7 @@ struct GPGPUState {
 };
 
 int gpgpu_fast_exec_kernel(GPGPUState *s);
-void gpgpu_fast_init(GPGPUState *s);
+bool gpgpu_fast_init(GPGPUState *s);
 void gpgpu_fast_cleanup(GPGPUState *s);
 void gpgpu_fast_mapping_reset(GPGPUState *s);
 void gpgpu_fast_mapping_invalidate_context(GPGPUState *s,

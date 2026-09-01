@@ -37,6 +37,10 @@ typedef struct GPGPUDevice {
     volatile u64 irq_dma_events;
     volatile u64 irq_error_events;
     volatile u32 irq_error_latched;
+    u64 wait_calls;
+    u64 wait_ticks;
+    u64 wait_block_calls;
+    u64 wait_idle_calls;
     GpuWaiter waiters[GPU_MAX_WAITERS];
     bool async_ring;
 } GPGPUDevice;
@@ -469,6 +473,21 @@ static int validate_command(const GPGPUCommand *command)
     if (!command) {
         return -1;
     }
+    if (command->opcode == GPGPU_CMD_INDIRECT) {
+        return command->version != GPGPU_CMD_VERSION ||
+               !command->kernel_addr ||
+               (command->kernel_addr & (GPGPU_CMD_SIZE - 1)) ||
+               !command->grid_dim[0] ||
+               command->grid_dim[0] > GPGPU_IB_MAX_COMMANDS ||
+               command->kernel_args || command->grid_dim[1] ||
+               command->grid_dim[2] || command->block_dim[0] ||
+               command->block_dim[1] || command->block_dim[2] ||
+               command->shared_mem_size ||
+               (command->flags & ~GPGPU_CMD_FLAG_VALID_MASK) ||
+               (command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
+               ((command->flags & GPGPU_CMD_CONTEXT_MASK) >=
+                GPGPU_VM_MAX_CONTEXTS) ? -1 : 0;
+    }
     is_dma = command->opcode == GPGPU_CMD_DMA ||
              command->opcode == GPGPU_CMD_DMA_2D;
     is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
@@ -570,6 +589,25 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
 
     spin_unlock_irqrestore(&ring_submit_lock, flags);
     return status;
+}
+
+int gpu_submit_indirect(u64 ib_guest_pa, u32 command_count,
+                        u32 context_id, GpuFence *fence)
+{
+    GPGPUCommand command;
+
+    if (!ib_guest_pa || (ib_guest_pa & (GPGPU_CMD_SIZE - 1)) ||
+        !command_count || command_count > GPGPU_IB_MAX_COMMANDS ||
+        context_id >= GPGPU_VM_MAX_CONTEXTS || !fence) {
+        return -1;
+    }
+    memset(&command, 0, sizeof(command));
+    command.version = GPGPU_CMD_VERSION;
+    command.opcode = GPGPU_CMD_INDIRECT;
+    command.kernel_addr = ib_guest_pa;
+    command.grid_dim[0] = command_count;
+    command.flags = GPGPU_CMD_FLAG_VM | context_id;
+    return gpu_submit_batch(&command, 1, fence);
 }
 
 int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
@@ -717,6 +755,12 @@ u32 gpu_reset_generation(void)
     return mmio_read32(control_base + GPGPU_REG_RESET_GENERATION);
 }
 
+void gpu_delay_next_async_batch(u32 nanoseconds)
+{
+    mmio_write32(control_base + GPGPU_REG_ASYNC_DELAY_ONCE,
+                 nanoseconds);
+}
+
 static int gpu_timeout_recover(u64 seqno)
 {
     int result = gpu_check_seqno(seqno);
@@ -748,14 +792,20 @@ static int gpu_wait_idle(u64 seqno, u64 timeout_ticks)
 {
     u64 deadline = r_mtime() + timeout_ticks;
     reg_t old_sie = r_sie();
-    bool allow_wfi = (r_sstatus() & (1UL << 1)) != 0;
+    reg_t old_sstatus = r_sstatus();
     int result;
 
+    /* An ecall clears live SIE while saving the user interrupt state in
+     * SPIE.  Waiting from syscall context must therefore open a deliberate
+     * kernel interrupt window; testing old SIE and falling back to polling
+     * keeps the TCG vCPU runnable and can starve QEMU's ring BH. */
     sbi_set_timer(deadline);
     w_sie(old_sie | SIE_STIE);
+    w_sstatus(old_sstatus | SSTATUS_SIE);
     for (;;) {
         result = gpu_check_seqno(seqno);
         if (result) {
+            w_sstatus(old_sstatus);
             w_sie(old_sie);
             if (old_sie & SIE_STIE) {
                 set_next_trigger();
@@ -767,10 +817,9 @@ static int gpu_wait_idle(u64 seqno, u64 timeout_ticks)
         if (r_mtime() >= deadline) {
             break;
         }
-        if (allow_wfi) {
-            asm volatile("wfi" ::: "memory");
-        }
+        asm volatile("wfi" ::: "memory");
     }
+    w_sstatus(old_sstatus);
     w_sie(old_sie);
     if (old_sie & SIE_STIE) {
         set_next_trigger();
@@ -780,7 +829,7 @@ static int gpu_wait_idle(u64 seqno, u64 timeout_ticks)
     return gpu_timeout_recover(seqno);
 }
 
-static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
+static int gpu_wait_seqno_impl(u64 seqno, u64 timeout_ticks)
 {
     int result = gpu_check_seqno(seqno);
     TaskControlBlock *current;
@@ -804,6 +853,7 @@ static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
         slot->seqno = seqno;
         slot->deadline = r_mtime() + timeout_ticks;
         if (task_block_current()) {
+            device.wait_block_calls++;
             result = current->wait_result;
             if (result == -3) {
                 return gpu_timeout_recover(seqno);
@@ -821,7 +871,18 @@ static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
         }
     }
 
+    device.wait_idle_calls++;
     return gpu_wait_idle(seqno, timeout_ticks);
+}
+
+static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
+{
+    u64 started = r_mtime();
+    int result = gpu_wait_seqno_impl(seqno, timeout_ticks);
+
+    device.wait_calls++;
+    device.wait_ticks += r_mtime() - started;
+    return result;
 }
 
 int gpu_wait_fence(GpuFence *fence, u64 timeout_spins)
@@ -944,6 +1005,9 @@ void gpu_dump_stats(void)
     printk("GPU VM PERF ctx_inv=%lx range_inv=%lx\n",
            read_seqno(GPGPU_REG_PERF_TLB_CTX_INV_LO),
            read_seqno(GPGPU_REG_PERF_TLB_RANGE_INV_LO));
+    printk("GPU WAIT PERF calls=%lx ticks=%lx blocked=%lx idle=%lx\n",
+           device.wait_calls, device.wait_ticks,
+           device.wait_block_calls, device.wait_idle_calls);
     printk("GPU WARP PERF workers=%d batches=%lx jobs=%lx simt_insn=%lx "
            "lane_insn=%lx worker_busy_ns=%lx max_parallel=%d\n",
            mmio_read32(control_base + GPGPU_REG_WARP_WORKERS),

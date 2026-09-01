@@ -14,6 +14,8 @@
 typedef int tgpuError_t;
 typedef TgpuStream tgpuStream_t;
 typedef TgpuEvent tgpuEvent_t;
+typedef u32 tgpuGraph_t;
+typedef u32 tgpuGraphExec_t;
 typedef TgpuDeviceProperties tgpuDeviceProp;
 
 typedef struct tgpuDim3 {
@@ -30,6 +32,12 @@ typedef enum tgpuMemcpyKind {
     tgpuMemcpyDefault = 4,
 } tgpuMemcpyKind;
 
+typedef enum tgpuStreamCaptureMode {
+    tgpuStreamCaptureModeGlobal = 0,
+    tgpuStreamCaptureModeThreadLocal = 1,
+    tgpuStreamCaptureModeRelaxed = 2,
+} tgpuStreamCaptureMode;
+
 #define tgpuSuccess                    TGPU_SUCCESS
 #define tgpuErrorInvalidValue          TGPU_ERROR_INVALID
 #define tgpuErrorResourceBusy          TGPU_ERROR_BUSY
@@ -45,6 +53,8 @@ typedef enum tgpuMemcpyKind {
 #define tgpuEventDefault               TGPU_EVENT_DEFAULT
 #define tgpuEventBlockingSync          TGPU_EVENT_BLOCKING_SYNC
 #define tgpuEventDisableTiming         TGPU_EVENT_DISABLE_TIMING
+#define tgpuPreloadedWeights           TGPU_PRELOAD_WEIGHTS
+#define tgpuPreloadedSincos            TGPU_PRELOAD_SINCOS
 
 #define tgpuMakeDim3(x_value, y_value, z_value) \
     ((tgpuDim3){ (u32)(x_value), (u32)(y_value), (u32)(z_value) })
@@ -63,6 +73,8 @@ tgpuError_t tgpuDeviceSynchronize(void);
 
 tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size);
 tgpuError_t tgpuRuntimeFree(void *device_pointer);
+tgpuError_t tgpuImportPreloaded(TgpuPreloadKind kind,
+                                void **device_pointer, size_t *size);
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
                               size_t size, tgpuMemcpyKind kind);
 tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
@@ -95,6 +107,10 @@ tgpuError_t tgpuDeviceGetStreamPriorityRange(int *least_priority,
                                              int *greatest_priority);
 tgpuError_t tgpuRuntimeStreamWaitEvent(tgpuStream_t stream,
                                        tgpuEvent_t event, u32 flags);
+tgpuError_t tgpuRuntimeStreamBeginCapture(tgpuStream_t stream,
+                                          tgpuStreamCaptureMode mode);
+tgpuError_t tgpuRuntimeStreamEndCapture(tgpuStream_t stream,
+                                        tgpuGraph_t *graph);
 
 tgpuError_t tgpuRuntimeEventCreate(tgpuEvent_t *event);
 tgpuError_t tgpuRuntimeEventCreateWithFlags(tgpuEvent_t *event, u32 flags);
@@ -106,6 +122,12 @@ tgpuError_t tgpuRuntimeEventSynchronize(tgpuEvent_t event);
 tgpuError_t tgpuRuntimeEventElapsedTime(float *milliseconds,
                                         tgpuEvent_t start,
                                         tgpuEvent_t stop);
+tgpuError_t tgpuRuntimeGraphInstantiate(tgpuGraphExec_t *graph_exec,
+                                        tgpuGraph_t graph);
+tgpuError_t tgpuRuntimeGraphLaunch(tgpuGraphExec_t graph_exec,
+                                   tgpuStream_t stream);
+tgpuError_t tgpuRuntimeGraphDestroy(tgpuGraph_t graph);
+tgpuError_t tgpuRuntimeGraphExecDestroy(tgpuGraphExec_t graph_exec);
 
 /*
  * The project currently registers RV32 kernels by numeric ID.  This helper
@@ -172,6 +194,10 @@ tgpuError_t tgpuPeekAtLastError(void);
     tgpuRuntimeStreamGetPriority((stream), (priority))
 #define tgpuStreamWaitEvent(stream, event, flags) \
     tgpuRuntimeStreamWaitEvent((stream), (event), (flags))
+#define tgpuStreamBeginCapture(stream, mode) \
+    tgpuRuntimeStreamBeginCapture((stream), (mode))
+#define tgpuStreamEndCapture(stream, graph) \
+    tgpuRuntimeStreamEndCapture((stream), (graph))
 #define tgpuEventCreate(event) \
     tgpuRuntimeEventCreate((event))
 #define tgpuEventCreateWithFlags(event, flags) \
@@ -186,5 +212,14 @@ tgpuError_t tgpuPeekAtLastError(void);
     tgpuRuntimeEventSynchronize((event))
 #define tgpuEventElapsedTime(milliseconds, start, stop) \
     tgpuRuntimeEventElapsedTime((milliseconds), (start), (stop))
+#define tgpuGraphInstantiate(graph_exec, graph, error_node, log_buffer, \
+                             buffer_size) \
+    tgpuRuntimeGraphInstantiate((graph_exec), (graph))
+#define tgpuGraphLaunch(graph_exec, stream) \
+    tgpuRuntimeGraphLaunch((graph_exec), (stream))
+#define tgpuGraphDestroy(graph) \
+    tgpuRuntimeGraphDestroy((graph))
+#define tgpuGraphExecDestroy(graph_exec) \
+    tgpuRuntimeGraphExecDestroy((graph_exec))
 
 #endif

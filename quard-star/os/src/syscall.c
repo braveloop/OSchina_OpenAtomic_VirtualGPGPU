@@ -78,10 +78,22 @@ uint64_t __SYSCALL(size_t syscall_id, reg_t arg1, reg_t arg2, reg_t arg3) {
             return 0;
         case __NR_gettimeofday:
             return __sys_gettime();
+        case __NR_exit:
+            task_exit_current();
         case __NR_gpu_wait_test:
             return gpu_scheduler_wait_selftest();
         case __NR_gpu:
             return gpu_umd_syscall((u32)arg1, arg2, arg3);
+        case __NR_task_barrier:
+            if (arg1) {
+                task_boot_gate_complete();
+            } else {
+                task_boot_gate_wait();
+            }
+            return 0;
+        case __NR_gpu_stats:
+            gpu_dump_stats();
+            return 0;
         default:
             printk("Unsupported syscall id:%d\n",syscall_id);
             return (uint64_t)-1;

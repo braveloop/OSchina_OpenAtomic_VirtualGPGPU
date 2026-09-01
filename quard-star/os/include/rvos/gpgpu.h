@@ -31,6 +31,8 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
 int gpu_wait_done(u64 timeout_spins);
 int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
                      GpuFence *fence);
+int gpu_submit_indirect(u64 ib_guest_pa, u32 command_count,
+                        u32 context_id, GpuFence *fence);
 int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
                    bool from_vram, u32 context_id, GpuFence *fence);
 int gpu_wait_fence(GpuFence *fence, u64 timeout_spins);
@@ -49,6 +51,7 @@ void test_vec_add(void);
 void test_float_ops(void);
 void test_gemm(void);
 int gpu_scheduler_wait_selftest(void);
+void gpu_delay_next_async_batch(u32 nanoseconds);
 int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size);
 
 #endif

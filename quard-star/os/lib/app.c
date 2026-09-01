@@ -28,6 +28,27 @@ uint64_t sys_gettime()
     return syscall(__NR_gettimeofday,0,0,0);
 }
 
+void sys_exit(int status)
+{
+    syscall(__NR_exit, status, 0, 0);
+    __builtin_unreachable();
+}
+
+uint64_t sys_boot_gate_complete(void)
+{
+    return syscall(__NR_task_barrier, 1, 0, 0);
+}
+
+uint64_t sys_boot_gate_wait(void)
+{
+    return syscall(__NR_task_barrier, 0, 0, 0);
+}
+
+uint64_t sys_gpu_dump_stats()
+{
+    return syscall(__NR_gpu_stats, 0, 0, 0);
+}
+
 int sys_read(size_t fd, char* buf, size_t len)
 {
     return syscall(__NR_read, fd, (reg_t)buf, len);

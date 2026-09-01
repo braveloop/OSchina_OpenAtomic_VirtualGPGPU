@@ -326,8 +326,5 @@ int main(void)
     if (status != 0) {
         printf("GPU UMD FAIL status=%d\n", status);
     }
-    while (1) {
-        sys_yield();
-    }
-    return status;
+    sys_exit(status);
 }

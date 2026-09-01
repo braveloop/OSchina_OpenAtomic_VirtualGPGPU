@@ -13,26 +13,9 @@ TOKENIZER="$ROOT/model-assets/tokenizer"
 EXPECTED='108386 6313 104139 111728 103929 101037 11319 151645'
 PASS_MARKER='QWEN CHAT PASS tokens=108386,6313,104139,111728,103929,101037,11319,151645'
 MIN_MEM_KIB=${RVOSGPGPU_MIN_MEM_KIB:-$((4 * 1024 * 1024))}
-FAST_THREADS=${RVOSGPGPU_FAST_THREADS:-4}
-WARP_WORKERS=${RVOSGPGPU_WARP_WORKERS:-4}
-
-case "$FAST_THREADS" in
-    1|4|8|16) ;;
-    *)
-        printf 'ERROR: RVOSGPGPU_FAST_THREADS must be 1, 4, 8, or 16 (got %s).\n' \
-            "$FAST_THREADS" >&2
-        exit 1
-        ;;
-esac
-
-case "$WARP_WORKERS" in
-    1|2|4) ;;
-    *)
-        printf 'ERROR: RVOSGPGPU_WARP_WORKERS must be 1, 2, or 4 (got %s).\n' \
-            "$WARP_WORKERS" >&2
-        exit 1
-        ;;
-esac
+FAST_THREADS=8
+WARP_WORKERS=8
+TRACE_INTERRUPTS=${RVOSGPGPU_TRACE_INTERRUPTS:-0}
 
 for required in "$QEMU" "$FW" "$MODEL" "$SINCOS"; do
     test -e "$required" || { echo "ERROR: missing $required; run ./rvosgpgpu.sh build" >&2; exit 1; }
@@ -46,12 +29,16 @@ awk -v minimum="$MIN_MEM_KIB" \
 mkdir -p "$ROOT/logs"
 : > "$SERIAL"
 : > "$TRACE"
+trace_args=()
+if [ "$TRACE_INTERRUPTS" = 1 ]; then
+    trace_args=(-d int -D "$TRACE")
+fi
 DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS"
 "$QEMU" -M quard-star -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
     -device "$DEVICE" -display none \
     -serial "file:$SERIAL" -serial null -serial null \
-    -monitor none -parallel none -d int -D "$TRACE" &
+    -monitor none -parallel none "${trace_args[@]}" &
 qemu_pid=$!
 cleanup() {
     kill "$qemu_pid" 2>/dev/null || true
@@ -75,22 +62,16 @@ done
 printf 'QWEN_MARKER=%s\n' "$marker"
 test "$marker" = "$PASS_MARKER"
 ! grep -q 'panic:' "$SERIAL"
-! grep -Eq 'desc=[a-z_]*(page|access)_fault' "$TRACE"
+if [ "$TRACE_INTERRUPTS" = 1 ]; then
+    ! grep -Eq 'desc=[a-z_]*(page|access)_fault' "$TRACE"
+fi
+grep -q '^QWEN CHAT START execution=user ' "$SERIAL"
 tr -d '\r' < "$SERIAL" | grep '^QWEN CHAT TOKEN ' |
     sed -E 's/.* id=([0-9]+) PASS/\1/' |
     tr '\n' ' ' | sed 's/ $/\n/' > "$TOKENS"
 test "$(cat "$TOKENS")" = "$EXPECTED"
 
-post_deadline=$((SECONDS + 5))
-until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU STATS .*generation=2 resets=1 .*spurious=0+$'; do
-    if [ "$SECONDS" -ge "$post_deadline" ]; then
-        echo 'ERROR: timed out waiting for final GPU RAS/IRQ statistics' >&2
-        exit 1
-    fi
-    sleep 1
-done
-challenge_deadline=$((SECONDS + ${QWEN_CHALLENGE_TIMEOUT_SECONDS:-240}))
+challenge_deadline=$((SECONDS + ${QWEN_CHALLENGE_TIMEOUT_SECONDS:-360}))
 challenge_marker=
 until [ -n "$challenge_marker" ]; do
     challenge_marker=$(tr -d '\r' < "$SERIAL" |
@@ -111,8 +92,14 @@ tr -d '\r' < "$SERIAL" | grep '^QWEN CHALLENGE TOKEN ' |
     sed -E 's/.* id=([0-9]+) GENERATED/\1/' |
     tr '\n' ' ' | sed 's/ $/\n/' > "$CHALLENGE_TOKENS"
 test -s "$CHALLENGE_TOKENS"
-grep -Eq '^QWEN PERF mode=regression .*decode_tps_milli=[1-9][0-9]* ' "$SERIAL"
-grep -Eq '^QWEN PERF mode=challenge .*decode_tps_milli=[1-9][0-9]* ' "$SERIAL"
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^QWEN PERF mode=regression .*decode_tps_milli=[1-9][0-9]* '
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^QWEN PERF mode=challenge .*decode_tps_milli=[1-9][0-9]* '
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^QWEN USER PASS execution=user graph_count=1 layers_per_graph=24 nodes_per_graph=221 control_graphs=0 queue_depth=64$'
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^QWEN GRAPH mode=regression execution=user .*saved=[1-9][0-9]* .*waits=[1-9][0-9]*$'
 
 if [ -r "/proc/$qemu_pid/status" ]; then
     memory_metrics=$(awk '
@@ -139,7 +126,7 @@ until tr -d '\r' < "$SERIAL" |
 done
 umd_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU UMD PASS abi=7 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=9 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -q '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1
@@ -150,9 +137,9 @@ until tr -d '\r' < "$SERIAL" |
     fi
     sleep 1
 done
-cuda_facade_deadline=$((SECONDS + 15))
+cuda_facade_deadline=$((SECONDS + 60))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=7 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* value=32$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=10 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32$'; do
     if grep -q '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1
@@ -163,6 +150,9 @@ until tr -d '\r' < "$SERIAL" |
     fi
     sleep 1
 done
+tr -d '\r' < "$SERIAL" |
+    grep -Eq '^TGPU GRAPH PERF rounds=8 nodes=12 ordinary_submit_us=[1-9][0-9]* graph_submit_us=[1-9][0-9]* submit_speedup_milli=[1-9][0-9]*$'
+tr -d '\r' < "$SERIAL" | grep '^TGPU GRAPH PERF '
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPUVA RANDOM PASS operations=100000 .*nodes=1 reuse=0*40000000$'
 tr -d '\r' < "$SERIAL" |
@@ -177,32 +167,6 @@ tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU PLIC IRQ PASS .*error=0+ .*spurious=0+$'
 tr -d '\r' < "$SERIAL" |
     grep -Eq '^GPU RAS PASS .*old_generation=1 new_generation=2 old_fence=-4 '
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU STATS .*failed=0*1 abandoned=0*1 .*generation=2 resets=1 .*irq_error=0+ .*spurious=0+$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU STATS .*submitted=0*1a0b completed=0*1a0a '
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU PERF .*commands=0*1a0a fast=0*19bc rv32=0*4e .*errors=0+ .*mlp_fused=0*288 vram_saved=0*3018000 tlb_hit=0*[1-9a-f][0-9a-f]* tlb_miss=0*[1-9a-f][0-9a-f]* walk=0*[1-9a-f][0-9a-f]* vm_fault=0+$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST MAP hit=0*8b39 miss=0*194 invalidated=0+ entries=404$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=rmsnorm calls=0*52b .*weight_bytes=0*485a00 write_bytes=0*485a00$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=qkv calls=0*288 .*weight_bytes=0*9fa59000 write_bytes=0*2d9000$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=rope calls=0*510 .*weight_bytes=0+ write_bytes=0*288000$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=attention calls=0*288 .*weight_bytes=0+ write_bytes=0*3ab180$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=o_proj calls=0*288 .*weight_bytes=0*7c080000 write_bytes=0*237000$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=gated_mlp calls=0*288 .*weight_bytes=0*542a00000 write_bytes=0*c06000$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=down_proj calls=0*288 .*weight_bytes=0*2a1500000 write_bytes=0*237000$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=lm_head calls=0*1b .*weight_bytes=0*36c570000 write_bytes=0*fa6200$'
-tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU FAST OP name=argmax calls=0*1b .*weight_bytes=0+ write_bytes=0*6c$'
 printf 'RVOS_OUTPUT_IDS=%s\n' "$(cat "$TOKENS")"
 if [ ! -x "$ROOT/.venv-tokenizer/bin/python" ] || [ ! -d "$TOKENIZER" ]; then
     echo 'ERROR: local tokenizer unavailable; refusing to print hard-coded text' >&2

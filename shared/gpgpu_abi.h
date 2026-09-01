@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           7U
+#define GPGPU_ABI_VERSION           9U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -67,6 +67,7 @@
 #define GPGPU_REG_RING_CTRL         0x0524
 #define GPGPU_REG_RESET_GENERATION  0x0528
 #define GPGPU_REG_FAULT_INJECT      0x052c
+#define GPGPU_REG_ASYNC_DELAY_ONCE  0x0530
 
 /* Monotonic observability counters.  Engine reset preserves them; software
  * clears the complete bank explicitly through PERF_CTRL. */
@@ -207,12 +208,16 @@
 #define GPGPU_CMD_DMA               2U
 #define GPGPU_CMD_DMA_2D            3U
 #define GPGPU_CMD_EVENT_RECORD      4U
+#define GPGPU_CMD_INDIRECT          5U
+#define GPGPU_IB_MAX_COMMANDS       64U
 #define GPGPU_CMD_SIZE              64U
 #define GPGPU_CMD_FLAG_VM           (1U << 31)
 #define GPGPU_CMD_FLAG_DMA_FROM_VRAM (1U << 30)
+#define GPGPU_CMD_FLAG_NO_IRQ       (1U << 29)
 #define GPGPU_CMD_CONTEXT_MASK      0xffU
 #define GPGPU_CMD_FLAG_VALID_MASK   (GPGPU_CMD_FLAG_VM | \
                                      GPGPU_CMD_FLAG_DMA_FROM_VRAM | \
+                                     GPGPU_CMD_FLAG_NO_IRQ | \
                                      GPGPU_CMD_CONTEXT_MASK)
 
 /* Two-level 32-bit GPU VA: L1[31:24], L2[23:16], page offset[15:0].
@@ -241,13 +246,11 @@
 #define GPGPU_MAX_GRID_BLOCKS       (1024U * 1024U)
 #define GPGPU_MAX_SHARED_MEM        (64U * 1024U)
 
-/* The RV32 interpreter owns four persistent host workers.  A dispatch may
- * enable one, two, or all four; invalid values are rejected, never rounded. */
-#define GPGPU_WARP_WORKERS_MIN       1U
-#define GPGPU_WARP_WORKERS_DEFAULT   4U
-#define GPGPU_WARP_WORKERS_MAX       4U
-#define GPGPU_WARP_WORKERS_VALID(n)  \
-    ((n) == 1U || (n) == 2U || (n) == 4U)
+/* The RV32 interpreter uses one fixed eight-thread host worker pool. */
+#define GPGPU_WARP_WORKERS_MIN       8U
+#define GPGPU_WARP_WORKERS_DEFAULT   8U
+#define GPGPU_WARP_WORKERS_MAX       8U
+#define GPGPU_WARP_WORKERS_VALID(n)  ((n) == 8U)
 
 #define GPGPU_FAST_KERNEL_MASK      0xffff0000U
 #define GPGPU_FAST_KERNEL_MAGIC     0x47500000U
@@ -269,6 +272,8 @@
 #define GPGPU_FAST_ATTN_DECODE      16U
 #define GPGPU_FAST_KV_APPEND        17U
 #define GPGPU_FAST_GATED_MLP        18U
+#define GPGPU_FAST_LM_HEAD_ARGMAX    19U
+#define GPGPU_FAST_MLP_DOWN_RESIDUAL 20U
 
 /* Stable attribution classes exposed through FAST_PERF_SELECT. */
 #define GPGPU_FAST_OP_RMSNORM        0U
@@ -314,6 +319,13 @@ typedef struct GPGPUCommand {
  * 8-byte-aligned guest-physical destination for the device virtual-clock
  * timestamp in nanoseconds.  Every other payload field must be zero. */
 
+/* GPGPU_CMD_INDIRECT is the ring-level equivalent of an AMDGPU IB or NVIDIA
+ * GPFIFO entry.  kernel_addr is the guest-physical address of a KMD-owned,
+ * 64-byte-aligned array of GPGPUCommand records and grid_dim[0] is its count
+ * (1..GPGPU_IB_MAX_COMMANDS).  The outer descriptor owns the hardware seqno;
+ * embedded descriptors have seqno zero, cannot nest INDIRECT, and execute as
+ * one fault/completion domain with one final fence and IRQ. */
+
 typedef struct GPGPUQKVArgs {
     uint32_t input;
     uint32_t q_weight;
@@ -342,7 +354,8 @@ typedef struct GPGPUAttentionArgs {
     uint32_t head_dimension;
     uint32_t q_per_kv;
     uint32_t scale_bits;
-    uint32_t reserved[6];
+    uint32_t position_address;
+    uint32_t reserved[5];
 } GPGPUAttentionArgs;
 
 typedef struct GPGPUKVAppendArgs {
@@ -354,7 +367,8 @@ typedef struct GPGPUKVAppendArgs {
     uint32_t max_sequence;
     uint32_t kv_heads;
     uint32_t head_dimension;
-    uint32_t reserved[8];
+    uint32_t position_address;
+    uint32_t reserved[7];
 } GPGPUKVAppendArgs;
 
 typedef struct GPGPUGatedMLPArgs {
@@ -368,8 +382,42 @@ typedef struct GPGPUGatedMLPArgs {
     uint32_t reserved[9];
 } GPGPUGatedMLPArgs;
 
+typedef struct GPGPULMHeadArgmaxArgs {
+    uint32_t input;
+    uint32_t weight;
+    uint32_t token_output;
+    uint32_t inner_size;
+    uint32_t columns;
+    uint32_t reserved[11];
+} GPGPULMHeadArgmaxArgs;
+
+typedef struct GPGPUMLPDownResidualArgs {
+    uint32_t input;
+    uint32_t gate_weight;
+    uint32_t up_weight;
+    uint32_t down_weight;
+    uint32_t residual;
+    uint32_t output;
+    uint32_t inner_size;
+    uint32_t intermediate_size;
+    uint32_t output_size;
+    uint32_t reserved[7];
+} GPGPUMLPDownResidualArgs;
+
 _Static_assert(sizeof(GPGPUCommand) == GPGPU_CMD_SIZE,
                "GPGPUCommand wire size changed");
+_Static_assert(sizeof(GPGPUQKVArgs) == 64,
+               "GPGPUQKVArgs wire size changed");
+_Static_assert(sizeof(GPGPUAttentionArgs) == 64,
+               "GPGPUAttentionArgs wire size changed");
+_Static_assert(sizeof(GPGPUKVAppendArgs) == 64,
+               "GPGPUKVAppendArgs wire size changed");
+_Static_assert(sizeof(GPGPUGatedMLPArgs) == 64,
+               "GPGPUGatedMLPArgs wire size changed");
+_Static_assert(sizeof(GPGPULMHeadArgmaxArgs) == 64,
+               "GPGPULMHeadArgmaxArgs wire size changed");
+_Static_assert(sizeof(GPGPUMLPDownResidualArgs) == 64,
+               "GPGPUMLPDownResidualArgs wire size changed");
 _Static_assert(__builtin_offsetof(GPGPUCommand, seqno) == 8,
                "GPGPUCommand seqno offset changed");
 _Static_assert(__builtin_offsetof(GPGPUCommand, grid_dim) == 32,

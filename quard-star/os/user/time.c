@@ -8,7 +8,8 @@ int main()
     while (1)
     {
         current_timer = sys_gettime();
-       // printf("current_timer:%x\n",current_timer);
+        (void)current_timer;
+        sys_yield();
     }
     
     

@@ -178,6 +178,10 @@ int gpu_scheduler_wait_selftest(void)
     }
     memset(output, 0, sizeof(output));
     gpu_upload(ras_output_offset, output, sizeof(output));
+    /* Normal Graph traffic uses a one-nanosecond deferred callback for
+     * throughput.  This one-shot test window makes the next batch remain
+     * pending long enough for the guest to enter Blocked and prove IRQ wake. */
+    gpu_delay_next_async_batch(1000000U);
     if (gpu_submit_batch(&ras_command, 1, &fence) != 0 ||
         gpu_wait_fence(&fence, GPU_TIMEOUT_SPINS) != 0) {
         return -2;

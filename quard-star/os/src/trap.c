@@ -49,6 +49,11 @@ void trap_handler()
             break;
         case 9:
             plic_handle_external();
+            /* GPU IRQ completion changes its waiter from Blocked to Ready
+             * and installs a wakeup hint.  Schedule before returning to the
+             * interrupted idle task; otherwise that task can execute WFI
+             * again and defer the completed GPU waiter until a later timer. */
+            schedule();
             break;
         default:
             printk("undfined interrrupt scause:%x\n", scause);

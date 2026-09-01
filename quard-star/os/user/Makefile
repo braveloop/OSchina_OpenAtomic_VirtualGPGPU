@@ -9,9 +9,9 @@ INCLUDE:=-I../include
 
 LIB = ../lib
 
-.PHONY: all clean objdump_time objdump_write
+.PHONY: all clean
 
-all: gpuumd gpuwait tgpucuda write time
+all: gpuumd gpuwait tgpucuda tgpuqwen
 
 gpuumd: gpuumd.c $(LIB)/*.c
 	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=gpuumd.map -o bin/gpuumd $^
@@ -22,17 +22,9 @@ gpuwait: gpuwait.c $(LIB)/*.c
 tgpucuda: tgpucuda.c $(LIB)/*.c
 	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=tgpucuda.map -o bin/tgpucuda $^
 
-write: write.c $(LIB)/*.c
-	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=write.map -o bin/write $^
-
-time: time.c $(LIB)/*.c
-	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=time.map -o bin/time $^
-
-objdump_time:
-	${OBJDUMP} -d bin/time > time.txt
-objdump_write:
-	${OBJDUMP} -d bin/write > write.txt
+tgpuqwen: tgpuqwen.c $(LIB)/*.c
+	${CC} ${CFLAGS} $(INCLUDE) -T user.ld -Wl,-Map=tgpuqwen.map -o bin/tgpuqwen $^
 
 clean:
-	rm -f bin/gpuumd bin/gpuwait bin/tgpucuda bin/write bin/time \
-		gpuumd.map gpuwait.map tgpucuda.map write.map time.map
+	rm -f bin/gpuumd bin/gpuwait bin/tgpucuda bin/tgpuqwen bin/write bin/time \
+		gpuumd.map gpuwait.map tgpucuda.map tgpuqwen.map write.map time.map
