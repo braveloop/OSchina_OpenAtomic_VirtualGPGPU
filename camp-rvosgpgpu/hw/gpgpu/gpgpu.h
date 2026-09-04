@@ -454,10 +454,8 @@ struct GPGPUState {
 
     /*-- DMA 引擎状态 --*/
     GPGPUDMAState dma;              /* DMA 状态 */
-    QEMUTimer *dma_timer;           /* DMA 完成定时器 (模拟传输延迟) */
 
     /*-- 内核执行状态 (用于模拟) --*/
-    QEMUTimer *kernel_timer;        /* 内核执行完成定时器 */
     bool kernel_failed;
 
     /*-- RVOS command ring (VRAM descriptors + BAR4 doorbell) --*/

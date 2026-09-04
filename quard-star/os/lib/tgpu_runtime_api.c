@@ -209,6 +209,40 @@ static int runtime_rectangle_span(size_t pitch, size_t width,
     *span = rows * pitch + width;
     return 0;
 }
+static TgpuRuntimeAllocation *runtime_free_allocation_slot(void)
+{
+    for (u32 index = 0; index < TGPU_RUNTIME_MAX_ALLOCATIONS; index++) {
+        if (!runtime_allocations[index].active) {
+            return &runtime_allocations[index];
+        }
+    }
+    return NULL;
+}
+static TgpuRuntimeHostRegion *runtime_free_host_region_slot(void)
+{
+    for (u32 index = 0; index < TGPU_RUNTIME_MAX_HOST_REGIONS; index++) {
+        if (!runtime_host_regions[index].active) {
+            return &runtime_host_regions[index];
+        }
+    }
+    return NULL;
+}
+static tgpuMemcpyKind runtime_resolve_memcpy_kind(
+    const void *destination, size_t destination_span,
+    const void *source, size_t source_span, tgpuMemcpyKind kind)
+{
+    if (kind != tgpuMemcpyDefault) {
+        return kind;
+    }
+    bool destination_device =
+        find_allocation(destination, destination_span, false) != NULL;
+    bool source_device =
+        find_allocation(source, source_span, false) != NULL;
+    return destination_device && !source_device ? tgpuMemcpyHostToDevice :
+           !destination_device && source_device ? tgpuMemcpyDeviceToHost :
+           !destination_device && !source_device ? tgpuMemcpyHostToHost :
+           tgpuMemcpyDeviceToDevice;
+}
 static u32 runtime_next_generation(u32 generation)
 {
     generation++;
@@ -481,12 +515,7 @@ tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size)
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    for (u32 index = 0; index < TGPU_RUNTIME_MAX_ALLOCATIONS; index++) {
-        if (!runtime_allocations[index].active) {
-            slot = &runtime_allocations[index];
-            break;
-        }
-    }
+    slot = runtime_free_allocation_slot();
     if (!slot) {
         return remember_error(tgpuErrorMemoryAllocation);
     }
@@ -522,12 +551,7 @@ tgpuError_t tgpuImportPreloaded(TgpuPreloadKind kind,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    for (u32 index = 0; index < TGPU_RUNTIME_MAX_ALLOCATIONS; index++) {
-        if (!runtime_allocations[index].active) {
-            slot = &runtime_allocations[index];
-            break;
-        }
-    }
+    slot = runtime_free_allocation_slot();
     if (!slot) {
         return remember_error(tgpuErrorMemoryAllocation);
     }
@@ -581,20 +605,11 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    if (kind == tgpuMemcpyDefault) {
-        bool destination_device =
-            find_allocation(destination, size, false) != NULL;
-        bool source_device = find_allocation(source, size, false) != NULL;
-        kind = destination_device && !source_device
-             ? tgpuMemcpyHostToDevice :
-               !destination_device && source_device
-             ? tgpuMemcpyDeviceToHost :
-               !destination_device && !source_device
-             ? tgpuMemcpyHostToHost : tgpuMemcpyDeviceToDevice;
-        if (kind == tgpuMemcpyHostToHost) {
-            memcpy(destination, source, size);
-            return remember_error(tgpuSuccess);
-        }
+    kind = runtime_resolve_memcpy_kind(destination, size, source, size,
+                                       kind);
+    if (kind == tgpuMemcpyHostToHost) {
+        memcpy(destination, source, size);
+        return remember_error(tgpuSuccess);
     }
     if (kind == tgpuMemcpyHostToDevice) {
         allocation = find_allocation(destination, size, false);
@@ -635,17 +650,8 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    if (kind == tgpuMemcpyDefault) {
-        bool destination_device =
-            find_allocation(destination, size, false) != NULL;
-        bool source_device = find_allocation(source, size, false) != NULL;
-        kind = destination_device && !source_device
-             ? tgpuMemcpyHostToDevice :
-               !destination_device && source_device
-             ? tgpuMemcpyDeviceToHost :
-               !destination_device && !source_device
-             ? tgpuMemcpyHostToHost : tgpuMemcpyDeviceToDevice;
-    }
+    kind = runtime_resolve_memcpy_kind(destination, size, source, size,
+                                       kind);
     if (runtime_capture.active && capture_find_stream(stream)) {
         TgpuGraphNode node;
         const void *host_pointer;
@@ -742,18 +748,8 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    if (kind == tgpuMemcpyDefault) {
-        bool destination_device =
-            find_allocation(destination, destination_span, false) != NULL;
-        bool source_device =
-            find_allocation(source, source_span, false) != NULL;
-        kind = destination_device && !source_device
-             ? tgpuMemcpyHostToDevice :
-               !destination_device && source_device
-             ? tgpuMemcpyDeviceToHost :
-               !destination_device && !source_device
-             ? tgpuMemcpyHostToHost : tgpuMemcpyDeviceToDevice;
-    }
+    kind = runtime_resolve_memcpy_kind(destination, destination_span,
+                                       source, source_span, kind);
     if (runtime_capture.active && capture_find_stream(stream)) {
         capture_invalidate(tgpuErrorNotSupported);
         return remember_error(tgpuErrorNotSupported);
@@ -809,12 +805,7 @@ tgpuError_t tgpuRuntimeMallocHost(void **pointer, size_t size)
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    for (u32 index = 0; index < TGPU_RUNTIME_MAX_HOST_REGIONS; index++) {
-        if (!runtime_host_regions[index].active) {
-            slot = &runtime_host_regions[index];
-            break;
-        }
-    }
+    slot = runtime_free_host_region_slot();
     if (!slot) {
         return remember_error(tgpuErrorMemoryAllocation);
     }
@@ -870,12 +861,7 @@ tgpuError_t tgpuRuntimeHostRegister(void *pointer, size_t size, u32 flags)
     if (find_host_region(pointer, size, false)) {
         return remember_error(tgpuErrorResourceBusy);
     }
-    for (u32 index = 0; index < TGPU_RUNTIME_MAX_HOST_REGIONS; index++) {
-        if (!runtime_host_regions[index].active) {
-            slot = &runtime_host_regions[index];
-            break;
-        }
-    }
+    slot = runtime_free_host_region_slot();
     if (!slot) {
         return remember_error(tgpuErrorMemoryAllocation);
     }

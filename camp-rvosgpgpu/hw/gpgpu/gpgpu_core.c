@@ -541,7 +541,6 @@ static inline void exec_vshfl(GPGPUWarp *warp, uint32_t current_mask,
     }
 }
 
-/* TODO: Implement warp initialization */
 void gpgpu_core_init_warp(GPGPUWarp *warp, uint32_t pc, uint32_t thread_id_base,
                           const uint32_t block_id[3], uint32_t num_threads,
                           uint32_t warp_id, uint32_t block_id_linear) {
@@ -563,7 +562,6 @@ void gpgpu_core_init_warp(GPGPUWarp *warp, uint32_t pc, uint32_t thread_id_base,
     warp->active_mask = mask;
 }
 
-/* TODO: Implement warp execution (RV32I + RV32F interpreter) */
 int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles) {
     uint32_t cycles = 0;
     GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);

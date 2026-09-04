@@ -1,0 +1,3 @@
+interface:
+  display_name: "RVOS GPGPU Engineering"
+  short_description: "Apply project rules for RVOS GPGPU code, docs, references, and verification"

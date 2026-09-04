@@ -8,7 +8,6 @@
  */
 
 #include "qemu/osdep.h"
-#include "qemu/log.h"
 #include "qemu/units.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -489,10 +488,15 @@ static void gpgpu_dma_start(GPGPUState *s, uint32_t ctrl)
 
 
 
-/* TODO: Implement MMIO control register read */
 static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
 {
     GPGPUState *s = opaque;
+    GPGPUFastOpPerf *fast_perf = &s->perf.fast_ops[s->fast_perf_select];
+
+    (void)size;
+#define READ64(lo, hi, value) \
+    case lo: return (uint32_t)(value); \
+    case hi: return (uint32_t)((value) >> 32)
     switch (addr) 
     {
         case GPGPU_REG_DEV_ID:
@@ -501,18 +505,12 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return  GPGPU_DEV_VERSION_VALUE;
         case GPGPU_REG_DEV_CAPS:
             return GPGPU_ABI_VERSION;
-        case GPGPU_REG_VRAM_SIZE_LO:
-            return s->vram_size&0xFFFFFFFF;
-        case GPGPU_REG_VRAM_SIZE_HI:
-            return s->vram_size>>32;
-        case GPGPU_REG_PRELOAD_BASE_LO:
-            return s->preload_offset & 0xffffffff;
-        case GPGPU_REG_PRELOAD_BASE_HI:
-            return s->preload_offset >> 32;
-        case GPGPU_REG_PRELOAD_SIZE_LO:
-            return s->preload_size & 0xffffffff;
-        case GPGPU_REG_PRELOAD_SIZE_HI:
-            return s->preload_size >> 32;
+        READ64(GPGPU_REG_VRAM_SIZE_LO, GPGPU_REG_VRAM_SIZE_HI,
+               s->vram_size);
+        READ64(GPGPU_REG_PRELOAD_BASE_LO, GPGPU_REG_PRELOAD_BASE_HI,
+               s->preload_offset);
+        READ64(GPGPU_REG_PRELOAD_SIZE_LO, GPGPU_REG_PRELOAD_SIZE_HI,
+               s->preload_size);
         case GPGPU_REG_SINCOS_BASE_LO:
             return s->sincos_offset & 0xffffffff;
         case GPGPU_REG_SINCOS_SIZE_LO:
@@ -547,36 +545,26 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->dma.ctrl;
         case GPGPU_REG_DMA_STATUS:
             return s->dma.status;
-        case GPGPU_REG_KERNEL_ADDR_LO:
-            return s->kernel.kernel_addr & 0xffffffff;
-        case GPGPU_REG_KERNEL_ADDR_HI:
-            return s->kernel.kernel_addr >> 32;
-        case GPGPU_REG_KERNEL_ARGS_LO:
-            return s->kernel.kernel_args & 0xffffffff;
-        case GPGPU_REG_KERNEL_ARGS_HI:
-            return s->kernel.kernel_args >> 32;
+        READ64(GPGPU_REG_KERNEL_ADDR_LO, GPGPU_REG_KERNEL_ADDR_HI,
+               s->kernel.kernel_addr);
+        READ64(GPGPU_REG_KERNEL_ARGS_LO, GPGPU_REG_KERNEL_ARGS_HI,
+               s->kernel.kernel_args);
         case GPGPU_REG_SHARED_MEM_SIZE:
             return s->kernel.shared_mem_size;
         case GPGPU_REG_WARP_WORKERS:
             return s->warp_workers;
-        case GPGPU_REG_RING_BASE_LO:
-            return s->ring.base & 0xffffffff;
-        case GPGPU_REG_RING_BASE_HI:
-            return s->ring.base >> 32;
+        READ64(GPGPU_REG_RING_BASE_LO, GPGPU_REG_RING_BASE_HI,
+               s->ring.base);
         case GPGPU_REG_RING_SIZE:
             return s->ring.size;
         case GPGPU_REG_RING_HEAD:
             return s->ring.head;
         case GPGPU_REG_RING_TAIL:
             return s->ring.tail;
-        case GPGPU_REG_COMPLETED_SEQ_LO:
-            return s->ring.completed_seq & 0xffffffff;
-        case GPGPU_REG_COMPLETED_SEQ_HI:
-            return s->ring.completed_seq >> 32;
-        case GPGPU_REG_FAULT_SEQ_LO:
-            return s->ring.fault_seq & 0xffffffff;
-        case GPGPU_REG_FAULT_SEQ_HI:
-            return s->ring.fault_seq >> 32;
+        READ64(GPGPU_REG_COMPLETED_SEQ_LO, GPGPU_REG_COMPLETED_SEQ_HI,
+               s->ring.completed_seq);
+        READ64(GPGPU_REG_FAULT_SEQ_LO, GPGPU_REG_FAULT_SEQ_HI,
+               s->ring.fault_seq);
         case GPGPU_REG_RING_CTRL:
             return s->ring.ctrl;
         case GPGPU_REG_RESET_GENERATION:
@@ -587,152 +575,90 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->async_delay_once_ns;
         case GPGPU_REG_PERF_CTRL:
             return 0;
-        case GPGPU_REG_PERF_COMMANDS_LO:
-            return s->perf.commands & 0xffffffff;
-        case GPGPU_REG_PERF_COMMANDS_HI:
-            return s->perf.commands >> 32;
-        case GPGPU_REG_PERF_FAST_LO:
-            return s->perf.fast_commands & 0xffffffff;
-        case GPGPU_REG_PERF_FAST_HI:
-            return s->perf.fast_commands >> 32;
-        case GPGPU_REG_PERF_RV32_LO:
-            return s->perf.rv32_commands & 0xffffffff;
-        case GPGPU_REG_PERF_RV32_HI:
-            return s->perf.rv32_commands >> 32;
-        case GPGPU_REG_PERF_DMA_TO_VRAM_LO:
-            return s->perf.dma_to_vram_bytes & 0xffffffff;
-        case GPGPU_REG_PERF_DMA_TO_VRAM_HI:
-            return s->perf.dma_to_vram_bytes >> 32;
-        case GPGPU_REG_PERF_DMA_FROM_VRAM_LO:
-            return s->perf.dma_from_vram_bytes & 0xffffffff;
-        case GPGPU_REG_PERF_DMA_FROM_VRAM_HI:
-            return s->perf.dma_from_vram_bytes >> 32;
-        case GPGPU_REG_PERF_DOORBELLS_LO:
-            return s->perf.doorbells & 0xffffffff;
-        case GPGPU_REG_PERF_DOORBELLS_HI:
-            return s->perf.doorbells >> 32;
-        case GPGPU_REG_PERF_ERRORS_LO:
-            return s->perf.errors & 0xffffffff;
-        case GPGPU_REG_PERF_ERRORS_HI:
-            return s->perf.errors >> 32;
-        case GPGPU_REG_PERF_EXEC_NS_LO:
-            return s->perf.exec_ns & 0xffffffff;
-        case GPGPU_REG_PERF_EXEC_NS_HI:
-            return s->perf.exec_ns >> 32;
-        case GPGPU_REG_PERF_MLP_FUSED_LO:
-            return s->perf.mlp_fused & 0xffffffff;
-        case GPGPU_REG_PERF_MLP_FUSED_HI:
-            return s->perf.mlp_fused >> 32;
-        case GPGPU_REG_PERF_VRAM_SAVED_LO:
-            return s->perf.vram_bytes_saved & 0xffffffff;
-        case GPGPU_REG_PERF_VRAM_SAVED_HI:
-            return s->perf.vram_bytes_saved >> 32;
-        case GPGPU_REG_PERF_TLB_HIT_LO:
-            return s->perf.tlb_hits & 0xffffffff;
-        case GPGPU_REG_PERF_TLB_HIT_HI:
-            return s->perf.tlb_hits >> 32;
-        case GPGPU_REG_PERF_TLB_MISS_LO:
-            return s->perf.tlb_misses & 0xffffffff;
-        case GPGPU_REG_PERF_TLB_MISS_HI:
-            return s->perf.tlb_misses >> 32;
-        case GPGPU_REG_PERF_PAGE_WALK_LO:
-            return s->perf.page_walks & 0xffffffff;
-        case GPGPU_REG_PERF_PAGE_WALK_HI:
-            return s->perf.page_walks >> 32;
-        case GPGPU_REG_PERF_VM_FAULT_LO:
-            return s->perf.vm_faults & 0xffffffff;
-        case GPGPU_REG_PERF_VM_FAULT_HI:
-            return s->perf.vm_faults >> 32;
-        case GPGPU_REG_PERF_TLB_CTX_INV_LO:
-            return s->perf.tlb_context_invalidates & 0xffffffff;
-        case GPGPU_REG_PERF_TLB_CTX_INV_HI:
-            return s->perf.tlb_context_invalidates >> 32;
-        case GPGPU_REG_PERF_TLB_RANGE_INV_LO:
-            return s->perf.tlb_range_invalidates & 0xffffffff;
-        case GPGPU_REG_PERF_TLB_RANGE_INV_HI:
-            return s->perf.tlb_range_invalidates >> 32;
-        case GPGPU_REG_PERF_WARP_BATCHES_LO:
-            return s->perf.warp_batches & 0xffffffff;
-        case GPGPU_REG_PERF_WARP_BATCHES_HI:
-            return s->perf.warp_batches >> 32;
-        case GPGPU_REG_PERF_WARP_JOBS_LO:
-            return s->perf.warp_jobs & 0xffffffff;
-        case GPGPU_REG_PERF_WARP_JOBS_HI:
-            return s->perf.warp_jobs >> 32;
-        case GPGPU_REG_PERF_SIMT_INSNS_LO:
-            return s->perf.simt_instructions & 0xffffffff;
-        case GPGPU_REG_PERF_SIMT_INSNS_HI:
-            return s->perf.simt_instructions >> 32;
-        case GPGPU_REG_PERF_LANE_INSNS_LO:
-            return s->perf.lane_instructions & 0xffffffff;
-        case GPGPU_REG_PERF_LANE_INSNS_HI:
-            return s->perf.lane_instructions >> 32;
-        case GPGPU_REG_PERF_WORKER_BUSY_NS_LO:
-            return s->perf.warp_worker_busy_ns & 0xffffffff;
-        case GPGPU_REG_PERF_WORKER_BUSY_NS_HI:
-            return s->perf.warp_worker_busy_ns >> 32;
+        READ64(GPGPU_REG_PERF_COMMANDS_LO, GPGPU_REG_PERF_COMMANDS_HI,
+               s->perf.commands);
+        READ64(GPGPU_REG_PERF_FAST_LO, GPGPU_REG_PERF_FAST_HI,
+               s->perf.fast_commands);
+        READ64(GPGPU_REG_PERF_RV32_LO, GPGPU_REG_PERF_RV32_HI,
+               s->perf.rv32_commands);
+        READ64(GPGPU_REG_PERF_DMA_TO_VRAM_LO,
+               GPGPU_REG_PERF_DMA_TO_VRAM_HI,
+               s->perf.dma_to_vram_bytes);
+        READ64(GPGPU_REG_PERF_DMA_FROM_VRAM_LO,
+               GPGPU_REG_PERF_DMA_FROM_VRAM_HI,
+               s->perf.dma_from_vram_bytes);
+        READ64(GPGPU_REG_PERF_DOORBELLS_LO, GPGPU_REG_PERF_DOORBELLS_HI,
+               s->perf.doorbells);
+        READ64(GPGPU_REG_PERF_ERRORS_LO, GPGPU_REG_PERF_ERRORS_HI,
+               s->perf.errors);
+        READ64(GPGPU_REG_PERF_EXEC_NS_LO, GPGPU_REG_PERF_EXEC_NS_HI,
+               s->perf.exec_ns);
+        READ64(GPGPU_REG_PERF_MLP_FUSED_LO, GPGPU_REG_PERF_MLP_FUSED_HI,
+               s->perf.mlp_fused);
+        READ64(GPGPU_REG_PERF_VRAM_SAVED_LO, GPGPU_REG_PERF_VRAM_SAVED_HI,
+               s->perf.vram_bytes_saved);
+        READ64(GPGPU_REG_PERF_TLB_HIT_LO, GPGPU_REG_PERF_TLB_HIT_HI,
+               s->perf.tlb_hits);
+        READ64(GPGPU_REG_PERF_TLB_MISS_LO, GPGPU_REG_PERF_TLB_MISS_HI,
+               s->perf.tlb_misses);
+        READ64(GPGPU_REG_PERF_PAGE_WALK_LO, GPGPU_REG_PERF_PAGE_WALK_HI,
+               s->perf.page_walks);
+        READ64(GPGPU_REG_PERF_VM_FAULT_LO, GPGPU_REG_PERF_VM_FAULT_HI,
+               s->perf.vm_faults);
+        READ64(GPGPU_REG_PERF_TLB_CTX_INV_LO,
+               GPGPU_REG_PERF_TLB_CTX_INV_HI,
+               s->perf.tlb_context_invalidates);
+        READ64(GPGPU_REG_PERF_TLB_RANGE_INV_LO,
+               GPGPU_REG_PERF_TLB_RANGE_INV_HI,
+               s->perf.tlb_range_invalidates);
+        READ64(GPGPU_REG_PERF_WARP_BATCHES_LO,
+               GPGPU_REG_PERF_WARP_BATCHES_HI, s->perf.warp_batches);
+        READ64(GPGPU_REG_PERF_WARP_JOBS_LO, GPGPU_REG_PERF_WARP_JOBS_HI,
+               s->perf.warp_jobs);
+        READ64(GPGPU_REG_PERF_SIMT_INSNS_LO,
+               GPGPU_REG_PERF_SIMT_INSNS_HI, s->perf.simt_instructions);
+        READ64(GPGPU_REG_PERF_LANE_INSNS_LO,
+               GPGPU_REG_PERF_LANE_INSNS_HI, s->perf.lane_instructions);
+        READ64(GPGPU_REG_PERF_WORKER_BUSY_NS_LO,
+               GPGPU_REG_PERF_WORKER_BUSY_NS_HI,
+               s->perf.warp_worker_busy_ns);
         case GPGPU_REG_PERF_MAX_PARALLEL:
             return s->perf.max_parallel_workers;
         case GPGPU_REG_FAST_PERF_SELECT:
             return s->fast_perf_select;
-        case GPGPU_REG_FAST_PERF_CALLS_LO:
-            return s->perf.fast_ops[s->fast_perf_select].calls & 0xffffffff;
-        case GPGPU_REG_FAST_PERF_CALLS_HI:
-            return s->perf.fast_ops[s->fast_perf_select].calls >> 32;
-        case GPGPU_REG_FAST_PERF_EXEC_NS_LO:
-            return s->perf.fast_ops[s->fast_perf_select].exec_ns & 0xffffffff;
-        case GPGPU_REG_FAST_PERF_EXEC_NS_HI:
-            return s->perf.fast_ops[s->fast_perf_select].exec_ns >> 32;
-        case GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO:
-            return s->perf.fast_ops[s->fast_perf_select].vm_check_ns &
-                   0xffffffff;
-        case GPGPU_REG_FAST_PERF_VM_CHECK_NS_HI:
-            return s->perf.fast_ops[s->fast_perf_select].vm_check_ns >> 32;
-        case GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO:
-            return s->perf.fast_ops[s->fast_perf_select].pool_wait_ns &
-                   0xffffffff;
-        case GPGPU_REG_FAST_PERF_POOL_WAIT_NS_HI:
-            return s->perf.fast_ops[s->fast_perf_select].pool_wait_ns >> 32;
-        case GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO:
-            return s->perf.fast_ops[s->fast_perf_select].weight_read_bytes &
-                   0xffffffff;
-        case GPGPU_REG_FAST_PERF_WEIGHT_BYTES_HI:
-            return s->perf.fast_ops[s->fast_perf_select].weight_read_bytes >>
-                   32;
-        case GPGPU_REG_FAST_PERF_WRITE_BYTES_LO:
-            return s->perf.fast_ops[
-                s->fast_perf_select].intermediate_write_bytes & 0xffffffff;
-        case GPGPU_REG_FAST_PERF_WRITE_BYTES_HI:
-            return s->perf.fast_ops[
-                s->fast_perf_select].intermediate_write_bytes >> 32;
-        case GPGPU_REG_FAST_MAP_HIT_LO:
-            return s->perf.fast_mapping_hits & 0xffffffff;
-        case GPGPU_REG_FAST_MAP_HIT_HI:
-            return s->perf.fast_mapping_hits >> 32;
-        case GPGPU_REG_FAST_MAP_MISS_LO:
-            return s->perf.fast_mapping_misses & 0xffffffff;
-        case GPGPU_REG_FAST_MAP_MISS_HI:
-            return s->perf.fast_mapping_misses >> 32;
-        case GPGPU_REG_FAST_MAP_INVALIDATE_LO:
-            return s->perf.fast_mapping_invalidates & 0xffffffff;
-        case GPGPU_REG_FAST_MAP_INVALIDATE_HI:
-            return s->perf.fast_mapping_invalidates >> 32;
+        READ64(GPGPU_REG_FAST_PERF_CALLS_LO,
+               GPGPU_REG_FAST_PERF_CALLS_HI, fast_perf->calls);
+        READ64(GPGPU_REG_FAST_PERF_EXEC_NS_LO,
+               GPGPU_REG_FAST_PERF_EXEC_NS_HI, fast_perf->exec_ns);
+        READ64(GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO,
+               GPGPU_REG_FAST_PERF_VM_CHECK_NS_HI, fast_perf->vm_check_ns);
+        READ64(GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO,
+               GPGPU_REG_FAST_PERF_POOL_WAIT_NS_HI, fast_perf->pool_wait_ns);
+        READ64(GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO,
+               GPGPU_REG_FAST_PERF_WEIGHT_BYTES_HI,
+               fast_perf->weight_read_bytes);
+        READ64(GPGPU_REG_FAST_PERF_WRITE_BYTES_LO,
+               GPGPU_REG_FAST_PERF_WRITE_BYTES_HI,
+               fast_perf->intermediate_write_bytes);
+        READ64(GPGPU_REG_FAST_MAP_HIT_LO, GPGPU_REG_FAST_MAP_HIT_HI,
+               s->perf.fast_mapping_hits);
+        READ64(GPGPU_REG_FAST_MAP_MISS_LO, GPGPU_REG_FAST_MAP_MISS_HI,
+               s->perf.fast_mapping_misses);
+        READ64(GPGPU_REG_FAST_MAP_INVALIDATE_LO,
+               GPGPU_REG_FAST_MAP_INVALIDATE_HI,
+               s->perf.fast_mapping_invalidates);
         case GPGPU_REG_FAST_MAP_ENTRIES:
             return s->fast_mapping_entries;
         case GPGPU_REG_VM_CONTEXT_SELECT:
             return s->vm_context_select;
-        case GPGPU_REG_VM_ROOT_LO:
-            return s->vm_contexts[s->vm_context_select].root & 0xffffffff;
-        case GPGPU_REG_VM_ROOT_HI:
-            return s->vm_contexts[s->vm_context_select].root >> 32;
+        READ64(GPGPU_REG_VM_ROOT_LO, GPGPU_REG_VM_ROOT_HI,
+               s->vm_contexts[s->vm_context_select].root);
         case GPGPU_REG_VM_GENERATION:
             return s->vm_contexts[s->vm_context_select].generation;
         case GPGPU_REG_VM_CONTROL:
             return s->vm_contexts[s->vm_context_select].control;
-        case GPGPU_REG_VM_FAULT_ADDR_LO:
-            return s->vm_fault_addr & 0xffffffff;
-        case GPGPU_REG_VM_FAULT_ADDR_HI:
-            return s->vm_fault_addr >> 32;
+        READ64(GPGPU_REG_VM_FAULT_ADDR_LO, GPGPU_REG_VM_FAULT_ADDR_HI,
+               s->vm_fault_addr);
         case GPGPU_REG_VM_FAULT_CONTEXT:
             return s->vm_fault_context;
         case GPGPU_REG_VM_FAULT_ACCESS:
@@ -771,12 +697,20 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
         default:
             return 0;
     }
-    (void)opaque;
-    (void)size;
+#undef READ64
     return 0;
 }
 
-/* TODO: Implement MMIO control register write */
+static void gpgpu_reg64_write_lo(uint64_t *target, uint64_t value)
+{
+    *target = (*target & 0xffffffff00000000ULL) | (value & 0xffffffff);
+}
+
+static void gpgpu_reg64_write_hi(uint64_t *target, uint64_t value)
+{
+    *target = (*target & 0xffffffffULL) | ((value & 0xffffffff) << 32);
+}
+
 static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
                              unsigned size)
 {
@@ -819,16 +753,16 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             }
             break;
         case GPGPU_REG_DMA_SRC_LO:
-            s->dma.src_addr = val&0xffffffff;
+            gpgpu_reg64_write_lo(&s->dma.src_addr, val);
             break;
         case GPGPU_REG_DMA_SRC_HI:
-            s->dma.src_addr = (s->dma.src_addr & 0xFFFFFFFF) | (val << 32);
+            gpgpu_reg64_write_hi(&s->dma.src_addr, val);
             break;
         case GPGPU_REG_DMA_DST_LO:
-            s->dma.dst_addr = val&0xffffffff;
+            gpgpu_reg64_write_lo(&s->dma.dst_addr, val);
             break;
         case GPGPU_REG_DMA_DST_HI:
-            s->dma.dst_addr = (s->dma.dst_addr & 0xFFFFFFFF) | (val << 32);
+            gpgpu_reg64_write_hi(&s->dma.dst_addr, val);
             break;
         case GPGPU_REG_DMA_SIZE:
             s->dma.size = val&0xffffffff;
@@ -841,12 +775,10 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             }
             break;
         case GPGPU_REG_RING_BASE_LO:
-            s->ring.base = (s->ring.base & 0xffffffff00000000ULL) |
-                           (val & 0xffffffff);
+            gpgpu_reg64_write_lo(&s->ring.base, val);
             break;
         case GPGPU_REG_RING_BASE_HI:
-            s->ring.base = (s->ring.base & 0xffffffffULL) |
-                           ((val & 0xffffffff) << 32);
+            gpgpu_reg64_write_hi(&s->ring.base, val);
             break;
         case GPGPU_REG_RING_SIZE:
             s->ring.size = val & 0xffffffff;
@@ -890,16 +822,14 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
         case GPGPU_REG_VM_ROOT_LO:
             gpgpu_fast_mapping_invalidate_context(
                 s, s->vm_context_select);
-            s->vm_contexts[s->vm_context_select].root =
-                (s->vm_contexts[s->vm_context_select].root &
-                 0xffffffff00000000ULL) | (val & 0xffffffff);
+            gpgpu_reg64_write_lo(&s->vm_contexts[s->vm_context_select].root,
+                                  val);
             break;
         case GPGPU_REG_VM_ROOT_HI:
             gpgpu_fast_mapping_invalidate_context(
                 s, s->vm_context_select);
-            s->vm_contexts[s->vm_context_select].root =
-                (s->vm_contexts[s->vm_context_select].root & 0xffffffffULL) |
-                ((val & 0xffffffff) << 32);
+            gpgpu_reg64_write_hi(&s->vm_contexts[s->vm_context_select].root,
+                                  val);
             break;
         case GPGPU_REG_VM_GENERATION:
             s->vm_contexts[s->vm_context_select].generation = val;
@@ -972,16 +902,16 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             s->simt.thread_mask = val&0xffffffff;
             break;
         case GPGPU_REG_KERNEL_ADDR_LO:
-            s->kernel.kernel_addr = (s->kernel.kernel_addr & 0xFFFFFFFF00000000ULL) | val;
+            gpgpu_reg64_write_lo(&s->kernel.kernel_addr, val);
             break;
         case GPGPU_REG_KERNEL_ADDR_HI:
-            s->kernel.kernel_addr = (s->kernel.kernel_addr & 0xFFFFFFFF) | ((uint64_t)val << 32);
+            gpgpu_reg64_write_hi(&s->kernel.kernel_addr, val);
             break;
-        case GPGPU_REG_KERNEL_ARGS_LO:                                                          // ← 加这个
-            s->kernel.kernel_args = (s->kernel.kernel_args & 0xFFFFFFFF00000000ULL) | val;
+        case GPGPU_REG_KERNEL_ARGS_LO:
+            gpgpu_reg64_write_lo(&s->kernel.kernel_args, val);
             break;
-        case GPGPU_REG_KERNEL_ARGS_HI:                                                          // ← 加这个
-            s->kernel.kernel_args = (s->kernel.kernel_args & 0xFFFFFFFF) | ((uint64_t)val << 32);
+        case GPGPU_REG_KERNEL_ARGS_HI:
+            gpgpu_reg64_write_hi(&s->kernel.kernel_args, val);
             break;
         case GPGPU_REG_DISPATCH:
             if (!(s->global_ctrl & GPGPU_CTRL_ENABLE)) {
@@ -1011,7 +941,6 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             break;
         
         case GPGPU_REG_ERROR_STATUS:
-            /* W1C: 只清除 host 写 1 的位,其他位保留 */
             s->error_status &= ~val;
             if (!s->error_status) {
                 s->global_status &= ~GPGPU_STATUS_ERROR;
@@ -1037,7 +966,6 @@ static const MemoryRegionOps gpgpu_ctrl_ops = {
     },
 };
 
-/* TODO: Implement VRAM read */
 static uint64_t gpgpu_vram_read(void *opaque, hwaddr addr, unsigned size)
 {
     GPGPUState *s = opaque;
@@ -1052,7 +980,6 @@ static uint64_t gpgpu_vram_read(void *opaque, hwaddr addr, unsigned size)
     return val;
 }
 
-/* TODO: Implement VRAM write */
 static void gpgpu_vram_write(void *opaque, hwaddr addr, uint64_t val,
                              unsigned size)
 {
@@ -1119,13 +1046,6 @@ static const MemoryRegionOps gpgpu_doorbell_ops = {
     },
 };
 
-/* TODO: Implement DMA completion handler */
-static void gpgpu_dma_complete(void *opaque)
-{
-    (void)opaque;
-}
-
-/* TODO: Implement kernel completion handler */
 static void gpgpu_kernel_complete(void *opaque)
 {
     GPGPUState *s = opaque;
@@ -1312,9 +1232,6 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
 
     msi_init(pdev, 0, 1, true, false, errp);
 
-    s->dma_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, gpgpu_dma_complete, s);
-    s->kernel_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
-                                   gpgpu_kernel_complete, s);
     s->ring_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                  gpgpu_ring_async_tick, s);
     s->ring_bh = qemu_bh_new(gpgpu_ring_async_tick, s);
@@ -1323,8 +1240,6 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
         gpgpu_core_pool_cleanup(s);
         qemu_bh_delete(s->ring_bh);
         timer_free(s->ring_timer);
-        timer_free(s->kernel_timer);
-        timer_free(s->dma_timer);
         msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
         msi_uninit(pdev);
         gpgpu_vram_free(s);
@@ -1339,8 +1254,6 @@ static void gpgpu_exit(PCIDevice *pdev)
 {
     GPGPUState *s = GPGPU(pdev);
 
-    timer_free(s->dma_timer);
-    timer_free(s->kernel_timer);
     timer_free(s->ring_timer);
     qemu_bh_delete(s->ring_bh);
     gpgpu_core_pool_cleanup(s);
@@ -1378,8 +1291,6 @@ static void gpgpu_reset(DeviceState *dev)
     s->tlb_clock = 0;
     s->kernel_failed = false;
     s->reset_generation++;
-    timer_del(s->dma_timer);
-    timer_del(s->kernel_timer);
     timer_del(s->ring_timer);
     qemu_bh_cancel(s->ring_bh);
     gpgpu_update_intx(s);

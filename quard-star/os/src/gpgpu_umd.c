@@ -539,19 +539,20 @@ static TgpuKmdContext *get_context(TgpuContext handle)
     spin_unlock_irqrestore(&contexts_lock, flags);
     return context;
 }
-static TgpuKmdMemory *get_memory(TgpuKmdContext *context, TgpuMemory handle)
-{
-    u32 index;
-    u32 generation;
-    if (!context ||
-        decode_handle(handle, TGPU_MAX_MEMORY_OBJECTS,
-                      &index, &generation) != 0 ||
-        !context->memory[index].active ||
-        context->memory[index].generation != generation) {
-        return NULL;
-    }
-    return &context->memory[index];
+#define DEFINE_CONTEXT_HANDLE_GETTER(name, type, field, limit) \
+static type *name(TgpuKmdContext *context, u32 handle) \
+{ \
+    u32 index; \
+    u32 generation; \
+    if (!context || decode_handle(handle, limit, &index, &generation) != 0 || \
+        !context->field[index].active || \
+        context->field[index].generation != generation) { \
+        return NULL; \
+    } \
+    return &context->field[index]; \
 }
+DEFINE_CONTEXT_HANDLE_GETTER(get_memory, TgpuKmdMemory, memory,
+                             TGPU_MAX_MEMORY_OBJECTS)
 static TgpuKmdHostMemory *get_host_memory(TgpuKmdContext *context,
                                           TgpuHostMemory handle,
                                           u32 *object_index)
@@ -602,20 +603,8 @@ static void host_region_put_locked(TgpuKmdContext *context, int index)
         context->host_memory[index].inflight--;
     }
 }
-static TgpuKmdReservation *get_reservation(TgpuKmdContext *context,
-                                           TgpuVaReservation handle)
-{
-    u32 index;
-    u32 generation;
-    if (!context ||
-        decode_handle(handle, TGPU_MAX_RESERVATIONS,
-                      &index, &generation) != 0 ||
-        !context->reservations[index].active ||
-        context->reservations[index].generation != generation) {
-        return NULL;
-    }
-    return &context->reservations[index];
-}
+DEFINE_CONTEXT_HANDLE_GETTER(get_reservation, TgpuKmdReservation,
+                             reservations, TGPU_MAX_RESERVATIONS)
 static TgpuKmdStream *get_stream(TgpuKmdContext *context,
                                 TgpuStream handle)
 {
@@ -680,33 +669,11 @@ static TgpuStreamQueue *get_point_queue(TgpuKmdContext *context,
     }
     return &context->streams[index].queue;
 }
-static TgpuKmdEvent *get_event(TgpuKmdContext *context, TgpuEvent handle)
-{
-    u32 index;
-    u32 generation;
-    if (!context ||
-        decode_handle(handle, TGPU_MAX_EVENTS,
-                      &index, &generation) != 0 ||
-        !context->events[index].active ||
-        context->events[index].generation != generation) {
-        return NULL;
-    }
-    return &context->events[index];
-}
-static TgpuKmdGraphExec *get_graph_exec(TgpuKmdContext *context,
-                                        TgpuGraphExecutable handle)
-{
-    u32 index;
-    u32 generation;
-    if (!context ||
-        decode_handle(handle, TGPU_MAX_GRAPH_EXECS,
-                      &index, &generation) != 0 ||
-        !context->graph_execs[index].active ||
-        context->graph_execs[index].generation != generation) {
-        return NULL;
-    }
-    return &context->graph_execs[index];
-}
+DEFINE_CONTEXT_HANDLE_GETTER(get_event, TgpuKmdEvent, events,
+                             TGPU_MAX_EVENTS)
+DEFINE_CONTEXT_HANDLE_GETTER(get_graph_exec, TgpuKmdGraphExec, graph_execs,
+                             TGPU_MAX_GRAPH_EXECS)
+#undef DEFINE_CONTEXT_HANDLE_GETTER
 static int wait_optional_fence(GpuFence *fence)
 {
     int status;
@@ -2744,11 +2711,83 @@ static int async_copy_finalize_through(TgpuKmdContext *context,
     return first_error != TGPU_SUCCESS ? first_error :
            saw_not_ready ? TGPU_ERROR_NOT_READY : TGPU_SUCCESS;
 }
+static TgpuAsyncCopy *async_copy_reserve_locked(
+    TgpuKmdContext *context, u32 kind, TgpuMemory memory,
+    TgpuStream stream, u64 user_ptr, u64 size, u32 width, u32 height,
+    u64 host_pitch, u64 host_span, u64 *phys_addr)
+{
+    TgpuAsyncCopy *copy = NULL;
+    TgpuKmdHostMemory *host;
+    u32 host_index = 0;
+
+    for (u32 index = 0; index < TGPU_ASYNC_COPY_SLOTS; index++) {
+        if (!context->async_copies[index].active) {
+            copy = &context->async_copies[index];
+            break;
+        }
+    }
+    if (!copy) {
+        return NULL;
+    }
+
+    memset(copy, 0, sizeof(*copy));
+    copy->active = true;
+    copy->kind = kind;
+    copy->memory = memory;
+    copy->stream = stream;
+    copy->user_ptr = user_ptr;
+    copy->size = size;
+    copy->dma_size = (u32)size;
+    copy->width = width;
+    copy->height = height;
+    copy->host_pitch = host_pitch;
+    copy->host_region_index = -1;
+
+    host = find_host_range(context, user_ptr, host_span, &host_index);
+    if (host) {
+        host->inflight++;
+        copy->host_region_index = host_index;
+        if (host->physically_contiguous) {
+            copy->direct = true;
+            *phys_addr = host->physical_address + (user_ptr - host->user_ptr);
+        }
+    }
+    return copy;
+}
+static void async_copy_drop_unsubmitted_locked(TgpuKmdContext *context,
+                                               TgpuAsyncCopy *copy)
+{
+    if (copy && copy->active && !copy->submitted) {
+        host_region_put_locked(context, copy->host_region_index);
+        memset(copy, 0, sizeof(*copy));
+    }
+}
+static void async_copy_fill_command(GPGPUCommand *command,
+                                    const TgpuAsyncCopy *copy,
+                                    u64 phys_addr, u64 device_offset,
+                                    u32 memory_pitch, u32 context_id)
+{
+    memset(command, 0, sizeof(*command));
+    command->version = GPGPU_CMD_VERSION;
+    command->opcode = copy->height > 1 ? GPGPU_CMD_DMA_2D : GPGPU_CMD_DMA;
+    command->kernel_addr = phys_addr;
+    command->kernel_args = device_offset;
+    command->grid_dim[0] = copy->width;
+    command->flags = GPGPU_CMD_FLAG_VM | context_id;
+    if (copy->height > 1) {
+        command->grid_dim[1] = copy->height;
+        command->grid_dim[2] = copy->direct
+                             ? (u32)copy->host_pitch : copy->width;
+        command->block_dim[0] = memory_pitch;
+    }
+    if (copy->kind == TGPU_MEMCPY_DEVICE_TO_HOST) {
+        command->flags |= GPGPU_CMD_FLAG_DMA_FROM_VRAM;
+    }
+}
 static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
     TgpuKmdMemory *memory;
-    TgpuKmdHostMemory *host;
     TgpuStreamQueue *stream_queue;
     TgpuAsyncCopy *copy = NULL;
     GPGPUCommand command;
@@ -2759,7 +2798,6 @@ static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
     u32 page_count = 0;
     u64 device_offset;
     u64 ticket = 0;
-    u32 host_index = 0;
     reg_t flags;
     int status;
     if (!context || request->reserved || !request->user_ptr ||
@@ -2787,40 +2825,15 @@ static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_INVALID;
     }
-    for (u32 index = 0; index < TGPU_ASYNC_COPY_SLOTS; index++) {
-        if (!context->async_copies[index].active) {
-            copy = &context->async_copies[index];
-            break;
-        }
-    }
+    copy = async_copy_reserve_locked(
+        context, request->kind, request->memory, request->stream,
+        request->user_ptr, request->size, dma_size, 1, dma_size,
+        request->size, &phys_addr);
     if (!copy) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_BUSY;
     }
     device_offset = memory->physical_offset + request->memory_offset;
-    memset(copy, 0, sizeof(*copy));
-    copy->active = true;
-    copy->kind = request->kind;
-    copy->memory = request->memory;
-    copy->stream = request->stream;
-    copy->user_ptr = request->user_ptr;
-    copy->size = request->size;
-    copy->dma_size = dma_size;
-    copy->width = dma_size;
-    copy->height = 1;
-    copy->host_pitch = dma_size;
-    copy->host_region_index = -1;
-    host = find_host_range(context, request->user_ptr,
-                           request->size, &host_index);
-    if (host) {
-        host->inflight++;
-        copy->host_region_index = host_index;
-        if (host->physically_contiguous) {
-            copy->direct = true;
-            phys_addr = host->physical_address +
-                        (request->user_ptr - host->user_ptr);
-        }
-    }
     spin_unlock_irqrestore(&context->vm_lock, flags);
     /* Page allocation and user copies can touch megabytes.  They must not
      * run with vm_lock held and local interrupts masked.  The reserved,
@@ -2845,30 +2858,20 @@ static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
     stream_queue = get_stream_queue(context, request->stream);
     if (!copy->active || copy->submitted || !memory || !stream_queue ||
         memory->physical_offset + request->memory_offset != device_offset) {
-        host_region_put_locked(context, copy->host_region_index);
-        memset(copy, 0, sizeof(*copy));
+        async_copy_drop_unsubmitted_locked(context, copy);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         status = TGPU_ERROR_STALE;
         goto abort_staging_only;
     }
     copy->pool_page = first_page;
     copy->pool_pages = page_count;
-    memset(&command, 0, sizeof(command));
-    command.version = GPGPU_CMD_VERSION;
-    command.opcode = GPGPU_CMD_DMA;
-    command.kernel_addr = phys_addr;
-    command.kernel_args = device_offset;
-    command.grid_dim[0] = dma_size;
-    command.flags = GPGPU_CMD_FLAG_VM | context->context_id;
-    if (request->kind == TGPU_MEMCPY_DEVICE_TO_HOST) {
-        command.flags |= GPGPU_CMD_FLAG_DMA_FROM_VRAM;
-    }
+    async_copy_fill_command(&command, copy, phys_addr, device_offset, 0,
+                            context->context_id);
     status = stream_enqueue_command_locked(
         context, request->stream, &command,
         (int)(copy - context->async_copies), &ticket);
     if (status != TGPU_SUCCESS) {
-        host_region_put_locked(context, copy->host_region_index);
-        memset(copy, 0, sizeof(*copy));
+        async_copy_drop_unsubmitted_locked(context, copy);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         goto abort_staging_only;
     }
@@ -2884,10 +2887,7 @@ abort_staging:
     async_dma_free(first_page, page_count);
 abort_slot:
     flags = spin_lock_irqsave(&context->vm_lock);
-    if (copy->active && !copy->submitted) {
-        host_region_put_locked(context, copy->host_region_index);
-        memset(copy, 0, sizeof(*copy));
-    }
+    async_copy_drop_unsubmitted_locked(context, copy);
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return status;
 abort_staging_only:
@@ -2911,7 +2911,6 @@ static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
     TgpuKmdMemory *memory;
-    TgpuKmdHostMemory *host;
     TgpuStreamQueue *stream_queue;
     TgpuAsyncCopy *copy = NULL;
     GPGPUCommand command;
@@ -2924,8 +2923,6 @@ static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
     u64 ticket = 0;
     u32 first_page = 0;
     u32 page_count = 0;
-    u32 host_index = 0;
-    u32 guest_pitch;
     reg_t flags;
     int status;
     if (!context || request->reserved || !request->user_ptr ||
@@ -2959,43 +2956,16 @@ static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_INVALID;
     }
-    for (u32 index = 0; index < TGPU_ASYNC_COPY_SLOTS; index++) {
-        if (!context->async_copies[index].active) {
-            copy = &context->async_copies[index];
-            break;
-        }
-    }
+    copy = async_copy_reserve_locked(
+        context, request->kind, request->memory, request->stream,
+        request->user_ptr, staging_size, request->width, request->height,
+        request->host_pitch, host_span, &phys_addr);
     if (!copy) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_BUSY;
     }
     device_offset = memory->physical_offset + request->memory_offset;
-    memset(copy, 0, sizeof(*copy));
-    copy->active = true;
-    copy->kind = request->kind;
-    copy->memory = request->memory;
-    copy->stream = request->stream;
-    copy->user_ptr = request->user_ptr;
-    copy->size = staging_size;
-    copy->dma_size = staging_size;
-    copy->width = request->width;
-    copy->height = request->height;
-    copy->host_pitch = request->host_pitch;
-    copy->host_region_index = -1;
-    host = find_host_range(context, request->user_ptr,
-                           host_span, &host_index);
-    if (host) {
-        host->inflight++;
-        copy->host_region_index = host_index;
-        if (host->physically_contiguous) {
-            copy->direct = true;
-            phys_addr = host->physical_address +
-                        (request->user_ptr - host->user_ptr);
-        }
-    }
     spin_unlock_irqrestore(&context->vm_lock, flags);
-    guest_pitch = copy->direct ? (u32)request->host_pitch
-                               : (u32)request->width;
     if (!copy->direct) {
         status = async_dma_alloc((u32)staging_size,
                                  &first_page, &page_count,
@@ -3022,33 +2992,20 @@ static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
     stream_queue = get_stream_queue(context, request->stream);
     if (!copy->active || copy->submitted || !memory || !stream_queue ||
         memory->physical_offset + request->memory_offset != device_offset) {
-        host_region_put_locked(context, copy->host_region_index);
-        memset(copy, 0, sizeof(*copy));
+        async_copy_drop_unsubmitted_locked(context, copy);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         status = TGPU_ERROR_STALE;
         goto abort_staging_only;
     }
     copy->pool_page = first_page;
     copy->pool_pages = page_count;
-    memset(&command, 0, sizeof(command));
-    command.version = GPGPU_CMD_VERSION;
-    command.opcode = GPGPU_CMD_DMA_2D;
-    command.kernel_addr = phys_addr;
-    command.kernel_args = device_offset;
-    command.grid_dim[0] = request->width;
-    command.grid_dim[1] = request->height;
-    command.grid_dim[2] = guest_pitch;
-    command.block_dim[0] = request->memory_pitch;
-    command.flags = GPGPU_CMD_FLAG_VM | context->context_id;
-    if (request->kind == TGPU_MEMCPY_DEVICE_TO_HOST) {
-        command.flags |= GPGPU_CMD_FLAG_DMA_FROM_VRAM;
-    }
+    async_copy_fill_command(&command, copy, phys_addr, device_offset,
+                            request->memory_pitch, context->context_id);
     status = stream_enqueue_command_locked(
         context, request->stream, &command,
         (int)(copy - context->async_copies), &ticket);
     if (status != TGPU_SUCCESS) {
-        host_region_put_locked(context, copy->host_region_index);
-        memset(copy, 0, sizeof(*copy));
+        async_copy_drop_unsubmitted_locked(context, copy);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         goto abort_staging_only;
     }
@@ -3060,16 +3017,11 @@ abort_staging:
     async_dma_free(first_page, page_count);
 abort_slot:
     flags = spin_lock_irqsave(&context->vm_lock);
-    if (copy->active && !copy->submitted) {
-        host_region_put_locked(context, copy->host_region_index);
-        memset(copy, 0, sizeof(*copy));
-    }
+    async_copy_drop_unsubmitted_locked(context, copy);
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return status;
 abort_staging_only:
-    if (page_count) {
-        async_dma_free(first_page, page_count);
-    }
+    async_dma_free(first_page, page_count);
     return status;
 }
 static int stream_create_common(TgpuKmdContext *context, u32 flags,
@@ -3117,7 +3069,7 @@ static int stream_create_config(TgpuStreamConfigRequest *request)
                                 request->flags, request->priority,
                                 &request->stream);
 }
-static int stream_query(TgpuStreamRequest *request)
+static int stream_query_or_wait(TgpuStreamRequest *request, bool wait)
 {
     TgpuKmdContext *context = get_context(request->context);
     TgpuTimelinePoint point;
@@ -3136,7 +3088,8 @@ static int stream_query(TgpuStreamRequest *request)
     }
     point = stream_queue_point(request->stream, queue);
     spin_unlock_irqrestore(&context->vm_lock, flags);
-    status = timeline_point_query(context, &point, &fence);
+    status = wait ? timeline_point_wait(context, &point, &fence)
+                  : timeline_point_query(context, &point, &fence);
     if (status == TGPU_SUCCESS) {
         status = async_copy_finalize_through(context, fence.seqno, true);
     } else if (status < TGPU_SUCCESS) {
@@ -3144,34 +3097,13 @@ static int stream_query(TgpuStreamRequest *request)
     }
     return status;
 }
+static int stream_query(TgpuStreamRequest *request)
+{
+    return stream_query_or_wait(request, false);
+}
 static int stream_synchronize(TgpuStreamRequest *request)
 {
-    TgpuKmdContext *context = get_context(request->context);
-    TgpuTimelinePoint point;
-    TgpuStreamQueue *queue;
-    GpuFence fence = { 0 };
-    reg_t flags;
-    int status;
-    if (!context) {
-        return TGPU_ERROR_INVALID;
-    }
-    flags = spin_lock_irqsave(&context->vm_lock);
-    queue = get_stream_queue(context, request->stream);
-    if (!queue) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_INVALID;
-    }
-    point = stream_queue_point(request->stream, queue);
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    status = timeline_point_wait(context, &point, &fence);
-    {
-        int finalize = async_copy_finalize_through(
-            context, fence.seqno, status == TGPU_SUCCESS);
-        if (status == TGPU_SUCCESS && finalize != TGPU_SUCCESS) {
-            status = finalize;
-        }
-    }
-    return status;
+    return stream_query_or_wait(request, true);
 }
 static int stream_destroy(TgpuStreamRequest *request)
 {
@@ -3497,7 +3429,7 @@ static int event_record(TgpuEventRequest *request)
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return status;
 }
-static int event_query(TgpuEventRequest *request)
+static int event_query_or_wait(TgpuEventRequest *request, bool wait)
 {
     TgpuKmdContext *context = get_context(request->context);
     TgpuKmdEvent *event;
@@ -3518,7 +3450,8 @@ static int event_query(TgpuEventRequest *request)
     status = event->status;
     spin_unlock_irqrestore(&context->vm_lock, flags);
     if (status == TGPU_SUCCESS && point.ticket) {
-        status = timeline_point_query(context, &point, &fence);
+        status = wait ? timeline_point_wait(context, &point, &fence)
+                      : timeline_point_query(context, &point, &fence);
     }
     if (status == TGPU_SUCCESS) {
         status = async_copy_finalize_through(context, fence.seqno, true);
@@ -3527,37 +3460,13 @@ static int event_query(TgpuEventRequest *request)
     }
     return status;
 }
+static int event_query(TgpuEventRequest *request)
+{
+    return event_query_or_wait(request, false);
+}
 static int event_synchronize(TgpuEventRequest *request)
 {
-    TgpuKmdContext *context = get_context(request->context);
-    TgpuKmdEvent *event;
-    TgpuTimelinePoint point;
-    GpuFence fence = { 0 };
-    reg_t flags;
-    int status;
-    if (!context || request->stream) {
-        return TGPU_ERROR_INVALID;
-    }
-    flags = spin_lock_irqsave(&context->vm_lock);
-    event = get_event(context, request->event);
-    if (!event) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_INVALID;
-    }
-    point = event->point;
-    status = event->status;
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    if (status == TGPU_SUCCESS && point.ticket) {
-        status = timeline_point_wait(context, &point, &fence);
-    }
-    {
-        int finalize = async_copy_finalize_through(
-            context, fence.seqno, status == TGPU_SUCCESS);
-        if (status == TGPU_SUCCESS && finalize != TGPU_SUCCESS) {
-            status = finalize;
-        }
-    }
-    return status;
+    return event_query_or_wait(request, true);
 }
 static int event_elapsed_time(TgpuEventElapsedTimeRequest *request)
 {

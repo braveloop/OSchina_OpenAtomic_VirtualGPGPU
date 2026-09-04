@@ -152,29 +152,13 @@ static uint32_t fast_parallel_worker_target(uint32_t columns, uint64_t work)
     }
     return 8;
 }
-static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
-                                  uint64_t work, GPGPUFastRangeFn fn,
-                                  void *opaque)
+static void fast_run_jobs(GPGPUState *s, GPGPUFastJob *jobs,
+                          uint32_t job_count, GPGPUFastRangeFn fn,
+                          void *opaque, bool abort_on_push_failure)
 {
-    enum { FAST_MAX_JOBS = 8 };
-    GPGPUFastJob jobs[FAST_MAX_JOBS];
     GPGPUFastBatch batch;
-    uint32_t worker_target;
-    uint32_t job_count;
-    uint32_t chunk;
     int64_t wait_started_ns;
-    worker_target = fast_parallel_worker_target(columns, work);
-    if (!s->fast_pool || worker_target == 1) {
-        fn(opaque, 0, columns);
-        return;
-    }
-    job_count = MIN(s->fast_threads, worker_target);
-    job_count = MIN(job_count,
-                    DIV_ROUND_UP(columns, FAST_GEMV_MIN_COLUMNS_PER_JOB));
-    job_count = MIN(job_count, (uint32_t)FAST_MAX_JOBS);
-    chunk = ROUND_UP(DIV_ROUND_UP(columns, job_count),
-                     FAST_GEMV_TILE_COLUMNS);
-    job_count = DIV_ROUND_UP(columns, chunk);
+
     g_mutex_init(&batch.lock);
     g_cond_init(&batch.done);
     batch.fn = fn;
@@ -184,9 +168,12 @@ static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
     for (uint32_t index = 0; index < job_count; index++) {
         g_autoptr(GError) error = NULL;
         jobs[index].batch = &batch;
-        jobs[index].begin = index * chunk;
-        jobs[index].end = MIN(columns, jobs[index].begin + chunk);
         if (!g_thread_pool_push(s->fast_pool, &jobs[index], &error)) {
+            if (abort_on_push_failure) {
+                error_report("gpgpu: fixed Fast batch enqueue failed: %s",
+                             error ? error->message : "unknown error");
+                abort();
+            }
             warn_report("gpgpu: cannot queue fast-kernel work: %s; "
                         "executing this range synchronously",
                         error ? error->message : "unknown error");
@@ -206,6 +193,33 @@ static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
     g_cond_clear(&batch.done);
     g_mutex_clear(&batch.lock);
 }
+static void fast_parallel_columns(GPGPUState *s, uint32_t columns,
+                                  uint64_t work, GPGPUFastRangeFn fn,
+                                  void *opaque)
+{
+    enum { FAST_MAX_JOBS = 8 };
+    GPGPUFastJob jobs[FAST_MAX_JOBS];
+    uint32_t worker_target;
+    uint32_t job_count;
+    uint32_t chunk;
+    worker_target = fast_parallel_worker_target(columns, work);
+    if (!s->fast_pool || worker_target == 1) {
+        fn(opaque, 0, columns);
+        return;
+    }
+    job_count = MIN(s->fast_threads, worker_target);
+    job_count = MIN(job_count,
+                    DIV_ROUND_UP(columns, FAST_GEMV_MIN_COLUMNS_PER_JOB));
+    job_count = MIN(job_count, (uint32_t)FAST_MAX_JOBS);
+    chunk = ROUND_UP(DIV_ROUND_UP(columns, job_count),
+                     FAST_GEMV_TILE_COLUMNS);
+    job_count = DIV_ROUND_UP(columns, chunk);
+    for (uint32_t index = 0; index < job_count; index++) {
+        jobs[index].begin = index * chunk;
+        jobs[index].end = MIN(columns, jobs[index].begin + chunk);
+    }
+    fast_run_jobs(s, jobs, job_count, fn, opaque, false);
+}
 
 /* Submit a fixed set of logical workers as one pool batch.  Fused operators
  * use this when every worker executes multiple dependent phases and performs
@@ -214,44 +228,18 @@ static void fast_parallel_indexed(GPGPUState *s, uint32_t job_count,
                                   GPGPUFastRangeFn fn, void *opaque)
 {
     GPGPUFastJob jobs[8];
-    GPGPUFastBatch batch;
-    int64_t wait_started_ns;
 
     if (!s->fast_pool || job_count <= 1) {
         fn(opaque, 0, 1);
         return;
     }
-    g_mutex_init(&batch.lock);
-    g_cond_init(&batch.done);
-    batch.fn = fn;
-    batch.opaque = opaque;
-    batch.pending = job_count;
-    wait_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
     for (uint32_t index = 0; index < job_count; index++) {
-        g_autoptr(GError) error = NULL;
         jobs[index] = (GPGPUFastJob) {
-            .batch = &batch,
             .begin = index,
             .end = index + 1,
         };
-        if (!g_thread_pool_push(s->fast_pool, &jobs[index], &error)) {
-            error_report("gpgpu: fixed Fast batch enqueue failed: %s",
-                         error ? error->message : "unknown error");
-            abort();
-        }
     }
-    g_mutex_lock(&batch.lock);
-    while (batch.pending) {
-        g_cond_wait(&batch.done, &batch.lock);
-    }
-    g_mutex_unlock(&batch.lock);
-    GPGPUFastOpPerf *perf = fast_active_perf(s);
-    if (perf) {
-        perf->pool_wait_ns +=
-            qemu_clock_get_ns(QEMU_CLOCK_HOST) - wait_started_ns;
-    }
-    g_cond_clear(&batch.done);
-    g_mutex_clear(&batch.lock);
+    fast_run_jobs(s, jobs, job_count, fn, opaque, true);
 }
 static inline float bits_to_float(uint32_t bits)
 {
