@@ -8,8 +8,8 @@
 **/__pycache__/
 *.py[cod]
 
-# Runtime evidence generated while following the tracked reproduction documents
-/docs/
+# Private documentation is tracked as a Git submodule.  The root repository
+# records only the docs gitlink and never contains docs/*.md contents.
 /logs/
 
 # Large model assets
