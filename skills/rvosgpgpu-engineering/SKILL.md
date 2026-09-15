@@ -9,6 +9,30 @@ metadata:
 
 Use this skill for every task in the `QemuCamp_RV64OS_GPGPU` repository, including code changes, debugging, optimization, documentation, build fixes, performance analysis, README updates, and commit guidance.
 
+## Highest-priority workspace and execution-location constraints
+
+These rules take priority over the remaining workflow guidance unless the user explicitly overrides them in the current request:
+
+- `/home/brave/QemuCamp_RV64OS_GPGPU` is the sole source workspace. Edit, statically review, and create commits only on the local machine. Apply every source, script, Skill, and private-documentation change locally first, then synchronize it one way to the private server.
+- `/home/rdpuser/QemuCamp_RV64OS_GPGPU` in the server's `Ubuntu-24.04` WSL2 instance is the sole build, test, and run location. The server is an execution workspace, not a Git workspace: do not transfer `.git` metadata or configure remotes, and never run `git add`, `git commit`, `git push`, or `git pull` there.
+- Keep the two managed source worktrees byte-identical by a reviewed manifest and per-file hashes. Never copy server files or generated artifacts back over the local source workspace. Remote build outputs, virtual environments, caches, and logs are execution-state exceptions and remain server-side.
+- Do not delete or overwrite unknown remote files without confirmation. A later synchronization may remove only paths recorded in the previous managed manifest, and must move those paths to an external timestamped quarantine instead of deleting them or using repository-root `rsync --delete`.
+- When Windows SSH must enter WSL, invoke the modern WSL binary at `C:\Program Files\WSL\wsl.exe` (a verified short-path spelling is acceptable only where Windows command-line quoting requires it).
+- The private `docs/` worktree may be synchronized to this private server as managed content, but its Markdown files remain forbidden from Git staging or commits. Do not treat the root `docs` gitlink as a regular file.
+- Never transfer Git metadata, local virtual environments, local build/output directories, logs, traces, caches, or other generated state. Transfer large model assets only through the explicit whitelist and verify their checksums before accepting a synchronization.
+
+## Required model routing
+
+Route every repository task through two explicit model stages when the runtime provides agent spawning with model overrides. This is a real agent handoff, not a claim that the current agent can change its own model in place.
+
+1. **Planning stage:** create a planning agent with model `gpt-6-astra` and reasoning effort `high`. It must inspect the relevant current files, identify the smallest correct scope, compare material framework changes with the official NVIDIA/AMD/Linux sources required below, list invariants and obsolete paths to remove, and define proportionate verification. The planning agent is read-only: it must not edit the working tree.
+2. **Execution stage:** after the planning result is available, create an execution agent with model `gpt-5.6-sol` and reasoning effort `high`. Give it the accepted plan, exact repository state and user constraints. This agent owns implementation, cleanup, builds, tests, and performance measurements.
+3. **Final audit:** the primary agent may perform a read-only diff and result audit, then reports the outcome. Material fixes discovered during the audit must go through a new `gpt-6-astra` high planning pass followed by a `gpt-5.6-sol` high execution pass.
+
+Use the canonical model identifiers exactly as written above. When specifying a model override, do not use a full-history fork mode that rejects overrides; pass a bounded recent-turn fork or no fork and include the necessary task context explicitly in the agent message. Run the two stages sequentially so the executor receives the planner's decisions and does not independently invent a competing design.
+
+Do not silently substitute another model or reasoning effort. If agent spawning, either named model, or the `high` effort setting is unavailable or rejected, stop before making repository changes and tell the user which routing capability failed. Read-only status questions may still be answered, but any requested repository mutation must wait for the required route to become available.
+
 ## Project identity
 
 This repository is an RVOS + QEMU GPGPU project. Preserve the project’s own RVOS operating system, native KMD/UMD path, QEMU PCI GPGPU device, GPUVM, command ring, fence/IRQ/reset model, SIMT interpreter, Host Fast kernels, and Qwen user-mode inference flow. Do not replace the project with Linux userspace, CUDA runtime, real RTX execution, or a generic emulator design unless the user explicitly asks for a separate experiment.
