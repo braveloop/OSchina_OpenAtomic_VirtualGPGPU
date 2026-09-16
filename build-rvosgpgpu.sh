@@ -75,6 +75,12 @@ make -C "$ROOT/camp-rvosgpgpu" -f Makefile.rvosgpgpu test-gpgpu-kmd JOBS="$JOBS"
 grep -q 'GPGPU KMD/ABI: 11/11 tests passed' \
     "$ROOT/logs/gpgpu-kmd-qtest.log"
 
+make -C "$ROOT/camp-rvosgpgpu" -f Makefile.rvosgpgpu test-gpgpu-simt JOBS="$JOBS" |
+    tee "$ROOT/logs/gpgpu-simt-qtest.log"
+grep -q 'GPGPU SIMT scheduler: 21/21 tests passed' \
+    "$ROOT/logs/gpgpu-simt-qtest.log"
+printf 'GPGPU_SIMT_SCHEDULER_PASS 21/21\n'
+
 (
     cd "$ROOT/quard-star"
     chmod +x build.sh

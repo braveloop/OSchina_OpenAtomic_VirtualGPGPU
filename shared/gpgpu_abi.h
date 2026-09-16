@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           9U
+#define GPGPU_ABI_VERSION           10U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -154,6 +154,32 @@
 #define GPGPU_REG_VM_INVALIDATE_START    0x0728
 #define GPGPU_REG_VM_INVALIDATE_PAGES    0x072c
 
+/* Software-resident SIMT scheduling model.  Time-valued counters below are
+ * model cycles, never host nanoseconds.  The configuration registers are
+ * read-only device properties; the counter bank follows PERF_CTRL semantics. */
+#define GPGPU_SIMT_MODEL_VERSION                    1U
+#define GPGPU_REG_SIMT_MODEL_VERSION                0x0800
+#define GPGPU_REG_RESIDENT_WARPS_PER_SM             0x0804
+#define GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES         0x0808
+#define GPGPU_REG_DISPATCH_SIM_CYCLES_LO            0x0810
+#define GPGPU_REG_DISPATCH_SIM_CYCLES_HI            0x0814
+#define GPGPU_REG_SM_CYCLES_SUM_LO                   0x0818
+#define GPGPU_REG_SM_CYCLES_SUM_HI                   0x081c
+#define GPGPU_REG_IDLE_CYCLES_SUM_LO                 0x0820
+#define GPGPU_REG_IDLE_CYCLES_SUM_HI                 0x0824
+#define GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO    0x0828
+#define GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_HI    0x082c
+#define GPGPU_REG_LOAD_ISSUES_LO                     0x0830
+#define GPGPU_REG_LOAD_ISSUES_HI                     0x0834
+#define GPGPU_REG_LOAD_COMPLETIONS_LO                0x0838
+#define GPGPU_REG_LOAD_COMPLETIONS_HI                0x083c
+#define GPGPU_REG_WARP_SWITCHES_LO                   0x0840
+#define GPGPU_REG_WARP_SWITCHES_HI                   0x0844
+#define GPGPU_REG_RESIDENT_WARPS_PEAK_LO             0x0848
+#define GPGPU_REG_RESIDENT_WARPS_PEAK_HI             0x084c
+#define GPGPU_REG_PENDING_LOADS_PEAK_LO              0x0850
+#define GPGPU_REG_PENDING_LOADS_PEAK_HI              0x0854
+
 #define GPGPU_REG_THREAD_ID_X       0x1000
 #define GPGPU_REG_THREAD_ID_Y       0x1004
 #define GPGPU_REG_THREAD_ID_Z       0x1008
@@ -251,6 +277,11 @@
 #define GPGPU_WARP_WORKERS_DEFAULT   8U
 #define GPGPU_WARP_WORKERS_MAX       8U
 #define GPGPU_WARP_WORKERS_VALID(n)  ((n) == 8U)
+#define GPGPU_RESIDENT_WARPS_MIN      1U
+#define GPGPU_RESIDENT_WARPS_DEFAULT  8U
+#define GPGPU_RESIDENT_WARPS_MAX      32U
+#define GPGPU_GLOBAL_MEM_LATENCY_DEFAULT 32U
+#define GPGPU_GLOBAL_MEM_LATENCY_MAX  1000000U
 
 #define GPGPU_FAST_KERNEL_MASK      0xffff0000U
 #define GPGPU_FAST_KERNEL_MAGIC     0x47500000U

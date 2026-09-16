@@ -112,6 +112,8 @@ ROM Loader → OpenSBI → RVOS ELF Loader → U-mode tgpuqwen
 
 **Graph 是降低提交开销的执行对象。** 普通 Stream 仍是 FIFO 工作队列；Graph 把重复出现的 Qwen token decode DAG 固化成 KMD 常驻 IB。当前 Token Graph 由 221 个逻辑节点编译为 4 个 resident IB，对外只需要一次 Doorbell、一次完成 Fence 和一次 IRQ。
 
+**RV32 SIMT 是可验证的软件时序模型。** 固定 8 个 Host Warp Worker 对应 8 个虚拟 SM 域，每域默认保留 8 个 resident warp slot。slot 原位保存 32-lane 寄存器、PC、活跃掩码、GPR/FPR scoreboard 与最多 4 个 load completion；worker 以 round-robin 每周期最多发射一条 min-PC 指令。全局 load 在 issue 时完成一次 GPUVM 权限检查并取得模拟值，在默认 32 model cycles 后 writeback，期间只有无 RAW/WAW 的顺序后继指令或其他 resident warp 可以前进。这里的 model cycle 不等于 host ns，也不代表真实 NVIDIA SM、AMD CU 或 Intel Xe EU 的片上寄存器与物理调度开销。
+
 ## 🧩 项目结构
 
 | 路径 | 职责 |
@@ -122,7 +124,7 @@ ROM Loader → OpenSBI → RVOS ELF Loader → U-mode tgpuqwen
 | `linux-gpgpu-reference/` | Linux 参考协议、RV32 算子和数值 oracle；不属于最终运行路径 |
 | `model-assets/` | Qwen2-0.5B FP32 权重、sincos、tokenizer 本地资源 |
 | `rvosgpgpu.sh` | `deps/build/run/all` 统一入口 |
-| `build-rvosgpgpu.sh` | 构建 QEMU/RVOS 并执行 17+11 项 QTest |
+| `build-rvosgpgpu.sh` | 构建 QEMU/RVOS 并执行 17+11+21 项 QTest |
 | `run-rvosgpgpu.sh` | 启动整机、运行 GPUVA/VM_BIND/tgpu/Qwen 门禁并解析日志 |
 
 ## 🔁 tgpu API
@@ -173,12 +175,13 @@ tgpuFree(x_device);
 |---|---:|
 | 基础设备 QTest | `17/17` |
 | KMD/ABI QTest | `11/11` |
+| 软件驻留 Warp / Scoreboard QTest | `21/21` |
 | GPUVA 随机状态机 | `100,000` 次 |
 | VM_BIND 整机门禁 | `5/5` 批 |
 | context 销毁 | `VMA=0、BO=0、PT page=0` |
 | CUDA 风格门面 | `UAPI 10`，覆盖 Stream/Event/Graph/Host pin/2D async |
 | Graph 提交微基准 | `31.634x` 历史整机样本 |
-| Worker 配置 | `8 Fast + 8 Warp Worker`，QEMU 进程不绑死8核 |
+| Worker 配置 | `8 Fast + 8 Warp Worker`；每个 Warp Worker 默认 8 resident slots，load latency 32 model cycles |
 | Token Graph | `221节点 → 4个常驻IB → 1次Doorbell/Fence/IRQ` |
 | Fast GPUVA 缓存 | `126,134 hit / 742 miss / 742 entries` |
 | 权重流量归因 | MLP `63.52%`、LM Head `27.56%`、QKV+O `8.92%` |
@@ -191,6 +194,7 @@ tgpuFree(x_device);
 ```text
 GPGPU_TESTS_PASS 17/17
 GPGPU_KMD_TESTS_PASS 11/11
+GPGPU_SIMT_SCHEDULER_PASS 21/21
 TGPU CUDA FACADE PASS ...
 RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0
 ```
@@ -218,9 +222,18 @@ RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_to
 - 这是 QEMU 软件设备与 RVOS KMD，不代表 RTX 或 RDNA 真实硬件性能。
 - RV32 SIMT ISA、command descriptor、GPU页表和UAPI均为项目自定义格式。
 - Fast-kernel 是设备后端中的数值等价路径；完整模型默认不会逐条解释全部 GEMM 指令。
+- resident warp、scoreboard、completion queue 和 model cycle 都是 QEMU 内的软件状态；它们用于复现延迟隐藏和依赖停顿，不声称占用真实 GPU 的物理寄存器，也不声称 host 切换为零开销。
 - `tgpuMemcpyAsync/tgpuMemcpy2DAsync` 支持 H2D/D2H；D2D、SG DMA 和 copy/compute overlap 尚未实现。
 - 尚未实现 `cudaMallocManaged` 式统一内存、可恢复缺页迁移、真实硬件抢占、跨进程 dma-buf 或多GPU/NCCL数据通路。
 - RTX 4060 Laptop GPU 只作为 CUDA 数值 oracle 与性能基线参考，不替代 RVOS、QEMU 设备或 RV32 kernel。
+
+## 🔎 三厂与 Linux 参考边界
+
+设计核对同时覆盖 NVIDIA CUDA/Open GPU Kernel Modules、Linux AMDGPU 与 ROCm/HIP、Linux `drm/xe`、Mesa ANV/Iris、oneAPI Level Zero 与 Intel Compute Runtime。采用的是公开层次中的队列、命令提交、资源生命周期、地址空间、fence 和可观测性原则；没有复制任何厂商的固件协议、真实 ISA、命令编码或硬件线程调度。Intel 路线也按 backend/代际区分：Xe KMD、ANV Vulkan、Iris Gallium 与 Level Zero/Compute Runtime 是不同层，不能把某一层的实现细节当成通用 GPU 事实。
+
+- Linux Xe KMD：<https://docs.kernel.org/gpu/xe/> 与 <https://docs.kernel.org/gpu/driver-uapi.html>
+- Mesa Intel UMD：<https://docs.mesa3d.org/drivers/anv.html> 与 <https://docs.mesa3d.org/sourcetree.html>
+- oneAPI Level Zero / Intel Compute Runtime：<https://github.com/oneapi-src/level-zero-spec> 与 <https://github.com/intel/compute-runtime>
 
 ## 📜 许可证
 

@@ -649,6 +649,34 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
                s->perf.fast_mapping_invalidates);
         case GPGPU_REG_FAST_MAP_ENTRIES:
             return s->fast_mapping_entries;
+        case GPGPU_REG_SIMT_MODEL_VERSION:
+            return GPGPU_SIMT_MODEL_VERSION;
+        case GPGPU_REG_RESIDENT_WARPS_PER_SM:
+            return s->resident_warps_per_sm;
+        case GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES:
+            return s->global_mem_latency_cycles;
+        READ64(GPGPU_REG_DISPATCH_SIM_CYCLES_LO,
+               GPGPU_REG_DISPATCH_SIM_CYCLES_HI,
+               s->perf.dispatch_sim_cycles);
+        READ64(GPGPU_REG_SM_CYCLES_SUM_LO, GPGPU_REG_SM_CYCLES_SUM_HI,
+               s->perf.sm_cycles_sum);
+        READ64(GPGPU_REG_IDLE_CYCLES_SUM_LO, GPGPU_REG_IDLE_CYCLES_SUM_HI,
+               s->perf.idle_cycles_sum);
+        READ64(GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO,
+               GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_HI,
+               s->perf.scoreboard_stall_warp_cycles);
+        READ64(GPGPU_REG_LOAD_ISSUES_LO, GPGPU_REG_LOAD_ISSUES_HI,
+               s->perf.load_issues);
+        READ64(GPGPU_REG_LOAD_COMPLETIONS_LO,
+               GPGPU_REG_LOAD_COMPLETIONS_HI, s->perf.load_completions);
+        READ64(GPGPU_REG_WARP_SWITCHES_LO, GPGPU_REG_WARP_SWITCHES_HI,
+               s->perf.warp_switches);
+        READ64(GPGPU_REG_RESIDENT_WARPS_PEAK_LO,
+               GPGPU_REG_RESIDENT_WARPS_PEAK_HI,
+               s->perf.resident_warps_peak);
+        READ64(GPGPU_REG_PENDING_LOADS_PEAK_LO,
+               GPGPU_REG_PENDING_LOADS_PEAK_HI,
+               s->perf.pending_loads_peak);
         case GPGPU_REG_VM_CONTEXT_SELECT:
             return s->vm_context_select;
         READ64(GPGPU_REG_VM_ROOT_LO, GPGPU_REG_VM_ROOT_HI,
@@ -1177,6 +1205,20 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
                    s->warp_workers);
         return;
     }
+    if (s->resident_warps_per_sm < GPGPU_RESIDENT_WARPS_MIN ||
+        s->resident_warps_per_sm > GPGPU_RESIDENT_WARPS_MAX) {
+        error_setg(errp,
+                   "gpgpu: resident_warps_per_sm must be in [1, 32] "
+                   "(got %u)", s->resident_warps_per_sm);
+        return;
+    }
+    if (s->global_mem_latency_cycles > GPGPU_GLOBAL_MEM_LATENCY_MAX) {
+        error_setg(errp,
+                   "gpgpu: global_mem_latency_cycles must be in "
+                   "[0, 1000000] (got %u)",
+                   s->global_mem_latency_cycles);
+        return;
+    }
 
     if (!gpgpu_vram_alloc(s)) {
         error_setg(errp, "GPGPU: failed to allocate VRAM");
@@ -1315,6 +1357,12 @@ static const Property gpgpu_properties[] = {
     DEFINE_PROP_UINT32("fast_threads", GPGPUState, fast_threads, 8),
     DEFINE_PROP_UINT32("warp_workers", GPGPUState, warp_workers,
                        GPGPU_WARP_WORKERS_DEFAULT),
+    DEFINE_PROP_UINT32("resident_warps_per_sm", GPGPUState,
+                       resident_warps_per_sm,
+                       GPGPU_RESIDENT_WARPS_DEFAULT),
+    DEFINE_PROP_UINT32("global_mem_latency_cycles", GPGPUState,
+                       global_mem_latency_cycles,
+                       GPGPU_GLOBAL_MEM_LATENCY_DEFAULT),
 };
 
 static const VMStateDescription vmstate_gpgpu = {

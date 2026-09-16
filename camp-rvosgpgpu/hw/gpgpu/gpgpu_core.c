@@ -269,39 +269,6 @@ static inline void exec_fp(GPGPULane *lane, uint32_t insn) {
 }
 
 // 每个函数只管一类指令，参数统一
-static inline bool exec_load(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
-    uint32_t rd = (insn >> 7) & 0x1F;
-    uint32_t funct3 = (insn >> 12) & 0x7;
-    uint32_t rs1 = (insn >> 15) & 0x1F;
-    int32_t imm = (int32_t)insn >> 20;
-    uint32_t addr = lane->gpr[rs1] + imm;
-
-    switch (funct3) {
-    case 0x0: {
-        int8_t value;
-        if (!gpgpu_vm_read(s, addr, &value, sizeof(value),
-                           GPGPU_VM_ACCESS_READ)) return false;
-        lane->gpr[rd] = value;
-        break; /* lb  */
-    }
-    case 0x4: {
-        uint8_t value;
-        if (!gpgpu_vm_read(s, addr, &value, sizeof(value),
-                           GPGPU_VM_ACCESS_READ)) return false;
-        lane->gpr[rd] = value;
-        break; /* lbu */
-    }
-    case 0x2: {
-        uint32_t value;
-        if (!gpgpu_vm_read(s, addr, &value, sizeof(value),
-                           GPGPU_VM_ACCESS_READ)) return false;
-        lane->gpr[rd] = value;
-        break; /* lw  */
-    }
-    }
-    return true;
-}
-
 static inline bool exec_store(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
@@ -480,20 +447,6 @@ static inline void exec_jalr(GPGPULane *lane, uint32_t insn) {
         lane->gpr[rd] = next_pc;
 }
 
-static inline bool exec_fload(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
-    uint32_t rd = (insn >> 7) & 0x1F;
-    uint32_t funct3 = (insn >> 12) & 0x7;
-    uint32_t rs1 = (insn >> 15) & 0x1F;
-    int32_t imm = (int32_t)insn >> 20;
-    uint32_t addr = lane->gpr[rs1] + imm;
-
-    if (funct3 == 0x2) { /* flw */
-        if (!gpgpu_vm_read(s, addr, &lane->fpr[rd], sizeof(uint32_t),
-                           GPGPU_VM_ACCESS_READ)) return false;
-    }
-    return true;
-}
-
 static inline bool exec_fstore(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
@@ -562,83 +515,385 @@ void gpgpu_core_init_warp(GPGPUWarp *warp, uint32_t pc, uint32_t thread_id_base,
     warp->active_mask = mask;
 }
 
-int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles) {
-    uint32_t cycles = 0;
-    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+typedef struct GPGPUInsnDeps {
+    uint32_t gpr_sources;
+    uint32_t fpr_sources;
+    int8_t gpr_dest;
+    int8_t fpr_dest;
+    bool shuffle;
+    bool load;
+} GPGPUInsnDeps;
 
-    while (warp->active_mask && cycles < max_cycles) {
-        if (worker && qatomic_read(&s->warp_scheduler.cancelled)) {
-            return -1;
+static uint32_t warp_min_pc_mask(const GPGPUWarp *warp)
+{
+    uint32_t min_pc = UINT32_MAX;
+    uint32_t current_mask = 0;
+    uint32_t remaining = warp->active_mask;
+
+    while (remaining) {
+        uint32_t lane = __builtin_ctz(remaining);
+        uint32_t pc = warp->lanes[lane].pc;
+
+        if (pc < min_pc) {
+            min_pc = pc;
+            current_mask = 1U << lane;
+        } else if (pc == min_pc) {
+            current_mask |= 1U << lane;
         }
-        cycles++;
+        remaining &= remaining - 1;
+    }
+    return current_mask;
+}
 
-        // 取指
-        uint32_t min_pc = 0xFFFFFFFF;
-        uint32_t current_mask = 0;
-        uint32_t temp_mask = warp->active_mask;
-        while (temp_mask) {
-            uint32_t lane = __builtin_ctz(temp_mask);
-            uint32_t pc = warp->lanes[lane].pc;
-            if (pc < min_pc) {
-                min_pc = pc;
-                current_mask = 1u
-                               << lane; // 重置：发现更小的 PC，之前积累的都作废
-            } else if (pc == min_pc) {
-                current_mask |= 1u
-                                << lane; // 累加：和当前 min_pc 相等的也加进来
+static bool decode_dependencies(uint32_t insn, GPGPUInsnDeps *deps)
+{
+    uint32_t opcode = insn & 0x7f;
+    uint32_t rd = (insn >> 7) & 0x1f;
+    uint32_t rs1 = (insn >> 15) & 0x1f;
+    uint32_t rs2 = (insn >> 20) & 0x1f;
+    uint32_t funct7 = (insn >> 25) & 0x7f;
+
+    *deps = (GPGPUInsnDeps) { .gpr_dest = -1, .fpr_dest = -1 };
+    switch (opcode) {
+    case 0x03:
+        if (((insn >> 12) & 7) != 0 && ((insn >> 12) & 7) != 1 &&
+            ((insn >> 12) & 7) != 2 && ((insn >> 12) & 7) != 4 &&
+            ((insn >> 12) & 7) != 5) {
+            return false;
+        }
+        deps->gpr_sources = 1U << rs1;
+        deps->gpr_dest = rd;
+        deps->load = true;
+        break;
+    case 0x07:
+        if (((insn >> 12) & 7) != 2) {
+            return false;
+        }
+        deps->gpr_sources = 1U << rs1;
+        deps->fpr_dest = rd;
+        deps->load = true;
+        break;
+    case 0x0b:
+        deps->fpr_sources = 1U << rs1;
+        deps->fpr_dest = rd;
+        deps->shuffle = true;
+        break;
+    case 0x13:
+        deps->gpr_sources = 1U << rs1;
+        deps->gpr_dest = rd;
+        break;
+    case 0x23:
+        deps->gpr_sources = (1U << rs1) | (1U << rs2);
+        break;
+    case 0x27:
+        deps->gpr_sources = 1U << rs1;
+        deps->fpr_sources = 1U << rs2;
+        break;
+    case 0x33:
+        deps->gpr_sources = (1U << rs1) | (1U << rs2);
+        deps->gpr_dest = rd;
+        break;
+    case 0x37:
+    case 0x6f:
+        deps->gpr_dest = rd;
+        break;
+    case 0x43:
+        deps->fpr_sources = (1U << rs1) | (1U << rs2) |
+                            (1U << ((insn >> 27) & 0x1f));
+        deps->fpr_dest = rd;
+        break;
+    case 0x53:
+        switch (funct7) {
+        case 0x60:
+        case 0x70:
+            deps->fpr_sources = 1U << rs1;
+            deps->gpr_dest = rd;
+            break;
+        case 0x68:
+        case 0x78:
+            deps->gpr_sources = 1U << rs1;
+            deps->fpr_dest = rd;
+            break;
+        case 0x22:
+        case 0x24:
+        case 0x26:
+        case 0x2c:
+        case 0x7c:
+            deps->fpr_sources = 1U << rs1;
+            deps->fpr_dest = rd;
+            break;
+        case 0x50:
+            deps->fpr_sources = (1U << rs1) | (1U << rs2);
+            deps->gpr_dest = rd;
+            break;
+        default:
+            deps->fpr_sources = (1U << rs1) | (1U << rs2);
+            deps->fpr_dest = rd;
+            break;
+        }
+        break;
+    case 0x63:
+        deps->gpr_sources = (1U << rs1) | (1U << rs2);
+        break;
+    case 0x67:
+        deps->gpr_sources = 1U << rs1;
+        deps->gpr_dest = rd;
+        break;
+    case 0x73:
+        if (insn != 0x00100073) {
+            if (((insn >> 12) & 7) != 2) {
+                return false;
             }
-            temp_mask &= temp_mask - 1;
+            if (rs1) {
+                deps->gpr_sources = 1U << rs1;
+            }
+            deps->gpr_dest = rd;
         }
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
 
-        uint32_t first = __builtin_ctz(current_mask);
-        uint32_t insn;
-        if (worker) {
-            worker->simt_instructions++;
-            worker->lane_instructions += __builtin_popcount(current_mask);
+static bool scoreboard_blocked(const GPGPUWarpSlot *slot,
+                               const GPGPUInsnDeps *deps,
+                               uint32_t current_mask, uint32_t insn)
+{
+    uint32_t registers = deps->gpr_sources;
+
+    while (registers) {
+        uint32_t reg = __builtin_ctz(registers);
+
+        if (slot->pending_gpr[reg] & current_mask) {
+            return true;
         }
-        if (!gpgpu_vm_read(s, warp->lanes[first].pc, &insn, sizeof(insn),
-                           GPGPU_VM_ACCESS_EXEC)) {
+        registers &= registers - 1;
+    }
+    registers = deps->fpr_sources;
+    while (registers) {
+        uint32_t reg = __builtin_ctz(registers);
+
+        /* Shuffle consumes the XOR-selected donor lane, not this lane. */
+        if (!deps->shuffle && (slot->pending_fpr[reg] & current_mask)) {
+            return true;
+        }
+        registers &= registers - 1;
+    }
+    if (deps->gpr_dest > 0 &&
+        (slot->pending_gpr[deps->gpr_dest] & current_mask)) {
+        return true;
+    }
+    if (deps->fpr_dest >= 0 &&
+        (slot->pending_fpr[deps->fpr_dest] & current_mask)) {
+        return true;
+    }
+    if (deps->shuffle) {
+        uint32_t rs1 = (insn >> 15) & 0x1f;
+        uint32_t selector = (insn >> 20) & 0x1f;
+
+        for (unsigned lane = 0; lane < GPGPU_WARP_SIZE; lane++) {
+            if ((current_mask & (1U << lane)) &&
+                (slot->pending_fpr[rs1] & (1U << (lane ^ selector)))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static GPGPULoadCompletion *load_queue_entry(GPGPUWarpSlot *slot)
+{
+    for (unsigned i = 0; i < GPGPU_MAX_LOAD_COMPLETIONS; i++) {
+        if (!slot->loads[i].valid) {
+            return &slot->loads[i];
+        }
+    }
+    return NULL;
+}
+
+typedef enum GPGPUSlotState {
+    GPGPU_SLOT_FAULT = -1,
+    GPGPU_SLOT_DRAIN,
+    GPGPU_SLOT_SCOREBOARD,
+    GPGPU_SLOT_QUEUE_FULL,
+    GPGPU_SLOT_READY,
+} GPGPUSlotState;
+
+typedef struct GPGPUIssue {
+    GPGPUInsnDeps deps;
+    uint32_t current_mask;
+    uint32_t insn;
+} GPGPUIssue;
+
+static bool read_load_value(GPGPUState *s, GPGPULane *lane, uint32_t insn,
+                            bool fpr, uint32_t *value)
+{
+    uint32_t funct3 = (insn >> 12) & 7;
+    uint32_t rs1 = (insn >> 15) & 0x1f;
+    uint32_t address = lane->gpr[rs1] + ((int32_t)insn >> 20);
+    uint8_t bytes[4];
+    size_t width;
+
+    if (fpr || funct3 == 2) {
+        width = 4;
+    } else if (funct3 == 0 || funct3 == 4) {
+        width = 1;
+    } else {
+        width = 2;
+    }
+    if (!gpgpu_vm_read(s, address, bytes, width, GPGPU_VM_ACCESS_READ)) {
+        return false;
+    }
+    if (width == 1) {
+        *value = funct3 == 0 ? (uint32_t)(int32_t)(int8_t)bytes[0] : bytes[0];
+    } else if (width == 2) {
+        uint16_t raw = (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
+
+        *value = funct3 == 1 ? (uint32_t)(int32_t)(int16_t)raw : raw;
+    } else {
+        *value = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) |
+                 ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+    }
+    return true;
+}
+
+static int issue_load(GPGPUWarpWorker *worker, GPGPUWarpSlot *slot,
+                      uint32_t current_mask, uint32_t insn, bool fpr)
+{
+    GPGPULoadCompletion *completion = load_queue_entry(slot);
+    uint32_t values[GPGPU_WARP_SIZE] = { 0 };
+    uint32_t rd = (insn >> 7) & 0x1f;
+
+    if (!completion) {
+        return 0;
+    }
+    for (unsigned lane = 0; lane < GPGPU_WARP_SIZE; lane++) {
+        if ((current_mask & (1U << lane)) &&
+            !read_load_value(worker->device, &slot->warp.lanes[lane], insn,
+                             fpr, &values[lane])) {
             return -1;
         }
+    }
+    *completion = (GPGPULoadCompletion) {
+        .valid = true,
+        .fpr = fpr,
+        .rd = rd,
+        .lane_mask = current_mask,
+        .ready_cycle = worker->sim_cycle +
+                       worker->device->global_mem_latency_cycles,
+        .dispatch_epoch = worker->dispatch_epoch,
+        .slot_generation = slot->slot_generation,
+        .reset_generation = worker->dispatch_reset_generation,
+    };
+    memcpy(completion->values, values, sizeof(values));
+    if (fpr) {
+        slot->pending_fpr[rd] |= current_mask;
+    } else if (rd) {
+        slot->pending_gpr[rd] |= current_mask;
+    }
+    for (unsigned lane = 0; lane < GPGPU_WARP_SIZE; lane++) {
+        if (current_mask & (1U << lane)) {
+            slot->warp.lanes[lane].pc += 4;
+        }
+    }
+    worker->load_issues++;
+    return 1;
+}
 
-        // 对每个活跃 lane 执行
-        for (int i = 0; i < GPGPU_WARP_SIZE; i++) {
-            if (!(current_mask & (1u << i)))
+/* Decode once so scheduling and issue agree on the exact dependency state. */
+static GPGPUSlotState gpgpu_core_prepare_slot(GPGPUWarpWorker *worker,
+                                              GPGPUWarpSlot *slot,
+                                              GPGPUIssue *issue)
+{
+    GPGPUWarp *warp = &slot->warp;
+    uint32_t first;
+
+    memset(issue, 0, sizeof(*issue));
+    issue->current_mask = warp_min_pc_mask(warp);
+    if (!issue->current_mask) {
+        return GPGPU_SLOT_DRAIN;
+    }
+    if (slot->issued >= GPGPU_WARP_ISSUE_BUDGET) {
+        worker->vm.error_bits |= GPGPU_ERR_ENGINE_HANG;
+        return GPGPU_SLOT_FAULT;
+    }
+    first = __builtin_ctz(issue->current_mask);
+    if (!gpgpu_vm_read(worker->device, warp->lanes[first].pc,
+                       &issue->insn, sizeof(issue->insn),
+                       GPGPU_VM_ACCESS_EXEC)) {
+        return GPGPU_SLOT_FAULT;
+    }
+    if (!decode_dependencies(issue->insn, &issue->deps)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "gpgpu: illegal RV32 opcode=0x%02x pc=0x%x "
+                      "insn=0x%08x\n", issue->insn & 0x7f,
+                      warp->lanes[first].pc, issue->insn);
+        worker->vm.error_bits |= GPGPU_ERR_KERNEL_FAULT;
+        return GPGPU_SLOT_FAULT;
+    }
+    if (scoreboard_blocked(slot, &issue->deps, issue->current_mask,
+                           issue->insn)) {
+        return GPGPU_SLOT_SCOREBOARD;
+    }
+    if (issue->deps.load && !load_queue_entry(slot)) {
+        return GPGPU_SLOT_QUEUE_FULL;
+    }
+    return GPGPU_SLOT_READY;
+}
+
+/* Issue exactly the min-PC instruction prepared by this scheduling cycle. */
+static int gpgpu_core_issue_slot(GPGPUWarpWorker *worker,
+                                 GPGPUWarpSlot *slot,
+                                 const GPGPUIssue *issue)
+{
+    GPGPUState *s = worker->device;
+    GPGPUWarp *warp = &slot->warp;
+    uint32_t current_mask = issue->current_mask;
+    uint32_t insn = issue->insn;
+    uint32_t opcode = insn & 0x7f;
+
+    if (issue->deps.load) {
+        int result = issue_load(worker, slot, current_mask, insn,
+                                opcode == 0x07);
+        if (result < 0) {
+            return result;
+        }
+        g_assert(result > 0);
+    } else {
+        if (issue->deps.shuffle) {
+            exec_vshfl(warp, current_mask, insn);
+        }
+        for (unsigned i = 0; i < GPGPU_WARP_SIZE; i++) {
+            GPGPULane *lane;
+            bool pc_written = false;
+
+            if (!(current_mask & (1U << i))) {
                 continue;
-
-            GPGPULane *lane = &warp->lanes[i];
-
-            // 译码
-            uint32_t opcode = insn & 0x7F;
-            int taken_branch = 0;
+            }
+            lane = &warp->lanes[i];
             switch (opcode) {
-            case 0x03:
-                if (!exec_load(s, lane, insn)) return -1;
-                break;
-            case 0x07:
-                if (!exec_fload(s, lane, insn)) return -1;
-                break;
-            case 0x0B:
-                if (i ==
-                    __builtin_ctz(current_mask)) { // 只让第一个活跃 lane 触发
-                    exec_vshfl(warp, current_mask, insn);
-                }
+            case 0x0b:
                 break;
             case 0x13:
                 exec_op_imm(lane, insn);
                 break;
             case 0x23:
-                if (!exec_store(s, lane, insn)) return -1;
+                if (!exec_store(s, lane, insn)) {
+                    return -1;
+                }
                 break;
             case 0x27:
-                if (!exec_fstore(s, lane, insn)) return -1;
+                if (!exec_fstore(s, lane, insn)) {
+                    return -1;
+                }
                 break;
             case 0x33:
                 exec_op(lane, insn);
                 break;
             case 0x37:
-                lane->gpr[(insn >> 7) & 0x1F] = insn & 0xFFFFF000;
-                break; /* lui  */
+                lane->gpr[(insn >> 7) & 0x1f] = insn & 0xfffff000;
+                break;
             case 0x43:
                 exec_fmadd(lane, insn);
                 break;
@@ -647,49 +902,43 @@ int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles) {
                 break;
             case 0x63:
                 exec_branch(lane, &warp->active_mask, i, insn);
-                taken_branch = 1;
+                pc_written = true;
                 break;
-            case 0x6F:
+            case 0x6f:
                 exec_jal(lane, insn);
-                taken_branch = 1;
+                pc_written = true;
                 break;
             case 0x67:
                 exec_jalr(lane, insn);
-                taken_branch = 1;
+                pc_written = true;
                 break;
             case 0x73:
-                if (insn == 0x00100073) { /* ebreak */
-                    warp->active_mask &= ~(1u << i);
-                    taken_branch = 1; /* ebreak 不加 pc，直接跳过 +4 */
-                } else if (((insn >> 12) & 0x7) == 0x2) { /* csrrs */
-                    uint32_t csr = (insn >> 20) & 0xFFF;
-                    uint32_t rd = (insn >> 7) & 0x1F;
-                    if (csr == CSR_MHARTID)
+                if (insn == 0x00100073) {
+                    warp->active_mask &= ~(1U << i);
+                    lane->active = false;
+                    pc_written = true;
+                } else {
+                    uint32_t csr = (insn >> 20) & 0xfff;
+                    uint32_t rd = (insn >> 7) & 0x1f;
+
+                    if (csr == CSR_MHARTID) {
                         lane->gpr[rd] = lane->mhartid;
+                    }
                 }
                 break;
             default:
-                qemu_log_mask(LOG_GUEST_ERROR,
-                              "gpgpu: illegal RV32 opcode=0x%02x pc=0x%x "
-                              "insn=0x%08x\n", opcode, lane->pc, insn);
-                if (worker) {
-                    worker->vm.error_bits |= GPGPU_ERR_KERNEL_FAULT;
-                }
-                return -1;
+                g_assert_not_reached();
             }
-
-            if (!taken_branch)
+            lane->gpr[0] = 0;
+            if (!pc_written) {
                 lane->pc += 4;
+            }
         }
     }
-
-    if (warp->active_mask) {
-        if (worker) {
-            worker->vm.error_bits |= GPGPU_ERR_ENGINE_HANG;
-        }
-        return -1;
-    }
-    return 0;
+    slot->issued++;
+    worker->simt_instructions++;
+    worker->lane_instructions += __builtin_popcount(current_mask);
+    return 1;
 }
 
 bool gpgpu_dispatch_validate(GPGPUState *s) {
@@ -761,6 +1010,17 @@ static void worker_vm_begin_batch(GPGPUWarpWorker *worker)
     worker->simt_instructions = 0;
     worker->lane_instructions = 0;
     worker->busy_ns = 0;
+    worker->rr_cursor = 0;
+    worker->last_issued_slot = -1;
+    worker->sim_cycle = 0;
+    worker->idle_cycles = 0;
+    worker->scoreboard_stall_warp_cycles = 0;
+    worker->load_issues = 0;
+    worker->load_completions = 0;
+    worker->warp_switches = 0;
+    worker->resident_warps_peak = 0;
+    worker->pending_loads_peak = 0;
+    memset(worker->slots, 0, sizeof(worker->slots));
 }
 
 static void scheduler_update_parallelism(GPGPUWarpScheduler *scheduler,
@@ -775,10 +1035,42 @@ static void scheduler_update_parallelism(GPGPUWarpScheduler *scheduler,
     }
 }
 
-static int worker_execute_warp(GPGPUWarpWorker *worker, uint32_t linear_warp)
+static unsigned worker_resident_count(const GPGPUWarpWorker *worker)
 {
-    GPGPUState *s = worker->device;
-    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
+    unsigned count = 0;
+
+    for (unsigned i = 0; i < worker->resident_slots; i++) {
+        count += worker->slots[i].occupied;
+    }
+    return count;
+}
+
+static unsigned worker_pending_count(const GPGPUWarpWorker *worker)
+{
+    unsigned count = 0;
+
+    for (unsigned slot = 0; slot < worker->resident_slots; slot++) {
+        for (unsigned load = 0; load < GPGPU_MAX_LOAD_COMPLETIONS; load++) {
+            count += worker->slots[slot].loads[load].valid;
+        }
+    }
+    return count;
+}
+
+static bool slot_has_pending(const GPGPUWarpSlot *slot)
+{
+    for (unsigned i = 0; i < GPGPU_MAX_LOAD_COMPLETIONS; i++) {
+        if (slot->loads[i].valid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void worker_init_slot(GPGPUWarpWorker *worker, GPGPUWarpSlot *slot,
+                             uint32_t linear_warp)
+{
+    GPGPUWarpScheduler *scheduler = &worker->device->warp_scheduler;
     const GPGPUKernelParams *dispatch = &scheduler->dispatch;
     uint32_t block_linear = linear_warp / scheduler->warps_per_block;
     uint32_t warp_id = linear_warp % scheduler->warps_per_block;
@@ -791,15 +1083,196 @@ static int worker_execute_warp(GPGPUWarpWorker *worker, uint32_t linear_warp)
     uint32_t thread_id_base = warp_id * GPGPU_WARP_SIZE;
     uint32_t remaining = scheduler->block_threads - thread_id_base;
     uint32_t num_threads = MIN(remaining, (uint32_t)GPGPU_WARP_SIZE);
-    GPGPUWarp warp;
+    uint64_t generation = slot->slot_generation + 1;
 
-    gpgpu_core_init_warp(&warp, (uint32_t)dispatch->kernel_addr,
+    memset(slot, 0, sizeof(*slot));
+    slot->occupied = true;
+    slot->linear_warp = linear_warp;
+    slot->slot_generation = generation;
+    gpgpu_core_init_warp(&slot->warp, (uint32_t)dispatch->kernel_addr,
                          thread_id_base, block_id, num_threads,
                          warp_id, block_linear);
     for (unsigned lane = 0; lane < GPGPU_WARP_SIZE; lane++) {
-        warp.lanes[lane].gpr[10] = (uint32_t)dispatch->kernel_args;
+        slot->warp.lanes[lane].gpr[10] = (uint32_t)dispatch->kernel_args;
+        slot->warp.lanes[lane].gpr[0] = 0;
     }
-    return gpgpu_core_exec_warp(s, &warp, 100000);
+    worker->jobs++;
+}
+
+static void worker_fill_slots(GPGPUWarpWorker *worker)
+{
+    GPGPUWarpScheduler *scheduler = &worker->device->warp_scheduler;
+
+    for (unsigned i = 0; i < worker->resident_slots; i++) {
+        GPGPUWarpSlot *slot = &worker->slots[i];
+
+        if (slot->occupied && !slot->warp.active_mask &&
+            !slot_has_pending(slot)) {
+            slot->occupied = false;
+        }
+        if (!slot->occupied && worker->next_linear_warp <
+                               scheduler->total_warps) {
+            worker_init_slot(worker, slot, worker->next_linear_warp);
+            worker->next_linear_warp += GPGPU_WARP_POOL_SIZE;
+        }
+    }
+    worker->resident_warps_peak = MAX(worker->resident_warps_peak,
+                                      worker_resident_count(worker));
+    worker->pending_loads_peak = MAX(worker->pending_loads_peak,
+                                     worker_pending_count(worker));
+}
+
+static void worker_complete_loads(GPGPUWarpWorker *worker)
+{
+    GPGPUState *s = worker->device;
+
+    for (unsigned i = 0; i < worker->resident_slots; i++) {
+        GPGPUWarpSlot *slot = &worker->slots[i];
+
+        for (unsigned j = 0; j < GPGPU_MAX_LOAD_COMPLETIONS; j++) {
+            GPGPULoadCompletion *completion = &slot->loads[j];
+
+            if (!completion->valid || completion->ready_cycle >
+                                      worker->sim_cycle) {
+                continue;
+            }
+            if (!qatomic_read(&s->warp_scheduler.cancelled) &&
+                completion->dispatch_epoch == worker->dispatch_epoch &&
+                completion->reset_generation ==
+                    worker->dispatch_reset_generation &&
+                completion->reset_generation == s->reset_generation &&
+                completion->slot_generation == slot->slot_generation) {
+                for (unsigned lane = 0; lane < GPGPU_WARP_SIZE; lane++) {
+                    if (!(completion->lane_mask & (1U << lane))) {
+                        continue;
+                    }
+                    if (completion->fpr) {
+                        slot->warp.lanes[lane].fpr[completion->rd] =
+                            completion->values[lane];
+                    } else if (completion->rd) {
+                        slot->warp.lanes[lane].gpr[completion->rd] =
+                            completion->values[lane];
+                    }
+                    slot->warp.lanes[lane].gpr[0] = 0;
+                }
+                if (completion->fpr) {
+                    slot->pending_fpr[completion->rd] &=
+                        ~completion->lane_mask;
+                } else if (completion->rd) {
+                    slot->pending_gpr[completion->rd] &=
+                        ~completion->lane_mask;
+                }
+                worker->load_completions++;
+            }
+            memset(completion, 0, sizeof(*completion));
+        }
+    }
+}
+
+static uint64_t worker_next_completion(const GPGPUWarpWorker *worker)
+{
+    uint64_t ready = UINT64_MAX;
+
+    for (unsigned i = 0; i < worker->resident_slots; i++) {
+        for (unsigned j = 0; j < GPGPU_MAX_LOAD_COMPLETIONS; j++) {
+            const GPGPULoadCompletion *completion =
+                &worker->slots[i].loads[j];
+
+            if (completion->valid) {
+                ready = MIN(ready, completion->ready_cycle);
+            }
+        }
+    }
+    return ready;
+}
+
+static void worker_cancel_slots(GPGPUWarpWorker *worker)
+{
+    for (unsigned i = 0; i < worker->resident_slots; i++) {
+        GPGPUWarpSlot *slot = &worker->slots[i];
+
+        memset(slot->pending_gpr, 0, sizeof(slot->pending_gpr));
+        memset(slot->pending_fpr, 0, sizeof(slot->pending_fpr));
+        memset(slot->loads, 0, sizeof(slot->loads));
+        slot->occupied = false;
+    }
+}
+
+static int worker_run_scheduler(GPGPUWarpWorker *worker)
+{
+    GPGPUWarpScheduler *scheduler = &worker->device->warp_scheduler;
+
+    worker_fill_slots(worker);
+    while (worker_resident_count(worker)) {
+        GPGPUIssue issues[GPGPU_MAX_RESIDENT_WARPS];
+        int ready_index = -1;
+        unsigned scoreboard_waiters = 0;
+
+        if (qatomic_read(&scheduler->cancelled)) {
+            worker_cancel_slots(worker);
+            return -1;
+        }
+        worker_complete_loads(worker);
+        worker_fill_slots(worker);
+        if (!worker_resident_count(worker)) {
+            break;
+        }
+        for (unsigned offset = 0; offset < worker->resident_slots; offset++) {
+            unsigned index = (worker->rr_cursor + offset) %
+                             worker->resident_slots;
+            GPGPUWarpSlot *slot = &worker->slots[index];
+            GPGPUSlotState state;
+
+            if (!slot->occupied) {
+                continue;
+            }
+            state = gpgpu_core_prepare_slot(worker, slot, &issues[index]);
+            if (state == GPGPU_SLOT_FAULT) {
+                worker_cancel_slots(worker);
+                return -1;
+            }
+            if (state == GPGPU_SLOT_SCOREBOARD) {
+                scoreboard_waiters++;
+            } else if (state == GPGPU_SLOT_READY && ready_index < 0) {
+                ready_index = index;
+            }
+        }
+        if (ready_index >= 0) {
+            int result = gpgpu_core_issue_slot(worker,
+                                               &worker->slots[ready_index],
+                                               &issues[ready_index]);
+
+            if (result < 0) {
+                worker_cancel_slots(worker);
+                return -1;
+            }
+            if (worker->last_issued_slot >= 0 &&
+                worker->last_issued_slot != ready_index) {
+                worker->warp_switches++;
+            }
+            worker->last_issued_slot = ready_index;
+            worker->rr_cursor = (ready_index + 1) % worker->resident_slots;
+            worker->scoreboard_stall_warp_cycles += scoreboard_waiters;
+            worker->sim_cycle++;
+            worker->pending_loads_peak = MAX(worker->pending_loads_peak,
+                                             worker_pending_count(worker));
+        } else {
+            uint64_t ready = worker_next_completion(worker);
+            uint64_t delta;
+
+            if (ready == UINT64_MAX) {
+                worker->vm.error_bits |= GPGPU_ERR_ENGINE_HANG;
+                worker_cancel_slots(worker);
+                return -1;
+            }
+            delta = MAX(ready, worker->sim_cycle + 1) - worker->sim_cycle;
+            worker->idle_cycles += delta;
+            worker->scoreboard_stall_warp_cycles +=
+                (uint64_t)scoreboard_waiters * delta;
+            worker->sim_cycle += delta;
+        }
+    }
+    return 0;
 }
 
 static gpointer gpgpu_warp_worker_thread(gpointer opaque)
@@ -826,23 +1299,16 @@ static gpointer gpgpu_warp_worker_thread(gpointer opaque)
         g_mutex_unlock(&scheduler->lock);
 
         gpgpu_vm_worker_enter(worker);
-        while (!qatomic_read(&scheduler->cancelled)) {
-            uint32_t linear_warp = qatomic_fetch_inc(&scheduler->next_warp);
-            int running;
-            int64_t started_ns;
+        {
+            int running = qatomic_fetch_inc(&scheduler->running_workers) + 1;
+            int64_t started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
             int result;
 
-            if (linear_warp >= scheduler->total_warps) {
-                break;
-            }
-            running = qatomic_fetch_inc(&scheduler->running_workers) + 1;
             scheduler_update_parallelism(scheduler, running);
-            started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
-            worker->jobs++;
-            result = worker_execute_warp(worker, linear_warp);
+            result = worker_run_scheduler(worker);
             worker->busy_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
             qatomic_fetch_dec(&scheduler->running_workers);
-            if (result < 0) {
+            if (result < 0 && !qatomic_read(&scheduler->cancelled)) {
                 g_mutex_lock(&scheduler->lock);
                 if (!scheduler->result) {
                     scheduler->result = -1;
@@ -854,7 +1320,6 @@ static gpointer gpgpu_warp_worker_thread(gpointer opaque)
                 }
                 qatomic_set(&scheduler->cancelled, 1);
                 g_mutex_unlock(&scheduler->lock);
-                break;
             }
         }
         gpgpu_vm_worker_leave();
@@ -952,7 +1417,6 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
     scheduler->total_warps = grid_blocks * scheduler->warps_per_block;
     scheduler->active_workers = s->warp_workers;
     scheduler->pending_workers = s->warp_workers;
-    scheduler->next_warp = 0;
     scheduler->dispatch_reset_generation = s->reset_generation;
     scheduler->result = 0;
     scheduler->fault_valid = false;
@@ -961,7 +1425,13 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
     qatomic_set(&scheduler->running_workers, 0);
     qatomic_set(&scheduler->max_running_workers, 0);
     for (unsigned i = 0; i < s->warp_workers; i++) {
-        worker_vm_begin_batch(&scheduler->workers[i]);
+        GPGPUWarpWorker *worker = &scheduler->workers[i];
+
+        worker_vm_begin_batch(worker);
+        worker->resident_slots = s->resident_warps_per_sm;
+        worker->next_linear_warp = i;
+        worker->dispatch_epoch = scheduler->epoch + 1;
+        worker->dispatch_reset_generation = s->reset_generation;
     }
     scheduler->active = true;
     scheduler->epoch++;
@@ -973,6 +1443,7 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
     s->perf.warp_batches++;
     s->perf.max_parallel_workers = MAX(s->perf.max_parallel_workers,
         (uint32_t)qatomic_read(&scheduler->max_running_workers));
+    uint64_t dispatch_cycles = 0;
     for (unsigned i = 0; i < s->warp_workers; i++) {
         GPGPUWarpWorker *worker = &scheduler->workers[i];
 
@@ -984,7 +1455,20 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
         s->perf.tlb_misses += worker->vm.tlb_misses;
         s->perf.page_walks += worker->vm.page_walks;
         s->perf.vm_faults += worker->vm.vm_faults;
+        dispatch_cycles = MAX(dispatch_cycles, worker->sim_cycle);
+        s->perf.sm_cycles_sum += worker->sim_cycle;
+        s->perf.idle_cycles_sum += worker->idle_cycles;
+        s->perf.scoreboard_stall_warp_cycles +=
+            worker->scoreboard_stall_warp_cycles;
+        s->perf.load_issues += worker->load_issues;
+        s->perf.load_completions += worker->load_completions;
+        s->perf.warp_switches += worker->warp_switches;
+        s->perf.resident_warps_peak = MAX(s->perf.resident_warps_peak,
+                                          worker->resident_warps_peak);
+        s->perf.pending_loads_peak = MAX(s->perf.pending_loads_peak,
+                                         worker->pending_loads_peak);
     }
+    s->perf.dispatch_sim_cycles += dispatch_cycles;
     if (scheduler->result < 0) {
         s->error_status |= scheduler->error_bits;
         if (scheduler->fault_valid) {

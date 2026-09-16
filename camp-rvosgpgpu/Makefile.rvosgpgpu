@@ -48,7 +48,7 @@ help:
 	@echo "  rebuild            Clean and rebuild QEMU"
 	@echo ""
 	@echo "Test targets:"
-	@echo "  test               Run the 17 device and 10 KMD/ABI GPGPU tests"
+	@echo "  test               Run 17 device, 11 KMD/ABI, and 21 SIMT tests"
 	@echo "  test-cpu           Run CPU experiment tests (TCG testcase)"
 	@echo "  test-soc           Run SoC experiment tests (QTest)"
 	@echo "  test-gpgpu         Run GPGPU experiment tests (QTest)"
@@ -130,6 +130,15 @@ GPGPU_KMD_SUBTESTS := kmd-disabled-dispatch kmd-invalid-geometry \
                       kmd-fast-fusion kmd-perf-counters \
                       kmd-vm-context-tlb kmd-vm-range-invalidate \
                       kmd-warp-workers
+GPGPU_SIMT_SUBTESTS := model-abi-properties zero-latency \
+                       static-map-slot-reuse load-independent-issue \
+                       min-pc-no-skip raw-scoreboard waw-scoreboard \
+                       x0-f0-semantics load-widths cross-page-permission \
+                       multiple-outstanding completion-queue-full \
+                       branch-jalr-store fmadd-selector shuffle-donor \
+                       divergence-lane-mask load-store-issue-value \
+                       fault-next-dispatch-clean ring-fence-irq-once \
+                       perf-reset-determinism resident-one-cycles
 
 .PHONY: test-gpgpu
 test-gpgpu: build
@@ -161,10 +170,40 @@ test-gpgpu-kmd: build
 	test $$passed -eq $$total; \
 	echo "--- GPGPU KMD/ABI: $$passed/$$total tests passed ---"
 
+.PHONY: test-gpgpu-simt
+test-gpgpu-simt: build
+	@passed=0; total=0; \
+	export QTEST_QEMU_BINARY=$(BUILD_DIR)/qemu-system-riscv64; \
+	for t in $(GPGPU_SIMT_SUBTESTS); do \
+	    total=$$((total + 1)); \
+	    if $(BUILD_DIR)/tests/qtest/qos-test \
+	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/simt-scheduler-$$t \
+	        --tap -k 2>/dev/null | grep -q "^ok "; then \
+	        passed=$$((passed + 1)); \
+	    else \
+	        echo "FAILED: simt-scheduler-$$t"; \
+	    fi; \
+	done; \
+	echo "--- GPGPU SIMT scheduler: $$passed/$$total tests passed ---"; \
+	if [ $$passed -ne $$total ]; then exit 1; fi; \
+	tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	for item in \
+	    'resident_warps_per_sm=0|resident_warps_per_sm must be in \[1, 32\]' \
+	    'resident_warps_per_sm=33|resident_warps_per_sm must be in \[1, 32\]' \
+	    'global_mem_latency_cycles=1000001|global_mem_latency_cycles must be in \[0, 1000000\]'; do \
+	    opt=$${item%%|*}; pattern=$${item#*|}; \
+	    if $(BUILD_DIR)/qemu-system-riscv64 -M virt -display none \
+	        -nodefaults -device gpgpu,$$opt >"$$tmp" 2>&1; then \
+	        echo "invalid property accepted: $$opt"; exit 1; \
+	    fi; \
+	    grep -q "$$pattern" "$$tmp" || { cat "$$tmp"; exit 1; }; \
+	done; \
+	echo "--- GPGPU SIMT property boundaries: 5/5 passed ---"
+
 # ─── Run the complete RVOS GPGPU device suite ────────────────────────
 
 .PHONY: test
-test: test-gpgpu test-gpgpu-kmd
+test: test-gpgpu test-gpgpu-kmd test-gpgpu-simt
 	@echo "=== RVOS GPGPU device tests done ==="
 
 # ─── Clean ────────────────────────────────────────────────────────────

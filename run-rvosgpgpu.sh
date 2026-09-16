@@ -15,6 +15,8 @@ PASS_MARKER='QWEN CHAT PASS tokens=108386,6313,104139,111728,103929,101037,11319
 MIN_MEM_KIB=${RVOSGPGPU_MIN_MEM_KIB:-$((4 * 1024 * 1024))}
 FAST_THREADS=8
 WARP_WORKERS=8
+RESIDENT_WARPS_PER_SM=8
+GLOBAL_MEM_LATENCY_CYCLES=32
 TRACE_INTERRUPTS=${RVOSGPGPU_TRACE_INTERRUPTS:-0}
 
 for required in "$QEMU" "$FW" "$MODEL" "$SINCOS"; do
@@ -33,7 +35,7 @@ trace_args=()
 if [ "$TRACE_INTERRUPTS" = 1 ]; then
     trace_args=(-d int -D "$TRACE")
 fi
-DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS"
+DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS,resident_warps_per_sm=$RESIDENT_WARPS_PER_SM,global_mem_latency_cycles=$GLOBAL_MEM_LATENCY_CYCLES"
 "$QEMU" -M quard-star -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
     -device "$DEVICE" -display none \
@@ -112,8 +114,9 @@ if [ -r "/proc/$qemu_pid/status" ]; then
                 values["RssFile:"], values["VmSwap:"]
         }
     ' "/proc/$qemu_pid/status")
-    printf 'RVOSGPGPU_MEMORY guest=1G fast_threads=%s warp_workers=%s %s\n' \
-        "$FAST_THREADS" "$WARP_WORKERS" "$memory_metrics"
+    printf 'RVOSGPGPU_MEMORY guest=1G fast_threads=%s warp_workers=%s resident_warps_per_sm=%s global_mem_latency_cycles=%s %s\n' \
+        "$FAST_THREADS" "$WARP_WORKERS" "$RESIDENT_WARPS_PER_SM" \
+        "$GLOBAL_MEM_LATENCY_CYCLES" "$memory_metrics"
 fi
 sched_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
@@ -126,7 +129,7 @@ until tr -d '\r' < "$SERIAL" |
 done
 umd_deadline=$((SECONDS + 15))
 until tr -d '\r' < "$SERIAL" |
-    grep -Eq '^GPU UMD PASS abi=9 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=10 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -q '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1

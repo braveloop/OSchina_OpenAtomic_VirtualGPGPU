@@ -25,7 +25,7 @@ These rules take priority over the remaining workflow guidance unless the user e
 
 Route every repository task through two explicit model stages when the runtime provides agent spawning with model overrides. This is a real agent handoff, not a claim that the current agent can change its own model in place.
 
-1. **Planning stage:** create a planning agent with model `gpt-6-astra` and reasoning effort `high`. It must inspect the relevant current files, identify the smallest correct scope, compare material framework changes with the official NVIDIA/AMD/Linux sources required below, list invariants and obsolete paths to remove, and define proportionate verification. The planning agent is read-only: it must not edit the working tree.
+1. **Planning stage:** create a planning agent with model `gpt-6-astra` and reasoning effort `high`. It must inspect the relevant current files, identify the smallest correct scope, compare material framework changes with the official NVIDIA/AMD/Intel/Linux sources required below, list invariants and obsolete paths to remove, and define proportionate verification. The planning agent is read-only: it must not edit the working tree.
 2. **Execution stage:** after the planning result is available, create an execution agent with model `gpt-5.6-sol` and reasoning effort `high`. Give it the accepted plan, exact repository state and user constraints. This agent owns implementation, cleanup, builds, tests, and performance measurements.
 3. **Final audit:** the primary agent may perform a read-only diff and result audit, then reports the outcome. Material fixes discovered during the audit must go through a new `gpt-6-astra` high planning pass followed by a `gpt-5.6-sol` high execution pass.
 
@@ -47,9 +47,10 @@ Do not invent new GPU driver, runtime, graph, memory, scheduler, or ABI designs 
 - NVIDIA open kernel modules for KMD-facing concepts that are public there, such as GPU VA spaces, fault/reset style, memory object lifetime, channel/command submission boundaries, and locking patterns.
 - AMDGPU Linux kernel driver and official AMD ROCm/HIP documentation for GPUVM, VM_BIND-like concepts, BO/resource lifetime, rings, IBs, fences, scheduler, reset, HIP Graph, streams, and events.
 - AMD open-source UMD components, including ROCm/HIP runtime and Mesa/RADV/AMDGPU UMD-style code paths when working on UMD/API façade behavior.
+- Intel's three public driver layers: the Linux `drm/xe` KMD documentation and source for VM_BIND, execution queues, submission, fences, reset and lifetime rules; Mesa's ANV Vulkan and Iris Gallium UMD paths for command-buffer, resource and synchronization ownership; and the oneAPI Level Zero specification together with Intel `compute-runtime` for queues, command lists, events, memory and compute-runtime boundaries. Use the current official projects at `https://docs.kernel.org/gpu/xe/`, `https://docs.mesa3d.org/drivers/anv.html`, `https://docs.mesa3d.org/sourcetree.html`, `https://github.com/oneapi-src/level-zero-spec`, and `https://github.com/intel/compute-runtime`.
 - Linux kernel documentation and source for PCI, DMA, MM, wait queues, scheduler blocking/wakeup, locking, refcounting, file-backed mappings, and driver lifetime rules.
 
-When network or local source inspection is used, record the adopted idea precisely: what was referenced, which concept was used, and what was intentionally not copied because this project is a teaching/QEMU/RVOS implementation rather than a production NVIDIA/AMD driver.
+Treat all vendor references as generation- and backend-specific evidence, not a universal GPU blueprint. State the Intel generation/backend boundary when it matters (for example Xe versus legacy i915, ANV versus Iris, or Level Zero versus OpenCL), just as NVIDIA and AMD claims must name their applicable architecture/API path. Record the adopted idea precisely and state what was intentionally not copied: this project uses software-resident RV32 warps and deterministic model cycles inside QEMU, not physical NVIDIA SM, AMD CU, Intel Xe EU/thread scheduling, firmware protocols, or production command encodings.
 
 ## Code change rules
 
@@ -67,11 +68,15 @@ Do not scatter the same validation again in every internal helper once the invar
 
 When replacing a framework, delete the obsolete framework in the same change. Do not leave old timers, old queue paths, old ABI branches, unused handles, stale compatibility paths, or dead comments behind. If an old path must remain for a real test or public fallback, label it clearly and keep it outside the hot path.
 
-If an attempted fix has failed three times or the same symptom survives three consecutive approaches, stop iterating locally. Reframe the problem by checking NVIDIA/AMD/Linux official implementations or docs for the equivalent mechanism, then explain the corrected model before making the next change.
+If an attempted fix has failed three times or the same symptom survives three consecutive approaches, stop iterating locally. Reframe the problem by checking NVIDIA/AMD/Intel/Linux official implementations or docs for the equivalent mechanism, then explain the corrected model before making the next change.
 
 ## Documentation rules
 
 Keep documentation accurate to the current code. Do not exaggerate performance, hardware equivalence, CUDA compatibility, Linux compatibility, concurrency, memory model, or production-driver completeness.
+
+Use [`docs/移植-P31-CUDA-Graph捕获实例化与批量执行.md`](../../docs/移植-P31-CUDA-Graph捕获实例化与批量执行.md) as the writing-style standard for major `docs/` work. Read it completely before drafting or substantially revising a P-series document. It is a rhythm and presentation standard, not a factual template: choose headings that answer the current document's real questions, and do not mechanically copy its section count or technical claims.
+
+Interleave code and explanation at natural logic boundaries. Keep a code block to about 50-60 lines or less; if one indivisible block must be longer, state why it cannot be split. Immediately follow each block with 3-6 sentences explaining inputs, outputs, ownership, invariants, state transitions, and failure behavior. Keep continuous prose to at most 20 physical lines, and never emit hundreds of consecutive lines of either code or prose. Replace repeated field/opcode templates with compact grouped tables plus one mechanism-level explanation; do not repeat a fixed sentence frame for every field or instruction.
 
 Documentation in `docs/` must be written for a zero-background reader unless the user explicitly asks for a short note. Assume the reader does not yet understand GPU, PCIe, OS, KMD, UMD, CUDA, QEMU, RVOS, page tables, or model inference terminology. Before using any project term, define it in plain Chinese, explain why it exists, where it appears in the source tree, and how it connects to the previous concept. This applies especially to GPUVA, BO, VMA, page table, TLB, command ring, doorbell, fence, IRQ, reset generation, stream, event, graph, IB, Host Fast, SIMT, GEMV, SIMD, pinned host memory, DMA, PCIe bandwidth, QEMU `pci_dma_read/write`, KMD→QEMU paths, and Qwen decode.
 
@@ -86,6 +91,8 @@ When docs and code disagree, fix the docs or code before finishing. Make clear w
 Do not include `docs/` changes in Git commits. The user may want docs updated in the working tree, but `docs/` Markdown files are not to be staged or committed unless the user explicitly overrides this rule in the same turn.
 
 ## Verification rules
+
+Before diagnosing any server build, test, or run failure, read [`references/test-failure-ledger.md`](references/test-failure-ledger.md). After resolving a new failure, append a concise row with date, stage/test, symptom, root cause, fix, verification/log, and no credentials or secrets. This ledger prevents rediscovering known causes; it does not replace current logs or justify applying an old fix without matching evidence.
 
 After code changes, verify in proportion to risk. At minimum use syntax/build checks relevant to the touched layer. For framework changes, prefer the project’s normal gates:
 

@@ -27,6 +27,9 @@ typedef struct GPGPUState GPGPUState;
 #define GPGPU_WARP_SIZE     32      /* 每个 warp 的 lane 数量 */
 #define GPGPU_NUM_REGS      32      /* RISC-V 通用寄存器数量 */
 #define GPGPU_NUM_FREGS     32      /* RISC-V 浮点寄存器数量 */
+#define GPGPU_MAX_RESIDENT_WARPS 32
+#define GPGPU_MAX_LOAD_COMPLETIONS 4
+#define GPGPU_WARP_ISSUE_BUDGET 100000
 
 /* 浮点 CSR 地址 */
 #define CSR_FFLAGS          0x001
@@ -88,6 +91,32 @@ typedef struct GPGPUWarp {
     uint32_t block_id[3];                /* 所属 block 的 ID */
 } GPGPUWarp;
 
+typedef struct GPGPULoadCompletion {
+    bool valid;
+    bool fpr;
+    uint8_t rd;
+    uint32_t lane_mask;
+    uint32_t values[GPGPU_WARP_SIZE];
+    uint64_t ready_cycle;
+    uint64_t dispatch_epoch;
+    uint64_t slot_generation;
+    uint32_t reset_generation;
+} GPGPULoadCompletion;
+
+/* A slot is the modeled resident warp context.  It deliberately owns the
+ * complete architectural warp state and scoreboards; nothing is reconstructed
+ * when the host worker switches to another slot. */
+typedef struct GPGPUWarpSlot {
+    GPGPUWarp warp;
+    uint32_t pending_gpr[GPGPU_NUM_REGS];
+    uint32_t pending_fpr[GPGPU_NUM_FREGS];
+    GPGPULoadCompletion loads[GPGPU_MAX_LOAD_COMPLETIONS];
+    uint32_t linear_warp;
+    uint64_t slot_generation;
+    uint64_t issued;
+    bool occupied;
+} GPGPUWarpSlot;
+
 /*
  * ============================================================================
  * CTRL 设备地址定义 (GPU 核心视角)
@@ -128,16 +157,6 @@ void gpgpu_core_init_warp(GPGPUWarp *warp, uint32_t pc,
                           uint32_t thread_id_base, const uint32_t block_id[3],
                           uint32_t num_threads,
                           uint32_t warp_id, uint32_t block_id_linear);
-
-/**
- * gpgpu_core_exec_warp - 执行一个 warp 直到完成
- * @s: GPGPU 设备状态
- * @warp: warp 状态指针
- * @max_cycles: 最大执行周期数（防止死循环）
- *
- * 返回: 0 成功，-1 错误（如非法指令）
- */
-int gpgpu_core_exec_warp(GPGPUState *s, GPGPUWarp *warp, uint32_t max_cycles);
 
 /**
  * gpgpu_core_exec_kernel - 执行完整的 kernel

@@ -14,6 +14,7 @@
 #include "hw/pci/pci_ids.h"
 #include "qom/object.h"
 #include "../../../shared/gpgpu_abi.h"
+#include "gpgpu_core.h"
 
 /*
  * ============================================================================
@@ -305,6 +306,15 @@ typedef struct GPGPUPerfState {
     uint64_t lane_instructions;
     uint64_t warp_worker_busy_ns;
     uint32_t max_parallel_workers;
+    uint64_t dispatch_sim_cycles;
+    uint64_t sm_cycles_sum;
+    uint64_t idle_cycles_sum;
+    uint64_t scoreboard_stall_warp_cycles;
+    uint64_t load_issues;
+    uint64_t load_completions;
+    uint64_t warp_switches;
+    uint64_t resident_warps_peak;
+    uint64_t pending_loads_peak;
     GPGPUFastOpPerf fast_ops[GPGPU_FAST_OP_COUNT];
     uint64_t fast_mapping_hits;
     uint64_t fast_mapping_misses;
@@ -338,6 +348,21 @@ typedef struct GPGPUWarpWorker {
     uint64_t simt_instructions;
     uint64_t lane_instructions;
     uint64_t busy_ns;
+    GPGPUWarpSlot slots[GPGPU_MAX_RESIDENT_WARPS];
+    uint32_t resident_slots;
+    uint32_t rr_cursor;
+    uint32_t next_linear_warp;
+    int32_t last_issued_slot;
+    uint64_t sim_cycle;
+    uint64_t dispatch_epoch;
+    uint32_t dispatch_reset_generation;
+    uint64_t idle_cycles;
+    uint64_t scoreboard_stall_warp_cycles;
+    uint64_t load_issues;
+    uint64_t load_completions;
+    uint64_t warp_switches;
+    uint64_t resident_warps_peak;
+    uint64_t pending_loads_peak;
 } GPGPUWarpWorker;
 
 typedef struct GPGPUWarpScheduler {
@@ -350,7 +375,6 @@ typedef struct GPGPUWarpScheduler {
     uint64_t epoch;
     uint32_t active_workers;
     uint32_t pending_workers;
-    uint32_t next_warp;
     uint32_t total_warps;
     uint32_t warps_per_block;
     uint32_t block_threads;
@@ -426,6 +450,8 @@ struct GPGPUState {
     uint64_t sincos_size;
     uint32_t fast_threads;
     uint32_t warp_workers;
+    uint32_t resident_warps_per_sm;
+    uint32_t global_mem_latency_cycles;
 
     /*-- 显存后端存储 --*/
     uint8_t *vram_ptr;              /* 显存数据指针 */

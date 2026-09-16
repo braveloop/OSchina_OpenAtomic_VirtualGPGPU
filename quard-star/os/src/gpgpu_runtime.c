@@ -1017,6 +1017,24 @@ void gpu_dump_stats(void)
            read_seqno(GPGPU_REG_PERF_LANE_INSNS_LO),
            read_seqno(GPGPU_REG_PERF_WORKER_BUSY_NS_LO),
            mmio_read32(control_base + GPGPU_REG_PERF_MAX_PARALLEL));
+    printk("GPU SIMT MODEL version=%d resident_warps_per_sm=%d "
+           "global_mem_latency_cycles=%d dispatch_sim_cycles=%lx "
+           "sm_cycles_sum=%lx idle_cycles_sum=%lx "
+           "scoreboard_stall_warp_cycles=%lx load_issues=%lx "
+           "load_completions=%lx warp_switches=%lx resident_peak=%lx "
+           "pending_peak=%lx\n",
+           mmio_read32(control_base + GPGPU_REG_SIMT_MODEL_VERSION),
+           mmio_read32(control_base + GPGPU_REG_RESIDENT_WARPS_PER_SM),
+           mmio_read32(control_base + GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES),
+           read_seqno(GPGPU_REG_DISPATCH_SIM_CYCLES_LO),
+           read_seqno(GPGPU_REG_SM_CYCLES_SUM_LO),
+           read_seqno(GPGPU_REG_IDLE_CYCLES_SUM_LO),
+           read_seqno(GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO),
+           read_seqno(GPGPU_REG_LOAD_ISSUES_LO),
+           read_seqno(GPGPU_REG_LOAD_COMPLETIONS_LO),
+           read_seqno(GPGPU_REG_WARP_SWITCHES_LO),
+           read_seqno(GPGPU_REG_RESIDENT_WARPS_PEAK_LO),
+           read_seqno(GPGPU_REG_PENDING_LOADS_PEAK_LO));
     printk("GPU FAST MAP hit=%lx miss=%lx invalidated=%lx entries=%d\n",
            read_seqno(GPGPU_REG_FAST_MAP_HIT_LO),
            read_seqno(GPGPU_REG_FAST_MAP_MISS_LO),

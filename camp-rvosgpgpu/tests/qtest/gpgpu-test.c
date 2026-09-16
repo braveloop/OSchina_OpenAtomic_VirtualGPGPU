@@ -2169,6 +2169,688 @@ static void gpgpu_test_lp_convert_saturate(void *obj, void *data,
     qpci_iounmap(pdev, bar2);
 }
 
+/* The scheduler group is intentionally separate from the historical 17
+ * device checks.  These cases drive real RV32 instructions through BAR2 and
+ * assert the model-cycle counters exposed by ABI v10. */
+typedef enum SimtSchedulerCase {
+    SIMT_MODEL_ABI,
+    SIMT_ZERO_LATENCY,
+    SIMT_SLOT_REUSE,
+    SIMT_LOAD_INDEPENDENT,
+    SIMT_MIN_PC_BLOCK,
+    SIMT_RAW,
+    SIMT_WAW,
+    SIMT_X0_F0,
+    SIMT_LOAD_WIDTHS,
+    SIMT_CROSS_PAGE,
+    SIMT_MULTI_LOAD,
+    SIMT_QUEUE_FULL,
+    SIMT_BRANCH_JALR_STORE,
+    SIMT_FMADD_SELECTOR,
+    SIMT_SHUFFLE,
+    SIMT_DIVERGENCE,
+    SIMT_ISSUE_VALUE,
+    SIMT_FAULT_CLEAN,
+    SIMT_RING_ONCE,
+    SIMT_PERF_DETERMINISM,
+    SIMT_RESIDENT_MODEL,
+} SimtSchedulerCase;
+
+#define RV_I(imm, rs1, f3, rd, op) \
+    ((((uint32_t)(imm) & 0xfffU) << 20) | ((uint32_t)(rs1) << 15) | \
+     ((uint32_t)(f3) << 12) | ((uint32_t)(rd) << 7) | (op))
+#define RV_R(f7, rs2, rs1, f3, rd, op) \
+    (((uint32_t)(f7) << 25) | ((uint32_t)(rs2) << 20) | \
+     ((uint32_t)(rs1) << 15) | ((uint32_t)(f3) << 12) | \
+     ((uint32_t)(rd) << 7) | (op))
+#define RV_S(imm, rs2, rs1, f3) \
+    ((((uint32_t)(imm) & 0xfe0U) << 20) | ((uint32_t)(rs2) << 20) | \
+     ((uint32_t)(rs1) << 15) | ((uint32_t)(f3) << 12) | \
+     (((uint32_t)(imm) & 0x1fU) << 7) | 0x23U)
+#define RV_B(imm, rs2, rs1, f3) \
+    ((((uint32_t)(imm) & 0x1000U) << 19) | \
+     (((uint32_t)(imm) & 0x7e0U) << 20) | ((uint32_t)(rs2) << 20) | \
+     ((uint32_t)(rs1) << 15) | ((uint32_t)(f3) << 12) | \
+     (((uint32_t)(imm) & 0x1eU) << 7) | \
+     (((uint32_t)(imm) & 0x800U) >> 4) | 0x63U)
+#define RV_J(imm, rd) \
+    ((((uint32_t)(imm) & 0x100000U) << 11) | \
+     ((uint32_t)(imm) & 0xff000U) | \
+     (((uint32_t)(imm) & 0x800U) << 9) | \
+     (((uint32_t)(imm) & 0x7feU) << 20) | ((uint32_t)(rd) << 7) | 0x6fU)
+
+static void simt_upload(QPCIDevice *pdev, QPCIBar bar2,
+                        const uint32_t *program, size_t count)
+{
+    for (size_t i = 0; i < count; i++) {
+        qpci_io_writel(pdev, bar2, i * 4, program[i]);
+    }
+}
+
+static void simt_dispatch(QPCIDevice *pdev, QPCIBar bar0,
+                          uint32_t args, uint32_t grid_x, uint32_t block_x)
+{
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_LO, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ADDR_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_LO, args);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, grid_x);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, block_x);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_SHARED_MEM_SIZE, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+}
+
+static void simt_run_load_chain(QPCIDevice *pdev, QPCIBar bar0,
+                                QPCIBar bar2)
+{
+    const uint32_t program[] = {
+        RV_I(0, 10, 2, 5, 0x03),       /* lw x5, 0(x10) */
+        RV_I(7, 0, 0, 6, 0x13),        /* independent addi */
+        RV_R(0, 6, 5, 0, 7, 0x33),     /* RAW on x5 */
+        RV_S(4, 7, 10, 2),             /* sw result */
+        0x00100073,
+    };
+
+    simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+    qpci_io_writel(pdev, bar2, 0x4000, 35);
+    qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+    simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 42);
+}
+
+static void simt_run_resident_workload(QPCIDevice *pdev, QPCIBar bar0,
+                                       QPCIBar bar2)
+{
+    const uint32_t program[] = {
+        RV_I(0, 10, 2, 5, 0x03),
+        RV_R(0, 0, 5, 0, 6, 0x33),
+        RV_S(4, 6, 10, 2),
+        0x00100073,
+    };
+
+    simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+    qpci_io_writel(pdev, bar2, 0x4000, 19);
+    simt_dispatch(pdev, bar0, 0x4000, 16, 1);
+}
+
+static const uint32_t simt_model_counters[] = {
+    GPGPU_REG_DISPATCH_SIM_CYCLES_LO,
+    GPGPU_REG_SM_CYCLES_SUM_LO,
+    GPGPU_REG_IDLE_CYCLES_SUM_LO,
+    GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO,
+    GPGPU_REG_LOAD_ISSUES_LO,
+    GPGPU_REG_LOAD_COMPLETIONS_LO,
+    GPGPU_REG_WARP_SWITCHES_LO,
+    GPGPU_REG_RESIDENT_WARPS_PEAK_LO,
+    GPGPU_REG_PENDING_LOADS_PEAK_LO,
+};
+
+static void simt_read_model_counters(QPCIDevice *pdev, QPCIBar bar0,
+                                     uint64_t values[])
+{
+    for (size_t i = 0; i < G_N_ELEMENTS(simt_model_counters); i++) {
+        values[i] = perf_read(pdev, bar0, simt_model_counters[i]);
+    }
+}
+
+static void gpgpu_test_simt_scheduler(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    SimtSchedulerCase which = (uintptr_t)data;
+    QPCIBar bar0 = qpci_iomap(pdev, 0, NULL);
+    QPCIBar bar2 = qpci_iomap(pdev, 2, NULL);
+
+    qpci_device_enable(pdev);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+
+    if (which == SIMT_MODEL_ABI) {
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_DEV_CAPS), ==,
+                         GPGPU_ABI_VERSION);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                      GPGPU_REG_SIMT_MODEL_VERSION), ==, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                      GPGPU_REG_RESIDENT_WARPS_PER_SM), ==,
+                         GPGPU_RESIDENT_WARPS_MAX);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                          GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES), ==,
+                         GPGPU_GLOBAL_MEM_LATENCY_MAX);
+    } else if (which == SIMT_ZERO_LATENCY ||
+               which == SIMT_LOAD_INDEPENDENT) {
+        simt_run_load_chain(pdev, bar0, bar2);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         1);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 1);
+        if (which == SIMT_ZERO_LATENCY) {
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_IDLE_CYCLES_SUM_LO), ==, 0);
+        } else {
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==,
+                             35);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                       GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 30);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_IDLE_CYCLES_SUM_LO), >, 0);
+        }
+    } else if (which == SIMT_RAW) {
+        const uint32_t program[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_R(0, 0, 5, 0, 7, 0x33),
+            RV_S(4, 7, 10, 2), 0x00100073,
+        };
+
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar2, 0x4000, 35);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 35);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 35);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+    } else if (which == SIMT_WAW) {
+        const uint32_t gpr_waw[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(9, 0, 0, 5, 0x13),
+            RV_S(4, 5, 10, 2), 0x00100073,
+        };
+        const uint32_t fpr_waw[] = {
+            RV_I(0, 10, 2, 1, 0x07),
+            RV_R(0x78, 0, 0, 0, 1, 0x53),
+            RV_R(0x70, 0, 1, 0, 5, 0x53),
+            RV_S(4, 5, 10, 2), 0x00100073,
+        };
+        const uint32_t disjoint_lane_gpr[] = {
+            0xf1402373, RV_I(1, 6, 7, 7, 0x13), RV_B(16, 0, 7, 1),
+            RV_I(0, 10, 2, 5, 0x03), RV_J(12, 0), 0x00100073,
+            RV_I(9, 0, 0, 5, 0x13), 0x00100073,
+        };
+
+        simt_upload(pdev, bar2, gpr_waw, G_N_ELEMENTS(gpr_waw));
+        qpci_io_writel(pdev, bar2, 0x4000, 77);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 9);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, fpr_waw, G_N_ELEMENTS(fpr_waw));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x3f800000);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, disjoint_lane_gpr,
+                    G_N_ELEMENTS(disjoint_lane_gpr));
+        simt_dispatch(pdev, bar0, 0x4000, 1, 2);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 35);
+    } else if (which == SIMT_X0_F0) {
+        const uint32_t program[] = {
+            RV_I(0, 10, 2, 0, 0x03), RV_I(4, 10, 2, 0, 0x07),
+            RV_R(0x70, 0, 0, 0, 5, 0x53), RV_S(8, 5, 10, 2),
+            RV_S(12, 0, 10, 2), 0x00100073,
+        };
+        const uint32_t bad_x0_load[] = {
+            0x200005b7, RV_I(0, 11, 2, 0, 0x03), 0x00100073,
+        };
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar2, 0x4000, 0xaaaaaaaa);
+        qpci_io_writel(pdev, bar2, 0x4004, 0x3f800000);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4008), ==, 0x3f800000);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x400c), ==, 0);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, bad_x0_load,
+                    G_N_ELEMENTS(bad_x0_load));
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS) &
+                        GPGPU_ERR_PAGE_FAULT, ==, GPGPU_ERR_PAGE_FAULT);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 0);
+    } else if (which == SIMT_LOAD_WIDTHS) {
+        const uint32_t program[] = {
+            RV_I(0, 10, 0, 5, 0x03), RV_S(8, 5, 10, 2),
+            RV_I(0, 10, 4, 6, 0x03), RV_S(12, 6, 10, 2),
+            RV_I(2, 10, 1, 7, 0x03), RV_S(16, 7, 10, 2),
+            RV_I(2, 10, 5, 8, 0x03), RV_S(20, 8, 10, 2),
+            RV_I(4, 10, 2, 9, 0x03), RV_S(24, 9, 10, 2), 0x00100073,
+        };
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x8001ff80);
+        qpci_io_writel(pdev, bar2, 0x4004, 0x89abcdef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4008), ==, 0xffffff80);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x400c), ==, 0x80);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4010), ==, 0xffff8001);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4014), ==, 0x8001);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4018), ==, 0x89abcdef);
+    } else if (which == SIMT_CROSS_PAGE) {
+        const uint32_t bad_program[] = {
+            0x000105b7, RV_I(-4, 11, 0, 11, 0x13), 0xf1402373,
+            RV_R(0, 6, 6, 0, 12, 0x33),
+            RV_R(0, 6, 12, 0, 12, 0x33),
+            RV_R(0, 12, 11, 0, 11, 0x33),
+            RV_I(0, 11, 2, 5, 0x03), 0x00100073,
+        };
+        const uint64_t pte = 0x00010000ULL | GPGPU_VM_PTE_VALID |
+                             GPGPU_VM_PTE_WRITE | GPGPU_VM_PTE_EXEC |
+                             GPGPU_VM_PTE_LEAF;
+        qtest_vram_write64(pdev, bar2, 0x00e01008, pte);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_VM_CONTEXT_SELECT, 0);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_VM_INVALIDATE,
+                       GPGPU_VM_INVALIDATE_CONTEXT);
+        simt_upload(pdev, bar2, bad_program, G_N_ELEMENTS(bad_program));
+        qpci_io_writel(pdev, bar2, 0xfffc, 0x12345678);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 2);
+        g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS) &
+                        GPGPU_ERR_PAGE_FAULT, ==, GPGPU_ERR_PAGE_FAULT);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 0);
+    } else if (which == SIMT_MULTI_LOAD || which == SIMT_QUEUE_FULL) {
+        const uint32_t multiple[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(4, 10, 2, 6, 0x03),
+            RV_I(8, 10, 2, 7, 0x03), RV_I(12, 10, 2, 8, 0x03),
+            RV_R(0, 6, 5, 0, 11, 0x33), RV_R(0, 8, 7, 0, 12, 0x33),
+            RV_R(0, 12, 11, 0, 13, 0x33),
+            RV_S(16, 13, 10, 2), 0x00100073,
+        };
+        const uint32_t queue_full[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(4, 10, 2, 6, 0x03),
+            RV_I(8, 10, 2, 7, 0x03), RV_I(12, 10, 2, 8, 0x03),
+            RV_I(16, 10, 2, 9, 0x03),
+            RV_R(0, 6, 5, 0, 11, 0x33), RV_R(0, 8, 7, 0, 12, 0x33),
+            RV_R(0, 12, 11, 0, 13, 0x33), RV_R(0, 9, 13, 0, 14, 0x33),
+            RV_S(20, 14, 10, 2), 0x00100073,
+        };
+        const uint32_t *program = which == SIMT_MULTI_LOAD ? multiple :
+                                                                  queue_full;
+        size_t count = which == SIMT_MULTI_LOAD ? G_N_ELEMENTS(multiple) :
+                                                  G_N_ELEMENTS(queue_full);
+        unsigned loads = which == SIMT_MULTI_LOAD ? 4 : 5;
+
+        simt_upload(pdev, bar2, program, count);
+        for (unsigned i = 0; i < loads; i++) {
+            qpci_io_writel(pdev, bar2, 0x4000 + i * 4, i + 1);
+        }
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2,
+                                      which == SIMT_MULTI_LOAD ? 0x4010 :
+                                                                 0x4014),
+                         ==, which == SIMT_MULTI_LOAD ? 10 : 15);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_PENDING_LOADS_PEAK_LO), ==, 4);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         loads);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, loads);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==,
+                         which == SIMT_MULTI_LOAD ? 30 : 28);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_IDLE_CYCLES_SUM_LO), ==,
+                         which == SIMT_MULTI_LOAD ? 30 : 56);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==,
+                         which == SIMT_MULTI_LOAD ? 39 : 67);
+    } else if (which == SIMT_FMADD_SELECTOR) {
+        const uint32_t selector[] = {
+            RV_I(0, 10, 2, 1, 0x07), 0x3f8002b7,
+            RV_R(0x78, 0, 5, 0, 2, 0x53),
+            RV_R(0x24, 1, 2, 0, 3, 0x53),
+            RV_R(0x24, 0, 3, 0, 4, 0x53),
+            RV_R(0x70, 0, 4, 0, 6, 0x53),
+            RV_S(4, 6, 10, 2), 0x00100073,
+        };
+        const uint32_t fmadd[] = {
+            RV_I(0, 10, 2, 1, 0x07), RV_I(4, 10, 2, 2, 0x07),
+            RV_I(8, 10, 2, 3, 0x07),
+            (3U << 27) | (2U << 20) | (1U << 15) | (4U << 7) | 0x43U,
+            RV_R(0x70, 0, 4, 0, 5, 0x53), RV_S(12, 5, 10, 2),
+            0x00100073,
+        };
+
+        simt_upload(pdev, bar2, selector, G_N_ELEMENTS(selector));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x40400000);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4004), ==, 0x3f800000);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 32);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, fmadd, G_N_ELEMENTS(fmadd));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x40000000);
+        qpci_io_writel(pdev, bar2, 0x4004, 0x40400000);
+        qpci_io_writel(pdev, bar2, 0x4008, 0x3f800000);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x400c), ==, 0x40e00000);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         3);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 3);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+    } else if (which == SIMT_SHUFFLE) {
+        const uint32_t donor_pending[] = {
+            0xf1402373, RV_I(1, 6, 7, 7, 0x13), RV_B(16, 0, 7, 1),
+            RV_I(0, 10, 2, 1, 0x07), RV_J(16, 0), 0x00100073,
+            (1U << 20) | (1U << 15) | (2U << 7) | 0x0bU,
+            RV_R(0x70, 0, 2, 0, 5, 0x53), RV_S(4, 5, 10, 2),
+            0x00100073,
+        };
+        const uint32_t local_pending_only[] = {
+            0xf1402373, RV_I(1, 6, 7, 7, 0x13), RV_B(20, 0, 7, 1),
+            RV_I(0, 10, 2, 1, 0x07),
+            (1U << 20) | (1U << 15) | (2U << 7) | 0x0bU,
+            RV_R(0x70, 0, 2, 0, 5, 0x53), RV_S(4, 5, 10, 2),
+            0x00100073,
+        };
+
+        simt_upload(pdev, bar2, donor_pending,
+                    G_N_ELEMENTS(donor_pending));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x3f800000);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 4);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4004), ==, 0x3f800000);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 30);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 39);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, local_pending_only,
+                    G_N_ELEMENTS(local_pending_only));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x3f800000);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 4);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 0);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 35);
+    } else if (which == SIMT_BRANCH_JALR_STORE) {
+        const uint32_t branch[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_B(8, 0, 5, 0),
+            RV_I(99, 0, 0, 6, 0x13), RV_I(7, 0, 0, 6, 0x13),
+            RV_S(4, 6, 10, 2), 0x00100073,
+        };
+        const uint32_t jalr[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(0, 5, 0, 1, 0x67),
+            RV_I(99, 0, 0, 6, 0x13), RV_I(7, 0, 0, 6, 0x13),
+            RV_S(4, 6, 10, 2), RV_S(8, 1, 10, 2), 0x00100073,
+        };
+        const uint32_t store[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(4, 10, 2, 6, 0x03),
+            RV_S(0, 6, 5, 2), 0x00100073,
+        };
+
+        simt_upload(pdev, bar2, branch, G_N_ELEMENTS(branch));
+        qpci_io_writel(pdev, bar2, 0x4000, 0);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 7);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, jalr, G_N_ELEMENTS(jalr));
+        qpci_io_writel(pdev, bar2, 0x4000, 12);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 7);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4008), ==, 8);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_upload(pdev, bar2, store, G_N_ELEMENTS(store));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x4010);
+        qpci_io_writel(pdev, bar2, 0x4004, 77);
+        qpci_io_writel(pdev, bar2, 0x4010, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4010), ==, 77);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+    } else if (which == SIMT_DIVERGENCE) {
+        const uint32_t program[] = {
+            0xf1402373, RV_I(1, 6, 7, 7, 0x13), RV_B(12, 0, 7, 0),
+            RV_I(20, 0, 0, 5, 0x13), RV_J(8, 0),
+            RV_I(10, 0, 0, 5, 0x13), RV_I(2, 6, 1, 7, 0x13),
+            RV_R(0, 7, 10, 0, 7, 0x33), RV_S(0, 5, 7, 2), 0x00100073,
+        };
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        simt_dispatch(pdev, bar0, 0x4000, 1, 4);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4000), ==, 10);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 20);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4008), ==, 10);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x400c), ==, 20);
+    } else if (which == SIMT_MIN_PC_BLOCK) {
+        const uint32_t program[] = {
+            0xf1402373, RV_I(1, 6, 7, 7, 0x13), RV_B(12, 0, 7, 0),
+            RV_I(99, 0, 0, 9, 0x13), RV_J(16, 0),
+            RV_I(0, 10, 2, 5, 0x03), RV_S(4, 5, 10, 2), RV_J(8, 0),
+            RV_S(4, 9, 10, 2), 0x00100073,
+        };
+
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar2, 0x4000, 35);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 4);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 99);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 41);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_IDLE_CYCLES_SUM_LO), ==, 31);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+    } else if (which == SIMT_ISSUE_VALUE) {
+        const uint32_t program[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(99, 0, 0, 6, 0x13),
+            RV_S(0, 6, 10, 2), RV_R(0, 0, 5, 0, 7, 0x33),
+            RV_S(4, 7, 10, 2), 0x00100073,
+        };
+
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar2, 0x4000, 35);
+        qpci_io_writel(pdev, bar2, 0x4004, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4000), ==, 99);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4004), ==, 35);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         1);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 1);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 35);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 29);
+    } else if (which == SIMT_FAULT_CLEAN) {
+        uint32_t generation;
+        const uint32_t bad[] = {
+            0xf1402373, RV_I(13, 6, 5, 7, 0x13), RV_B(20, 0, 7, 0),
+            RV_I(8, 0, 0, 8, 0x13), RV_B(20, 8, 7, 0), 0x00100073,
+            0x00100073, RV_I(0, 10, 2, 5, 0x03), 0x00100073,
+            0xffffffff,
+        };
+        const uint32_t good[] = {
+            RV_I(23, 0, 0, 5, 0x13), RV_S(0, 5, 10, 2), 0x00100073,
+        };
+        simt_upload(pdev, bar2, bad, G_N_ELEMENTS(bad));
+        qpci_io_writel(pdev, bar2, 0x4000, 41);
+        simt_dispatch(pdev, bar0, 0x4000, 9, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS) &
+                        GPGPU_ERR_KERNEL_FAULT, ==, GPGPU_ERR_KERNEL_FAULT);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 0);
+
+        /* This is a normal reset after the failed dispatch has drained; it
+         * does not claim mid-instruction guest reset preemption. */
+        generation = qpci_io_readl(pdev, bar0,
+                                   GPGPU_REG_RESET_GENERATION);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                      GPGPU_REG_RESET_GENERATION), ==,
+                         generation + 1);
+        qtest_vm_bootstrap_bars(pdev, bar0, bar2);
+        simt_upload(pdev, bar2, good, G_N_ELEMENTS(good));
+        qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL,
+                       GPGPU_CTRL_ENABLE);
+        qpci_io_writel(pdev, bar2, 0x4000, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4000), ==, 23);
+    } else if (which == SIMT_RING_ONCE) {
+        QPCIBar bar4 = qpci_iomap(pdev, 4, NULL);
+        const uint32_t program[] = {
+            RV_I(0, 10, 2, 5, 0x03), 0x00100073,
+        };
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar0, GPGPU_REG_RING_BASE_LO, 0x8000);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_RING_SIZE, 4);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_RING_CTRL, GPGPU_RING_ENABLE);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_IRQ_ENABLE,
+                       GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_ERROR);
+        ring_write_command(pdev, bar2, 0x8000, 0, 1, GPGPU_CMD_VERSION);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_RING_TAIL, 1);
+        qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==,
+                         1);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                      GPGPU_REG_COMPLETED_SEQ_LO), ==, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS), ==,
+                        GPGPU_IRQ_KERNEL_DONE);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_PERF_WARP_BATCHES_LO), ==, 1);
+        g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_LOAD_ISSUES_LO), ==,
+                         1);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_LOAD_COMPLETIONS_LO), ==, 1);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==, 32);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 0);
+        qpci_iounmap(pdev, bar4);
+    } else if (which == SIMT_SLOT_REUSE || which == SIMT_RESIDENT_MODEL) {
+        if (which == SIMT_SLOT_REUSE) {
+            const uint32_t reuse[] = {
+                0xf1402373, RV_I(13, 6, 5, 5, 0x13),
+                RV_I(2, 5, 1, 7, 0x13), RV_R(0, 10, 7, 0, 7, 0x33),
+                RV_S(0, 5, 7, 2), 0x00100073,
+            };
+
+            g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                      GPGPU_REG_RESIDENT_WARPS_PER_SM), ==,
+                             GPGPU_RESIDENT_WARPS_DEFAULT);
+            g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                              GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES), ==,
+                             GPGPU_GLOBAL_MEM_LATENCY_DEFAULT);
+            simt_run_resident_workload(pdev, bar0, bar2);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==,
+                             38);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 496);
+            qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL,
+                           GPGPU_PERF_RESET);
+            simt_upload(pdev, bar2, reuse, G_N_ELEMENTS(reuse));
+            for (unsigned i = 0; i < 72; i++) {
+                qpci_io_writel(pdev, bar2, 0x4000 + i * 4, 0xdeadbeef);
+            }
+            simt_dispatch(pdev, bar0, 0x4000, 72, 1);
+            for (unsigned i = 0; i < 72; i++) {
+                g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4000 + i * 4),
+                                 ==, i);
+            }
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_PERF_WARP_JOBS_LO), ==, 72);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_RESIDENT_WARPS_PEAK_LO), ==, 8);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==,
+                             54);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 0);
+        } else {
+            simt_run_resident_workload(pdev, bar0, bar2);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_PERF_WARP_JOBS_LO), ==, 16);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_RESIDENT_WARPS_PEAK_LO), ==, 1);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                                      GPGPU_REG_DISPATCH_SIM_CYCLES_LO), ==,
+                             70);
+            g_assert_cmpuint(perf_read(pdev, bar0,
+                   GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 496);
+        }
+    } else if (which == SIMT_PERF_DETERMINISM) {
+        const uint32_t program[] = {
+            RV_I(0, 10, 2, 5, 0x03), RV_I(7, 0, 0, 6, 0x13),
+            RV_R(0, 6, 5, 0, 7, 0x33), 0x00100073,
+        };
+        uint64_t expected[G_N_ELEMENTS(simt_model_counters)] = { 0 };
+        uint64_t observed[G_N_ELEMENTS(simt_model_counters)];
+
+        simt_upload(pdev, bar2, program, G_N_ELEMENTS(program));
+        qpci_io_writel(pdev, bar2, 0x4000, 35);
+        for (unsigned iteration = 0; iteration < 20; iteration++) {
+            qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL,
+                           GPGPU_PERF_RESET);
+            simt_dispatch(pdev, bar0, 0x4000, 16, 1);
+            simt_read_model_counters(pdev, bar0, observed);
+            if (!iteration) {
+                memcpy(expected, observed, sizeof(expected));
+            } else {
+                for (size_t counter = 0;
+                     counter < G_N_ELEMENTS(simt_model_counters); counter++) {
+                    g_assert_cmpuint(observed[counter], ==,
+                                     expected[counter]);
+                }
+            }
+        }
+        g_assert_cmpuint(expected[4], ==, 16);
+        g_assert_cmpuint(expected[5], ==, 16);
+        g_assert_cmpuint(expected[7], ==, 2);
+        g_assert_cmpuint(expected[8], ==, 2);
+        qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+        simt_read_model_counters(pdev, bar0, observed);
+        for (size_t counter = 0;
+             counter < G_N_ELEMENTS(simt_model_counters); counter++) {
+            g_assert_cmpuint(observed[counter], ==, expected[counter]);
+        }
+        qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+        simt_read_model_counters(pdev, bar0, observed);
+        for (size_t counter = 0;
+             counter < G_N_ELEMENTS(simt_model_counters); counter++) {
+            g_assert_cmpuint(observed[counter], ==, 0);
+        }
+    } else {
+        simt_run_load_chain(pdev, bar0, bar2);
+        g_assert_cmpuint(perf_read(pdev, bar0,
+                                  GPGPU_REG_SM_CYCLES_SUM_LO), >=,
+                         perf_read(pdev, bar0,
+                                  GPGPU_REG_DISPATCH_SIM_CYCLES_LO));
+    }
+
+    qpci_iounmap(pdev, bar0);
+    qpci_iounmap(pdev, bar2);
+}
+
 static void gpgpu_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -2232,6 +2914,48 @@ static void gpgpu_register_nodes(void)
                  gpgpu_test_vm_range_invalidate, NULL);
     qos_add_test("kmd-warp-workers", "gpgpu",
                  gpgpu_test_warp_workers, NULL);
+
+#define ADD_SIMT_TEST(name, value) \
+    qos_add_test("simt-scheduler-" name, "gpgpu", \
+                 gpgpu_test_simt_scheduler, &(QOSGraphTestOptions) { \
+                     .arg = (void *)(uintptr_t)(value), \
+                 })
+    qos_add_test("simt-scheduler-model-abi-properties", "gpgpu",
+                 gpgpu_test_simt_scheduler, &(QOSGraphTestOptions) {
+                     .arg = (void *)(uintptr_t)SIMT_MODEL_ABI,
+                     .edge.extra_device_opts =
+                         "resident_warps_per_sm=32,"
+                         "global_mem_latency_cycles=1000000",
+                 });
+    qos_add_test("simt-scheduler-zero-latency", "gpgpu",
+                 gpgpu_test_simt_scheduler, &(QOSGraphTestOptions) {
+                     .arg = (void *)(uintptr_t)SIMT_ZERO_LATENCY,
+                     .edge.extra_device_opts = "global_mem_latency_cycles=0",
+                 });
+    ADD_SIMT_TEST("static-map-slot-reuse", SIMT_SLOT_REUSE);
+    ADD_SIMT_TEST("load-independent-issue", SIMT_LOAD_INDEPENDENT);
+    ADD_SIMT_TEST("min-pc-no-skip", SIMT_MIN_PC_BLOCK);
+    ADD_SIMT_TEST("raw-scoreboard", SIMT_RAW);
+    ADD_SIMT_TEST("waw-scoreboard", SIMT_WAW);
+    ADD_SIMT_TEST("x0-f0-semantics", SIMT_X0_F0);
+    ADD_SIMT_TEST("load-widths", SIMT_LOAD_WIDTHS);
+    ADD_SIMT_TEST("cross-page-permission", SIMT_CROSS_PAGE);
+    ADD_SIMT_TEST("multiple-outstanding", SIMT_MULTI_LOAD);
+    ADD_SIMT_TEST("completion-queue-full", SIMT_QUEUE_FULL);
+    ADD_SIMT_TEST("branch-jalr-store", SIMT_BRANCH_JALR_STORE);
+    ADD_SIMT_TEST("fmadd-selector", SIMT_FMADD_SELECTOR);
+    ADD_SIMT_TEST("shuffle-donor", SIMT_SHUFFLE);
+    ADD_SIMT_TEST("divergence-lane-mask", SIMT_DIVERGENCE);
+    ADD_SIMT_TEST("load-store-issue-value", SIMT_ISSUE_VALUE);
+    ADD_SIMT_TEST("fault-next-dispatch-clean", SIMT_FAULT_CLEAN);
+    ADD_SIMT_TEST("ring-fence-irq-once", SIMT_RING_ONCE);
+    ADD_SIMT_TEST("perf-reset-determinism", SIMT_PERF_DETERMINISM);
+    qos_add_test("simt-scheduler-resident-one-cycles", "gpgpu",
+                 gpgpu_test_simt_scheduler, &(QOSGraphTestOptions) {
+                     .arg = (void *)(uintptr_t)SIMT_RESIDENT_MODEL,
+                     .edge.extra_device_opts = "resident_warps_per_sm=1",
+                 });
+#undef ADD_SIMT_TEST
 }
 
 libqos_init(gpgpu_register_nodes);
