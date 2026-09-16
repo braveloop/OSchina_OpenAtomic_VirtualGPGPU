@@ -72,6 +72,9 @@ tgpuError_t tgpuGetCurrentContext(TgpuContext *context);
 tgpuError_t tgpuDeviceSynchronize(void);
 
 tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size);
+tgpuError_t tgpuRuntimeMallocManaged(void **pointer, size_t size);
+tgpuError_t tgpuRuntimeManagedGetInfo(const void *pointer,
+                                      TgpuManagedRequest *query);
 tgpuError_t tgpuRuntimeFree(void *device_pointer);
 tgpuError_t tgpuImportPreloaded(TgpuPreloadKind kind,
                                 void **device_pointer, size_t *size);
@@ -155,6 +158,8 @@ tgpuError_t tgpuPeekAtLastError(void);
     tgpuRuntimeGetDeviceProperties((properties), (device))
 #define tgpuMalloc(device_pointer, size) \
     tgpuRuntimeMalloc((void **)(device_pointer), (size))
+#define tgpuMallocManaged(pointer, size) \
+    tgpuRuntimeMallocManaged((void **)(pointer), (size))
 #define tgpuFree(device_pointer) \
     tgpuRuntimeFree((void *)(device_pointer))
 #define tgpuMemcpy(destination, source, size, kind) \

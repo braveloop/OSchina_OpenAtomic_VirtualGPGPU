@@ -22,6 +22,9 @@ void gpu_vm_context_invalidate(u32 context_id);
 int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count);
 void gpu_umd_vm_restore(void);
 void gpu_umd_progress(void);
+int gpu_umd_managed_fault_service(u32 context_id, u32 va, u32 access,
+                                  u32 reset_generation, u64 dispatch_id);
+int gpu_umd_managed_cpu_fault(u64 va, bool write);
 int gpu_umd_init(void);
 void gpuva_selftest(void);
 void gpu_upload(u64 offset, const void *source, size_t size);

@@ -68,6 +68,17 @@ void trap_handler()
             cx->a0 = __SYSCALL(cx->a7, cx->a0, cx->a1, cx->a2);
             cx->sepc += 4;
             break;
+        case 13:
+        case 15:
+            if (gpu_umd_managed_cpu_fault(r_stval(),
+                                          cause_code == 15) != 0) {
+                printk("USER MANAGED FAULT FAILED scause=%x sepc=%lx "
+                       "stval=%lx\n", scause, cx->sepc, r_stval());
+                panic("unhandled user page fault");
+            }
+            /* Keep sepc unchanged: Sv39 retries the original access after
+             * Linux-HMM-style ownership transfer restores CPU PTEs. */
+            break;
         default:
             printk("USER EXCEPTION scause=%x sepc=%lx stval=%lx "
                    "satp=%lx kernel_satp=%lx\n",

@@ -11,6 +11,10 @@ int tgpuContextSynchronize(TgpuContext context);
 int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
                u64 *device_ptr, size_t size);
 int tgpuFree(TgpuContext context, TgpuMemory memory);
+int tgpuManagedAlloc(TgpuContext context, TgpuMemory *memory,
+                     u64 *pointer, size_t size);
+int tgpuManagedQuery(TgpuContext context, TgpuMemory memory,
+                     TgpuManagedRequest *query);
 int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
                size_t memory_offset, void *host, size_t size,
                TgpuMemcpyKind kind);

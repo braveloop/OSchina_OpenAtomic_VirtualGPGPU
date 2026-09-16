@@ -1,5 +1,6 @@
 #include <rvos/tgpu_runtime_api.h>
 #include <rvos/gpu_kernels.h>
+#include <rvos/gpgpu_abi.h>
 #include <rvos/syscall.h>
 #include <rvos/stdio.h>
 #include <rvos/string.h>
@@ -34,6 +35,7 @@ static int run_cuda_facade_test(void)
     TgpuContext context;
     TgpuVaReservation reservation;
     TgpuMemory vm_memory;
+    TgpuMemory managed_probe_memory;
     TgpuVmBindOp operation;
     TgpuVmFence map_fence;
     TgpuVmFence unmap_fence;
@@ -47,6 +49,11 @@ static int run_cuda_facade_test(void)
     void *args0_device;
     void *args1_device;
     void *image_device;
+    void *managed_args_device;
+    u32 *managed_a;
+    u32 *managed_b;
+    u32 *managed_c;
+    u32 *managed_c_base;
     u8 *pinned_source;
     TgpuFacadeVecAddArgs *graph_args;
     u32 *graph_output;
@@ -61,6 +68,7 @@ static int run_cuda_facade_test(void)
     u32 c0[CUDA_FACADE_ELEMENTS];
     u32 c1[CUDA_FACADE_ELEMENTS];
     u64 vm_address = 0;
+    u64 managed_probe_address = 0;
     const size_t bytes = sizeof(a);
     const size_t page = 64U * 1024U;
     int device_count;
@@ -76,6 +84,8 @@ static int run_cuda_facade_test(void)
     bool registered_unregistered_early = false;
     u64 ordinary_submit_us = 0;
     u64 graph_submit_us = 0;
+    TgpuManagedRequest managed_info;
+    TgpuManagedRequest managed_lease_info;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
         device_count != 1) {
@@ -98,7 +108,8 @@ static int run_cuda_facade_test(void)
         !(properties.capabilities & TGPU_CAP_EVENT_MARKER) ||
         !(properties.capabilities & TGPU_CAP_EVENT_TIMING) ||
         !(properties.capabilities & TGPU_CAP_GRAPH) ||
-        !(properties.capabilities & TGPU_CAP_PRELOAD_IMPORT)) {
+        !(properties.capabilities & TGPU_CAP_PRELOAD_IMPORT) ||
+        !(properties.capabilities & TGPU_CAP_MANAGED_MEMORY)) {
         return -104;
     }
     if (tgpuGetCurrentContext(&context) != tgpuSuccess) {
@@ -137,6 +148,11 @@ static int run_cuda_facade_test(void)
         tgpuMalloc(&image_device,
                    CUDA_FACADE_DEVICE_PITCH * CUDA_FACADE_2D_HEIGHT) !=
             tgpuSuccess ||
+        tgpuMalloc(&managed_args_device, sizeof(TgpuFacadeVecAddArgs)) !=
+            tgpuSuccess ||
+        tgpuMallocManaged(&managed_a, bytes) != tgpuSuccess ||
+        tgpuMallocManaged(&managed_b, bytes) != tgpuSuccess ||
+        tgpuMallocManaged(&managed_c_base, 2 * page) != tgpuSuccess ||
         tgpuMallocHost(&pinned_source,
                        CUDA_FACADE_HOST_PITCH * CUDA_FACADE_2D_HEIGHT) !=
             tgpuSuccess ||
@@ -145,6 +161,35 @@ static int run_cuda_facade_test(void)
                        CUDA_FACADE_ELEMENTS * sizeof(*graph_output)) !=
             tgpuSuccess) {
         return -2;
+    }
+    managed_c = (u32 *)((u8 *)managed_c_base + page);
+    if (tgpuManagedAlloc(context, &managed_probe_memory,
+                         &managed_probe_address, page) != TGPU_SUCCESS) {
+        return -175;
+    }
+    operation = (TgpuVmBindOp) {
+        .opcode = TGPU_VM_BIND_MAP,
+        .memory = managed_probe_memory,
+        .permissions = TGPU_VM_READ | TGPU_VM_WRITE,
+        .va = managed_probe_address,
+        .size = page,
+    };
+    {
+        TgpuVmFence rejected_fence = 0;
+        TgpuMemoryRequest free_request = {
+            .version = TGPU_UAPI_VERSION,
+            .context = context,
+            .memory = managed_probe_memory,
+        };
+        int bind_status = tgpuVmBind(context, &operation, 1, 0, 0,
+                                     &rejected_fence);
+        int free_status = sys_gpu(TGPU_OP_MEMORY_FREE, &free_request,
+                                  sizeof(free_request));
+
+        if (bind_status != TGPU_ERROR_NOT_SUPPORTED ||
+            free_status != TGPU_SUCCESS) {
+            return -176;
+        }
     }
 
     for (u32 index = 0;
@@ -201,7 +246,11 @@ static int run_cuda_facade_test(void)
         c0[index] = 0;
         c1[index] = 0;
         graph_output[index] = 0xdeadbeefU;
+        managed_a[index] = index;
+        managed_b[index] = CUDA_FACADE_ELEMENTS - index;
+        managed_c[index] = 0;
     }
+    managed_c_base[0] = 0x5a5a5a5aU;
     args0 = (TgpuFacadeVecAddArgs) {
         .a = (u32)(u64)a_device,
         .b = (u32)(u64)b_device,
@@ -276,6 +325,70 @@ static int run_cuda_facade_test(void)
         if (c0[index] != CUDA_FACADE_ELEMENTS) {
             return -5;
         }
+    }
+    {
+        TgpuFacadeVecAddArgs managed_args = {
+            .a = (u32)(u64)managed_a,
+            .b = (u32)(u64)managed_b,
+            .c = (u32)(u64)managed_c,
+        };
+
+        if (tgpuMemcpy(managed_args_device, &managed_args,
+                       sizeof(managed_args), tgpuMemcpyHostToDevice) !=
+                tgpuSuccess ||
+            tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, managed_args_device,
+                                 TGPU_GRID(1, 1, 1),
+                                 TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
+                                 0, stream0) != tgpuSuccess ||
+            tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+            return -170;
+        }
+        if (tgpuRuntimeManagedGetInfo(managed_c_base,
+                                      &managed_lease_info) != tgpuSuccess ||
+            managed_lease_info.h2d_migrations != 1 ||
+            managed_lease_info.d2h_migrations != 0 ||
+            managed_lease_info.cpu_faults != 0 ||
+            managed_c_base[0] != 0x5a5a5a5aU ||
+            tgpuRuntimeManagedGetInfo(managed_c_base,
+                                      &managed_lease_info) != tgpuSuccess ||
+            managed_lease_info.d2h_migrations != 0 ||
+            managed_lease_info.cpu_faults != 1) {
+            return -174;
+        }
+        for (u32 index = 0; index < CUDA_FACADE_ELEMENTS; index++) {
+            if (managed_c[index] != CUDA_FACADE_ELEMENTS) {
+                return -171;
+            }
+        }
+        if (tgpuRuntimeManagedGetInfo(managed_c_base, &managed_info) !=
+                tgpuSuccess ||
+            !managed_info.gpu_faults || !managed_info.cpu_faults ||
+            !managed_info.h2d_migrations || !managed_info.d2h_migrations ||
+            !managed_info.resumes || managed_info.poisoned_blocks) {
+            return -172;
+        }
+        managed_a[0] = 100;
+        managed_c[0] = 0;
+        if (tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, managed_args_device,
+                                 TGPU_GRID(1, 1, 1),
+                                 TGPU_BLOCK(CUDA_FACADE_ELEMENTS, 1, 1),
+                                 0, stream0) != tgpuSuccess ||
+            tgpuStreamSynchronize(stream0) != tgpuSuccess ||
+            managed_c[0] != 132 ||
+            tgpuRuntimeManagedGetInfo(managed_c_base, &managed_info) !=
+                tgpuSuccess || managed_info.gpu_faults < 2 ||
+            managed_info.cpu_faults < 2 ||
+            tgpuMemcpy(managed_c, c0, bytes, tgpuMemcpyHostToDevice) !=
+                tgpuErrorInvalidValue ||
+            tgpuHostRegister(managed_c, bytes, tgpuHostRegisterDefault) !=
+                tgpuErrorNotSupported ||
+            tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, managed_args_device,
+                                 TGPU_GRID(1, 1, 1), TGPU_BLOCK(1, 1, 1),
+                                 GPGPU_FAST_KERNEL_MAGIC, stream0) !=
+                tgpuErrorNotSupported) {
+            return -173;
+        }
+        (void)tgpuGetLastError();
     }
     for (u32 row = 0; row < CUDA_FACADE_2D_HEIGHT; row++) {
         for (u32 column = 0; column < CUDA_FACADE_HOST_PITCH; column++) {
@@ -356,12 +469,14 @@ static int run_cuda_facade_test(void)
             return -153;
         }
     }
-    if (tgpuGraphExecDestroy(graph_exec) != tgpuSuccess ||
+    if (tgpuFree(managed_a) != tgpuErrorResourceBusy ||
+        tgpuGraphExecDestroy(graph_exec) != tgpuSuccess ||
         tgpuGraphLaunch(graph_exec, stream0) != tgpuErrorInvalidValue ||
         tgpuFreeHost(graph_output) != tgpuSuccess ||
         tgpuFreeHost(graph_args) != tgpuSuccess) {
         return -154;
     }
+    (void)tgpuGetLastError();
     /* A secondary capture stream must rejoin the origin.  Also preserve the
      * first capture error instead of replacing it with a generic empty-graph
      * error when an unsupported pageable host copy is the first operation. */
@@ -518,6 +633,10 @@ static int run_cuda_facade_test(void)
         tgpuEventDestroy(dependency) != tgpuSuccess ||
         tgpuStreamDestroy(stream0) != tgpuSuccess ||
         tgpuFree(image_device) != tgpuSuccess ||
+        tgpuFree(managed_args_device) != tgpuSuccess ||
+        tgpuFree(managed_c_base) != tgpuSuccess ||
+        tgpuFree(managed_b) != tgpuSuccess ||
+        tgpuFree(managed_a) != tgpuSuccess ||
         tgpuFree(args1_device) != tgpuSuccess ||
         tgpuFree(args0_device) != tgpuSuccess ||
         tgpuFree(c1_device) != tgpuSuccess ||
@@ -537,12 +656,16 @@ static int run_cuda_facade_test(void)
     printf("TGPU CUDA FACADE PASS uapi=%d streams=%d vm_fence=%lx "
            "generation=%d async_bytes=%d async_query=%d 2d=%dx%d "
            "grid=%dx%dx%d block=%dx%dx%d event_ms_bits=%x graph=6x2 "
-           "value=%d\n",
+           "value=%d managed_faults=%ld/%ld migrations=%ld/%ld\n",
            TGPU_UAPI_VERSION, sync_info.stream_fence_count,
            sync_info.vm_fence, sync_info.reset_generation,
            (int)(2 * sizeof(args0) + 2 * bytes), async_query,
            CUDA_FACADE_2D_WIDTH, CUDA_FACADE_2D_HEIGHT,
-           1, 1, 1, CUDA_FACADE_ELEMENTS, 1, 1, elapsed_bits, c0[0]);
+           1, 1, 1, CUDA_FACADE_ELEMENTS, 1, 1, elapsed_bits, c0[0],
+           (long)managed_info.gpu_faults,
+           (long)managed_info.cpu_faults,
+           (long)managed_info.h2d_migrations,
+           (long)managed_info.d2h_migrations);
     printf("TGPU GRAPH PERF rounds=%d nodes=%d ordinary_submit_us=%ld "
            "graph_submit_us=%ld submit_speedup_milli=%ld\n",
            TGPU_GRAPH_BENCH_ROUNDS, TGPU_GRAPH_BENCH_NODES,

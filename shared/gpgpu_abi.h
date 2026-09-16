@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           10U
+#define GPGPU_ABI_VERSION           11U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -180,6 +180,24 @@
 #define GPGPU_REG_PENDING_LOADS_PEAK_LO              0x0850
 #define GPGPU_REG_PENDING_LOADS_PEAK_HI              0x0854
 
+/* Replayable managed-memory fault mailbox.  A fault parks the current RV32
+ * dispatch at an instruction boundary; software services the selected record
+ * and resumes the exact resident contexts with the matching token. */
+#define GPGPU_REG_MANAGED_FAULT_STATUS                0x0900
+#define GPGPU_REG_MANAGED_FAULT_TOKEN_LO              0x0904
+#define GPGPU_REG_MANAGED_FAULT_TOKEN_HI              0x0908
+#define GPGPU_REG_MANAGED_FAULT_RECORD_SELECT         0x090c
+#define GPGPU_REG_MANAGED_FAULT_RECORD_COUNT          0x0910
+#define GPGPU_REG_MANAGED_FAULT_CONTEXT               0x0914
+#define GPGPU_REG_MANAGED_FAULT_VA                    0x0918
+#define GPGPU_REG_MANAGED_FAULT_ACCESS                0x091c
+#define GPGPU_REG_MANAGED_FAULT_RESET_GENERATION      0x0920
+#define GPGPU_REG_MANAGED_FAULT_DISPATCH_LO           0x0924
+#define GPGPU_REG_MANAGED_FAULT_DISPATCH_HI           0x0928
+#define GPGPU_REG_MANAGED_ACTION_TOKEN_LO             0x092c
+#define GPGPU_REG_MANAGED_ACTION_TOKEN_HI             0x0930
+#define GPGPU_REG_MANAGED_FAULT_ACTION                0x0934
+
 #define GPGPU_REG_THREAD_ID_X       0x1000
 #define GPGPU_REG_THREAD_ID_Y       0x1004
 #define GPGPU_REG_THREAD_ID_Z       0x1008
@@ -213,6 +231,12 @@
 #define GPGPU_IRQ_KERNEL_DONE       (1U << 0)
 #define GPGPU_IRQ_DMA_DONE          (1U << 1)
 #define GPGPU_IRQ_ERROR             (1U << 2)
+#define GPGPU_IRQ_MANAGED_FAULT     (1U << 3)
+
+#define GPGPU_MANAGED_FAULT_VALID   (1U << 0)
+#define GPGPU_MANAGED_FAULT_PAUSED  (1U << 1)
+#define GPGPU_MANAGED_ACTION_RESUME 1U
+#define GPGPU_MANAGED_ACTION_ABORT  2U
 
 #define GPGPU_DMA_START             (1U << 0)
 #define GPGPU_DMA_DIR_TO_VRAM       (0U << 1)
@@ -261,6 +285,7 @@
 #define GPGPU_VM_PTE_WRITE          (1ULL << 2)
 #define GPGPU_VM_PTE_EXEC           (1ULL << 3)
 #define GPGPU_VM_PTE_LEAF           (1ULL << 4)
+#define GPGPU_VM_PTE_MANAGED        (1ULL << 63)
 #define GPGPU_VM_PTE_ADDR_MASK      (~0xfffULL)
 #define GPGPU_VM_CONTROL_ENABLE     (1U << 0)
 #define GPGPU_VM_INVALIDATE_CONTEXT (1U << 0)

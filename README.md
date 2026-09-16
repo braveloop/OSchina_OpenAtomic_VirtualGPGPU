@@ -110,6 +110,8 @@ ROM Loader → OpenSBI → RVOS ELF Loader → U-mode tgpuqwen
 
 **GPUVM 是异构地址空间。** CPU 访问用户 VA 或 MMIO VA，GPU 访问 GPUVA。GPUVA 不是 CPU 指针，而是由 KMD 建立的设备虚拟地址；QEMU 设备执行命令时用 context id 选择页表，再把 GPUVA 翻译成 BAR2 VRAM offset。
 
+**Managed v1 是可恢复的软件一致性路径。** `tgpuMallocManaged` 在 `0xc0000000..0xd0000000` 为 CPU Sv39 与 GPUVM 保留同数值 VA，按 64 KiB 块在 RAM/VRAM 间排他迁移。提交先撤 CPU PTE 建立 GPU lease；首次 GPU 访问发布 fault token 并原位暂停 Warp，KMD 按“撤旧映射→失效→DMA→发布新映射”迁入后恢复同一指令；CPU 普通解引用再由 Sv39 fault 路径迁回并重试。它不是共享硬件页表、不是 cache-line 硬件一致性，也不支持 oversubscription、Host Fast 直访或多 GPU。
+
 **Graph 是降低提交开销的执行对象。** 普通 Stream 仍是 FIFO 工作队列；Graph 把重复出现的 Qwen token decode DAG 固化成 KMD 常驻 IB。当前 Token Graph 由 221 个逻辑节点编译为 4 个 resident IB，对外只需要一次 Doorbell、一次完成 Fence 和一次 IRQ。
 
 **RV32 SIMT 是可验证的软件时序模型。** 固定 8 个 Host Warp Worker 对应 8 个虚拟 SM 域，每域默认保留 8 个 resident warp slot。slot 原位保存 32-lane 寄存器、PC、活跃掩码、GPR/FPR scoreboard 与最多 4 个 load completion；worker 以 round-robin 每周期最多发射一条 min-PC 指令。全局 load 在 issue 时完成一次 GPUVM 权限检查并取得模拟值，在默认 32 model cycles 后 writeback，期间只有无 RAW/WAW 的顺序后继指令或其他 resident warp 可以前进。这里的 model cycle 不等于 host ns，也不代表真实 NVIDIA SM、AMD CU 或 Intel Xe EU 的片上寄存器与物理调度开销。
@@ -151,13 +153,13 @@ tgpuFree(x_device);
 当前公开 API 按能力分为六组：
 
 - **Device / Context**：`tgpuGetDeviceCount`、`tgpuGetDeviceProperties`、`tgpuSetDevice`、`tgpuGetDevice`、`tgpuGetCurrentContext`、`tgpuDeviceSynchronize`。负责选择设备、惰性创建 current context，并等待调用前该 context 中 default stream、显式 stream、VM_BIND fence 和 Graph work 完成。
-- **Device / Host Memory**：`tgpuMalloc`、`tgpuFree`、`tgpuImportPreloaded`、`tgpuMallocHost`、`tgpuFreeHost`、`tgpuHostRegister`、`tgpuHostUnregister`。其中 device pointer 是 GPUVA，不是 CPU 可解引用指针；preloaded 模型权重会被 KMD 包装成只读 imported BO。
+- **Device / Host / Managed Memory**：`tgpuMalloc`、`tgpuMallocManaged`、`tgpuRuntimeManagedGetInfo`、`tgpuFree`、`tgpuImportPreloaded`、`tgpuMallocHost`、`tgpuFreeHost`、`tgpuHostRegister`、`tgpuHostUnregister`。普通 device pointer 是 GPUVA；managed pointer 才是 CPU Sv39 与 GPUVM 的同数值 VA，并受排他 lease/fault migration 约束；preloaded 模型权重仍是只读 imported BO。
 - **Copy / DMA**：`tgpuMemcpy`、`tgpuMemcpyAsync`、`tgpuMemcpy2DAsync`。同步版本用于简单 H2D/D2H；异步版本排入指定 Stream，通过 Fence 判断完成；2D copy 支持 pitch/width/height 形式的数据搬运。
 - **Stream / Event**：`tgpuStreamCreate*`、`tgpuStreamDestroy`、`tgpuStreamQuery`、`tgpuStreamSynchronize`、`tgpuStreamWaitEvent`、`tgpuEventCreate*`、`tgpuEventRecord`、`tgpuEventQuery`、`tgpuEventSynchronize`、`tgpuEventElapsedTime`。Stream 是有序队列，Event 是插入队列中的完成标记，可用于细粒度同步和计时。
 - **Graph**：`tgpuStreamBeginCapture`、`tgpuStreamEndCapture`、`tgpuGraphInstantiate`、`tgpuGraphLaunch`、`tgpuGraphDestroy`、`tgpuGraphExecDestroy`。Capture 记录 DAG，Instantiate 在 KMD 中完成对象引用、权限验证和 resident IB 生成，Launch 重放已实例化图。
 - **Kernel / Error**：`tgpuLaunchKernelById`、`tgpuMakeDim3`、`TGPU_GRID`、`TGPU_BLOCK`、`tgpuGetErrorName`、`tgpuGetErrorString`、`tgpuGetLastError`、`tgpuPeekAtLastError`。Kernel launch 显式传入 grid/block/shared memory/stream，错误接口返回最近一次 Runtime 或异步执行错误。
 
-边界也很明确：`tgpu` 对齐的是 CUDA 的编程习惯和可观察语义，不兼容 CUDA ABI、PTX、SASS、NVIDIA RM/UVM 或 ROCm/HSA；当前也没有实现 `cudaMallocManaged`、跨进程共享、真实硬件抢占和多 GPU 通信。
+边界也很明确：`tgpu` 对齐的是 CUDA 的编程习惯和可观察语义，不兼容 CUDA ABI、PTX、SASS、NVIDIA RM/UVM 或 ROCm/HSA；`tgpuMallocManaged` 只是单 GPU RV32 SIMT 的软件一致性 v1，没有 oversubscription、并发 CPU/GPU ownership、跨进程共享、真实硬件抢占和多 GPU 通信。
 
 ## 🧮 算子与模型优化
 
@@ -176,6 +178,7 @@ tgpuFree(x_device);
 | 基础设备 QTest | `17/17` |
 | KMD/ABI QTest | `11/11` |
 | 软件驻留 Warp / Scoreboard QTest | `21/21` |
+| Managed pause/resume QTest | `5/5` |
 | GPUVA 随机状态机 | `100,000` 次 |
 | VM_BIND 整机门禁 | `5/5` 批 |
 | context 销毁 | `VMA=0、BO=0、PT page=0` |
@@ -224,7 +227,7 @@ RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_to
 - Fast-kernel 是设备后端中的数值等价路径；完整模型默认不会逐条解释全部 GEMM 指令。
 - resident warp、scoreboard、completion queue 和 model cycle 都是 QEMU 内的软件状态；它们用于复现延迟隐藏和依赖停顿，不声称占用真实 GPU 的物理寄存器，也不声称 host 切换为零开销。
 - `tgpuMemcpyAsync/tgpuMemcpy2DAsync` 支持 H2D/D2H；D2D、SG DMA 和 copy/compute overlap 尚未实现。
-- 尚未实现 `cudaMallocManaged` 式统一内存、可恢复缺页迁移、真实硬件抢占、跨进程 dma-buf 或多GPU/NCCL数据通路。
+- 已实现单 GPU、RV32 SIMT 的 `tgpuMallocManaged` 软件一致性 v1：64 KiB 迁移块、可恢复 GPU fault、CPU fault 回迁与同 VA；尚无 oversubscription、并发 CPU/GPU ownership、Host Fast 直访、真实硬件抢占、跨进程 dma-buf 或多GPU/NCCL数据通路。
 - RTX 4060 Laptop GPU 只作为 CUDA 数值 oracle 与性能基线参考，不替代 RVOS、QEMU 设备或 RV32 kernel。
 
 ## 🔎 三厂与 Linux 参考边界

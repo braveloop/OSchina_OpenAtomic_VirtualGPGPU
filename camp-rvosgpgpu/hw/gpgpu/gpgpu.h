@@ -332,6 +332,7 @@ typedef struct GPGPUWorkerVMState {
     uint64_t page_walks;
     uint64_t vm_faults;
     bool fault_valid;
+    bool fault_replayable;
     uint32_t fault_addr;
     uint32_t fault_context;
     uint32_t fault_access;
@@ -380,6 +381,7 @@ typedef struct GPGPUWarpScheduler {
     uint32_t block_threads;
     uint32_t dispatch_reset_generation;
     int cancelled;
+    int park_requested;
     int result;
     int running_workers;
     int max_running_workers;
@@ -388,9 +390,32 @@ typedef struct GPGPUWarpScheduler {
     uint32_t fault_context;
     uint32_t fault_access;
     uint32_t error_bits;
+    bool parked;
+    uint64_t dispatch_host_ns;
     GPGPUKernelParams dispatch;
     GPGPUWarpWorker workers[GPGPU_WARP_POOL_SIZE];
 } GPGPUWarpScheduler;
+
+typedef struct GPGPUManagedFault {
+    bool valid;
+    uint64_t token;
+    uint32_t context_id;
+    uint32_t va;
+    uint32_t access;
+    uint32_t reset_generation;
+    uint64_t dispatch_id;
+    uint64_t action_token;
+} GPGPUManagedFault;
+
+typedef struct GPGPURingContinuation {
+    bool active;
+    bool indirect;
+    bool abort;
+    bool used_dma;
+    uint32_t ib_count;
+    uint32_t ib_cursor;
+    GPGPUCommand outer;
+} GPGPURingContinuation;
 
 /*
  * ============================================================================
@@ -487,6 +512,9 @@ struct GPGPUState {
     /*-- RVOS command ring (VRAM descriptors + BAR4 doorbell) --*/
     GPGPURingState ring;
     GPGPUCommand ib_commands[GPGPU_IB_MAX_COMMANDS];
+    GPGPURingContinuation continuation;
+    GPGPUManagedFault managed_fault;
+    uint64_t next_fault_token;
     QEMUTimer *ring_timer;
     QEMUBH *ring_bh;
     uint32_t reset_generation;
@@ -528,6 +556,8 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
                    size_t size, uint32_t access);
 bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
                     size_t size);
+bool gpgpu_vm_probe(GPGPUState *s, uint32_t address, size_t size,
+                    uint32_t access);
 void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
                     uint32_t access);
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id);

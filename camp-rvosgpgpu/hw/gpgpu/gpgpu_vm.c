@@ -257,8 +257,19 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
     }
     l2_base = l1e & GPGPU_VM_PTE_ADDR_MASK;
     if (!read_pte(s, l2_base +
-                     ((uint64_t)((address >> 16) & 0xff) * 8), &l2e) ||
-        !(l2e & GPGPU_VM_PTE_VALID) || !(l2e & GPGPU_VM_PTE_LEAF) ||
+                     ((uint64_t)((address >> 16) & 0xff) * 8), &l2e)) {
+        vm_fault(s, address, access);
+        return false;
+    }
+    if ((l2e & GPGPU_VM_PTE_MANAGED) &&
+        !(l2e & GPGPU_VM_PTE_VALID)) {
+        if (worker) {
+            worker->vm.fault_replayable = true;
+        }
+        vm_fault(s, address, access);
+        return false;
+    }
+    if (!(l2e & GPGPU_VM_PTE_VALID) || !(l2e & GPGPU_VM_PTE_LEAF) ||
         (l2e & ~GPGPU_VM_PTE_ALLOWED) ||
         ((l2e & (GPGPU_VM_PTE_READ | GPGPU_VM_PTE_WRITE |
                  GPGPU_VM_PTE_EXEC)) & access) != access) {
@@ -312,6 +323,27 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
         }
         address += chunk;
         out += chunk;
+        size -= chunk;
+    }
+    return true;
+}
+
+bool gpgpu_vm_probe(GPGPUState *s, uint32_t address, size_t size,
+                    uint32_t access)
+{
+    if ((uint64_t)address + size > (1ULL << 32)) {
+        vm_fault(s, address, access);
+        return false;
+    }
+    while (size) {
+        uint64_t page;
+        size_t chunk = MIN(size, (size_t)(GPGPU_VM_PAGE_SIZE -
+                                         (address & GPGPU_VM_PAGE_MASK)));
+
+        if (!vm_translate_page(s, address, access, &page)) {
+            return false;
+        }
+        address += chunk;
         size -= chunk;
     }
     return true;

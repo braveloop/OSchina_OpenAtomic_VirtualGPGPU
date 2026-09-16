@@ -1,4 +1,5 @@
 #include <rvos/os.h>
+#include <rvos/gpgpu.h>
 
 PhysAddr phys_addr_from_size_t(uint64_t v) {
     PhysAddr addr;
@@ -441,6 +442,14 @@ static int copy_user(void *kernel_buffer, u64 user_address, size_t size,
         u64 physical;
         u64 required = PTE_V | PTE_U | (to_user ? PTE_W : PTE_R);
 
+        if (!pte || !PageTableEntry_is_valid(pte)) {
+            if (gpu_umd_managed_cpu_fault(user_address, to_user) != 0) {
+                return -1;
+            }
+            pte = find_pte(
+                &page_table,
+                floor_virts(virt_addr_from_size_t(user_address)));
+        }
         if (!pte || (pte->bits & required) != required) {
             return -1;
         }
@@ -512,5 +521,3 @@ void kvminithart()
   sfence_vma();
   reg_t satp = r_satp();
 }
-
-

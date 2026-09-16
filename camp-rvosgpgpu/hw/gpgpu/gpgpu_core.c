@@ -462,6 +462,36 @@ static inline bool exec_fstore(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
     return true;
 }
 
+/* A replayable fault must not leave stores from earlier lanes visible.  Probe
+ * the complete min-PC mask, including any 64 KiB boundary crossing, before
+ * the first write.  Publishing the writes remains safe because GPU page-table
+ * changes occur only after every worker has parked. */
+static bool preflight_store_mask(GPGPUState *s, GPGPUWarp *warp,
+                                 uint32_t mask, uint32_t insn, bool fpr)
+{
+    uint32_t funct3 = (insn >> 12) & 7;
+    uint32_t rs1 = (insn >> 15) & 0x1f;
+    int32_t imm = ((int32_t)(insn & 0xfe000000) >> 20) |
+                  ((insn >> 7) & 0x1f);
+    size_t width = fpr || funct3 == 2 ? 4 : funct3 == 0 ? 1 : 0;
+
+    if (!width) {
+        return true;
+    }
+    for (unsigned lane = 0; lane < GPGPU_WARP_SIZE; lane++) {
+        uint32_t address;
+
+        if (!(mask & (1U << lane))) {
+            continue;
+        }
+        address = warp->lanes[lane].gpr[rs1] + imm;
+        if (!gpgpu_vm_probe(s, address, width, GPGPU_VM_ACCESS_WRITE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static inline void exec_fmadd(GPGPULane *lane, uint32_t insn) {
     uint32_t rd = (insn >> 7) & 0x1F;
     // uint32_t rm  = (insn >> 12) & 0x7;
@@ -861,6 +891,11 @@ static int gpgpu_core_issue_slot(GPGPUWarpWorker *worker,
         }
         g_assert(result > 0);
     } else {
+        if ((opcode == 0x23 || opcode == 0x27) &&
+            !preflight_store_mask(s, warp, current_mask, insn,
+                                  opcode == 0x27)) {
+            return -1;
+        }
         if (issue->deps.shuffle) {
             exec_vshfl(warp, current_mask, insn);
         }
@@ -1002,6 +1037,7 @@ static void worker_vm_begin_batch(GPGPUWarpWorker *worker)
     worker->vm.page_walks = 0;
     worker->vm.vm_faults = 0;
     worker->vm.fault_valid = false;
+    worker->vm.fault_replayable = false;
     worker->vm.fault_addr = 0;
     worker->vm.fault_context = 0;
     worker->vm.fault_access = 0;
@@ -1210,7 +1246,10 @@ static int worker_run_scheduler(GPGPUWarpWorker *worker)
 
         if (qatomic_read(&scheduler->cancelled)) {
             worker_cancel_slots(worker);
-            return -1;
+            return GPGPU_EXEC_FAILED;
+        }
+        if (qatomic_read(&scheduler->park_requested)) {
+            return GPGPU_EXEC_PAUSED;
         }
         worker_complete_loads(worker);
         worker_fill_slots(worker);
@@ -1228,8 +1267,13 @@ static int worker_run_scheduler(GPGPUWarpWorker *worker)
             }
             state = gpgpu_core_prepare_slot(worker, slot, &issues[index]);
             if (state == GPGPU_SLOT_FAULT) {
+                if (worker->vm.fault_valid &&
+                    worker->vm.fault_replayable) {
+                    qatomic_set(&scheduler->park_requested, 1);
+                    return GPGPU_EXEC_PAUSED;
+                }
                 worker_cancel_slots(worker);
-                return -1;
+                return GPGPU_EXEC_FAILED;
             }
             if (state == GPGPU_SLOT_SCOREBOARD) {
                 scoreboard_waiters++;
@@ -1243,8 +1287,13 @@ static int worker_run_scheduler(GPGPUWarpWorker *worker)
                                                &issues[ready_index]);
 
             if (result < 0) {
+                if (worker->vm.fault_valid &&
+                    worker->vm.fault_replayable) {
+                    qatomic_set(&scheduler->park_requested, 1);
+                    return GPGPU_EXEC_PAUSED;
+                }
                 worker_cancel_slots(worker);
-                return -1;
+                return GPGPU_EXEC_FAILED;
             }
             if (worker->last_issued_slot >= 0 &&
                 worker->last_issued_slot != ready_index) {
@@ -1263,7 +1312,7 @@ static int worker_run_scheduler(GPGPUWarpWorker *worker)
             if (ready == UINT64_MAX) {
                 worker->vm.error_bits |= GPGPU_ERR_ENGINE_HANG;
                 worker_cancel_slots(worker);
-                return -1;
+                return GPGPU_EXEC_FAILED;
             }
             delta = MAX(ready, worker->sim_cycle + 1) - worker->sim_cycle;
             worker->idle_cycles += delta;
@@ -1272,7 +1321,7 @@ static int worker_run_scheduler(GPGPUWarpWorker *worker)
             worker->sim_cycle += delta;
         }
     }
-    return 0;
+    return GPGPU_EXEC_DONE;
 }
 
 static gpointer gpgpu_warp_worker_thread(gpointer opaque)
@@ -1308,7 +1357,21 @@ static gpointer gpgpu_warp_worker_thread(gpointer opaque)
             result = worker_run_scheduler(worker);
             worker->busy_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
             qatomic_fetch_dec(&scheduler->running_workers);
-            if (result < 0 && !qatomic_read(&scheduler->cancelled)) {
+            if (result == GPGPU_EXEC_PAUSED) {
+                g_mutex_lock(&scheduler->lock);
+                if (scheduler->result == GPGPU_EXEC_DONE) {
+                    scheduler->result = GPGPU_EXEC_PAUSED;
+                }
+                if (worker->vm.fault_valid && !scheduler->fault_valid) {
+                    scheduler->fault_valid = true;
+                    scheduler->fault_addr = worker->vm.fault_addr;
+                    scheduler->fault_context = worker->vm.fault_context;
+                    scheduler->fault_access = worker->vm.fault_access;
+                    scheduler->error_bits = worker->vm.error_bits;
+                }
+                qatomic_set(&scheduler->park_requested, 1);
+                g_mutex_unlock(&scheduler->lock);
+            } else if (result < 0 && !qatomic_read(&scheduler->cancelled)) {
                 g_mutex_lock(&scheduler->lock);
                 if (!scheduler->result) {
                     scheduler->result = -1;
@@ -1365,10 +1428,31 @@ void gpgpu_core_pool_reset(GPGPUState *s)
         g_cond_wait(&scheduler->done_cond, &scheduler->lock);
     }
     for (unsigned i = 0; i < GPGPU_WARP_POOL_SIZE; i++) {
+        worker_cancel_slots(&scheduler->workers[i]);
         memset(scheduler->workers[i].vm.tlb, 0,
                sizeof(scheduler->workers[i].vm.tlb));
         scheduler->workers[i].vm.tlb_clock = 0;
     }
+    scheduler->parked = false;
+    scheduler->dispatch_host_ns = 0;
+    qatomic_set(&scheduler->park_requested, 0);
+    g_mutex_unlock(&scheduler->lock);
+}
+
+void gpgpu_core_abort_kernel(GPGPUState *s)
+{
+    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
+
+    if (!scheduler->initialized) {
+        return;
+    }
+    g_mutex_lock(&scheduler->lock);
+    for (unsigned i = 0; i < GPGPU_WARP_POOL_SIZE; i++) {
+        worker_cancel_slots(&scheduler->workers[i]);
+    }
+    scheduler->parked = false;
+    scheduler->result = GPGPU_EXEC_FAILED;
+    qatomic_set(&scheduler->park_requested, 0);
     g_mutex_unlock(&scheduler->lock);
 }
 
@@ -1410,11 +1494,21 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
 
     g_mutex_lock(&scheduler->lock);
     g_assert(!scheduler->active);
-    scheduler->dispatch = s->kernel;
-    scheduler->block_threads = block_threads;
-    scheduler->warps_per_block =
-        (block_threads + GPGPU_WARP_SIZE - 1) / GPGPU_WARP_SIZE;
-    scheduler->total_warps = grid_blocks * scheduler->warps_per_block;
+    bool resume = scheduler->parked;
+
+    if (!resume) {
+        scheduler->dispatch = s->kernel;
+        scheduler->block_threads = block_threads;
+        scheduler->warps_per_block =
+            (block_threads + GPGPU_WARP_SIZE - 1) / GPGPU_WARP_SIZE;
+        scheduler->total_warps = grid_blocks * scheduler->warps_per_block;
+        scheduler->dispatch_host_ns = 0;
+    } else if (memcmp(&scheduler->dispatch, &s->kernel,
+                      sizeof(scheduler->dispatch)) ||
+               scheduler->dispatch_reset_generation != s->reset_generation) {
+        g_mutex_unlock(&scheduler->lock);
+        return GPGPU_EXEC_FAILED;
+    }
     scheduler->active_workers = s->warp_workers;
     scheduler->pending_workers = s->warp_workers;
     scheduler->dispatch_reset_generation = s->reset_generation;
@@ -1422,16 +1516,26 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
     scheduler->fault_valid = false;
     scheduler->error_bits = 0;
     qatomic_set(&scheduler->cancelled, 0);
+    qatomic_set(&scheduler->park_requested, 0);
     qatomic_set(&scheduler->running_workers, 0);
     qatomic_set(&scheduler->max_running_workers, 0);
     for (unsigned i = 0; i < s->warp_workers; i++) {
         GPGPUWarpWorker *worker = &scheduler->workers[i];
 
-        worker_vm_begin_batch(worker);
-        worker->resident_slots = s->resident_warps_per_sm;
-        worker->next_linear_warp = i;
-        worker->dispatch_epoch = scheduler->epoch + 1;
-        worker->dispatch_reset_generation = s->reset_generation;
+        if (!resume) {
+            worker_vm_begin_batch(worker);
+            worker->resident_slots = s->resident_warps_per_sm;
+            worker->next_linear_warp = i;
+            worker->dispatch_epoch = scheduler->epoch + 1;
+            worker->dispatch_reset_generation = s->reset_generation;
+        } else {
+            worker->vm.fault_valid = false;
+            worker->vm.fault_replayable = false;
+            worker->vm.fault_addr = 0;
+            worker->vm.fault_context = 0;
+            worker->vm.fault_access = 0;
+            worker->vm.error_bits = 0;
+        }
     }
     scheduler->active = true;
     scheduler->epoch++;
@@ -1440,6 +1544,12 @@ int gpgpu_core_exec_kernel(GPGPUState *s)
         g_cond_wait(&scheduler->done_cond, &scheduler->lock);
     }
 
+    scheduler->parked = scheduler->result == GPGPU_EXEC_PAUSED;
+    if (scheduler->parked) {
+        int result = scheduler->result;
+        g_mutex_unlock(&scheduler->lock);
+        return result;
+    }
     s->perf.warp_batches++;
     s->perf.max_parallel_workers = MAX(s->perf.max_parallel_workers,
         (uint32_t)qatomic_read(&scheduler->max_running_workers));

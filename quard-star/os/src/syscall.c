@@ -3,33 +3,24 @@
 #include <rvos/address.h>
 #include <rvos/gpgpu.h>
 
-char * translated_byte_buffer(const char* data , size_t len)
-{
-    u64  user_satp = current_user_token();  
-    PageTable  pt ;
-    pt.root_ppn.value = MAKE_PAGETABLE(user_satp);
-
-    u64 start_va = (u64)data;
-    u64 end_va = start_va + len;
-    VirtPageNum vpn = floor_virts(virt_addr_from_size_t(start_va));
-    PageTableEntry* pte = find_pte(&pt , vpn);
-    
-    //拿到物理页地址
-    int mask = ~( (1 << 10) -1 );
-    u64 phyaddr = ( pte->bits & mask) << 2 ;
-    //拿到偏移地址
-    u64 page_offset = start_va & 0xFFF;
-    u64 data_d = phyaddr + page_offset;
-    return (char*) data_d;
-}
 void __sys_write(size_t fd, const char* data, size_t len)
 {
-
     if(fd == stdout || fd == stderr)
     {
+        char bytes[128];
+        size_t copied = 0;
 
-       char* str =  translated_byte_buffer(data,len);
-       printk("%s",str);
+        while (copied < len) {
+            size_t chunk = len - copied < sizeof(bytes)
+                         ? len - copied : sizeof(bytes);
+            if (copy_from_user(bytes, (u64)data + copied, chunk) != 0) {
+                return;
+            }
+            for (size_t index = 0; index < chunk; index++) {
+                sbi_console_putchar(bytes[index]);
+            }
+            copied += chunk;
+        }
     }
     else
     {
@@ -47,8 +38,10 @@ int __sys_read(size_t fd, char* data, size_t len)
         if (c == -1) {
             return -1;
         }
-        char* str = translated_byte_buffer(data , len);
-        str[0] = c;
+        u8 byte = c;
+        if (copy_to_user((u64)data, &byte, 1) != 0) {
+            return -1;
+        }
         return 1;
     }
     return -1;

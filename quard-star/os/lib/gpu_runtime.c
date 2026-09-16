@@ -80,6 +80,38 @@ int tgpuFree(TgpuContext context, TgpuMemory memory)
     };
     return call_gpu(TGPU_OP_MEMORY_FREE, &request, sizeof(request));
 }
+int tgpuManagedAlloc(TgpuContext context, TgpuMemory *memory,
+                     u64 *pointer, size_t size)
+{
+    TgpuManagedRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .size = size,
+    };
+    int status;
+
+    if (!memory || !pointer || !size) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_MANAGED_ALLOC, &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *memory = request.memory;
+        *pointer = request.device_ptr;
+    }
+    return status;
+}
+int tgpuManagedQuery(TgpuContext context, TgpuMemory memory,
+                     TgpuManagedRequest *query)
+{
+    if (!query || !memory) {
+        return TGPU_ERROR_INVALID;
+    }
+    memset(query, 0, sizeof(*query));
+    query->version = TGPU_UAPI_VERSION;
+    query->context = context;
+    query->memory = memory;
+    return call_gpu(TGPU_OP_MANAGED_QUERY, query, sizeof(*query));
+}
 int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
                size_t memory_offset, void *host, size_t size,
                TgpuMemcpyKind kind)

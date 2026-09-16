@@ -285,7 +285,7 @@ static int gpu_engine_recover(void)
                  GPGPU_CTRL_ENABLE);
     mmio_write32(control_base + GPGPU_REG_IRQ_ENABLE,
                  GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_DMA_DONE |
-                 GPGPU_IRQ_ERROR);
+                 GPGPU_IRQ_ERROR | GPGPU_IRQ_MANAGED_FAULT);
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, 0xffffffffu);
     if (gpu_ring_program() != 0) {
         return -1;
@@ -318,7 +318,7 @@ int gpu_init(void)
                  GPGPU_CTRL_ENABLE);
     mmio_write32(control_base + GPGPU_REG_IRQ_ENABLE,
                  GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_DMA_DONE |
-                 GPGPU_IRQ_ERROR);
+                 GPGPU_IRQ_ERROR | GPGPU_IRQ_MANAGED_FAULT);
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, 0xffffffffu);
     mmio_mb();
     return 0;
@@ -355,6 +355,31 @@ void gpu_handle_irq(void)
 {
     u32 status = mmio_read32(control_base + GPGPU_REG_IRQ_STATUS);
     int wait_result = 1;
+
+    if (status & GPGPU_IRQ_MANAGED_FAULT) {
+        u64 token = read_seqno(GPGPU_REG_MANAGED_FAULT_TOKEN_LO);
+        u64 dispatch = read_seqno(GPGPU_REG_MANAGED_FAULT_DISPATCH_LO);
+        u32 context = mmio_read32(
+            control_base + GPGPU_REG_MANAGED_FAULT_CONTEXT);
+        u32 va = mmio_read32(control_base + GPGPU_REG_MANAGED_FAULT_VA);
+        u32 access = mmio_read32(
+            control_base + GPGPU_REG_MANAGED_FAULT_ACCESS);
+        u32 generation = mmio_read32(
+            control_base + GPGPU_REG_MANAGED_FAULT_RESET_GENERATION);
+        int fault_status = gpu_umd_managed_fault_service(
+            context, va, access, generation, dispatch);
+
+        mmio_write32(control_base + GPGPU_REG_MANAGED_ACTION_TOKEN_LO,
+                     (u32)token);
+        mmio_write32(control_base + GPGPU_REG_MANAGED_ACTION_TOKEN_HI,
+                     (u32)(token >> 32));
+        mmio_release();
+        mmio_write32(control_base + GPGPU_REG_MANAGED_FAULT_ACTION,
+                     fault_status == 0
+                   ? GPGPU_MANAGED_ACTION_RESUME
+                   : GPGPU_MANAGED_ACTION_ABORT);
+        status &= ~GPGPU_IRQ_MANAGED_FAULT;
+    }
 
     if (status & GPGPU_IRQ_KERNEL_DONE) {
         u64 completed = read_seqno(GPGPU_REG_COMPLETED_SEQ_LO);

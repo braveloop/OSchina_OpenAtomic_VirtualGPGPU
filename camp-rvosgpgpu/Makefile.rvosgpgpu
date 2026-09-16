@@ -130,6 +130,8 @@ GPGPU_KMD_SUBTESTS := kmd-disabled-dispatch kmd-invalid-geometry \
                       kmd-fast-fusion kmd-perf-counters \
                       kmd-vm-context-tlb kmd-vm-range-invalidate \
                       kmd-warp-workers
+GPGPU_MANAGED_SUBTESTS := managed-replay managed-store-transaction \
+	managed-indirect-resume managed-reset-parked managed-abort
 GPGPU_SIMT_SUBTESTS := model-abi-properties zero-latency \
                        static-map-slot-reuse load-independent-issue \
                        min-pc-no-skip raw-scoreboard waw-scoreboard \
@@ -200,10 +202,25 @@ test-gpgpu-simt: build
 	done; \
 	echo "--- GPGPU SIMT property boundaries: 5/5 passed ---"
 
+.PHONY: test-gpgpu-managed
+test-gpgpu-managed: build
+	@passed=0; total=0; \
+	export QTEST_QEMU_BINARY=$(BUILD_DIR)/qemu-system-riscv64; \
+	for t in $(GPGPU_MANAGED_SUBTESTS); do \
+	    total=$$((total + 1)); \
+	    if $(BUILD_DIR)/tests/qtest/qos-test \
+	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/$$t \
+	        --tap -k 2>/dev/null | grep -q "^ok "; then \
+	        passed=$$((passed + 1)); \
+	    fi; \
+	done; \
+	test $$passed -eq $$total || exit 1; \
+	echo "--- GPGPU managed replay: $$passed/$$total tests passed ---"
+
 # ─── Run the complete RVOS GPGPU device suite ────────────────────────
 
 .PHONY: test
-test: test-gpgpu test-gpgpu-kmd test-gpgpu-simt
+test: test-gpgpu test-gpgpu-kmd test-gpgpu-simt test-gpgpu-managed
 	@echo "=== RVOS GPGPU device tests done ==="
 
 # ─── Clean ────────────────────────────────────────────────────────────

@@ -31,6 +31,12 @@ typedef struct GPGPUState GPGPUState;
 #define GPGPU_MAX_LOAD_COMPLETIONS 4
 #define GPGPU_WARP_ISSUE_BUDGET 100000
 
+typedef enum GPGPUExecResult {
+    GPGPU_EXEC_FAILED = -1,
+    GPGPU_EXEC_DONE = 0,
+    GPGPU_EXEC_PAUSED = 2,
+} GPGPUExecResult;
+
 /* 浮点 CSR 地址 */
 #define CSR_FFLAGS          0x001
 #define CSR_FRM             0x002
@@ -166,6 +172,7 @@ void gpgpu_core_init_warp(GPGPUWarp *warp, uint32_t pc,
  * 返回: 0 成功，-1 错误
  */
 int gpgpu_core_exec_kernel(GPGPUState *s);
+void gpgpu_core_abort_kernel(GPGPUState *s);
 
 void gpgpu_core_pool_init(GPGPUState *s);
 void gpgpu_core_pool_cleanup(GPGPUState *s);

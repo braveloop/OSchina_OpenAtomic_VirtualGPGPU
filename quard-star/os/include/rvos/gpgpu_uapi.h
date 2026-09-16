@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          10U
+#define TGPU_UAPI_VERSION          11U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -75,6 +75,8 @@ typedef enum {
     TGPU_OP_PRELOAD_IMPORT,
     TGPU_OP_GRAPH_INSTANTIATE,
     TGPU_OP_GRAPH_EXEC_DESTROY,
+    TGPU_OP_MANAGED_ALLOC,
+    TGPU_OP_MANAGED_QUERY,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -92,6 +94,10 @@ typedef enum {
 #define TGPU_CAP_EVENT_TIMING      (1U << 12)
 #define TGPU_CAP_GRAPH             (1U << 13)
 #define TGPU_CAP_PRELOAD_IMPORT    (1U << 14)
+#define TGPU_CAP_MANAGED_MEMORY    (1U << 15)
+#define TGPU_MANAGED_VA_START      0xc0000000ULL
+#define TGPU_MANAGED_VA_END        0xd0000000ULL
+#define TGPU_MANAGED_BLOCK_SIZE    (64U * 1024U)
 #define TGPU_STREAM_NON_BLOCKING   (1U << 0)
 #define TGPU_STREAM_FLAG_MASK      TGPU_STREAM_NON_BLOCKING
 #define TGPU_STREAM_PRIORITY_GREATEST (-1)
@@ -175,6 +181,25 @@ typedef struct {
     TgpuMemory memory;
     u32 reserved;
 } TgpuMemoryRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuMemory memory;
+    u32 flags;
+    u64 size;
+    u64 device_ptr;
+    u64 gpu_faults;
+    u64 cpu_faults;
+    u64 h2d_migrations;
+    u64 d2h_migrations;
+    u64 migration_failures;
+    u64 resumes;
+    u32 cpu_resident_blocks;
+    u32 gpu_resident_blocks;
+    u32 poisoned_blocks;
+    u32 residency_generation;
+} TgpuManagedRequest;
 
 typedef struct {
     u32 version;
@@ -434,6 +459,8 @@ _Static_assert(sizeof(TgpuDeviceSynchronizeRequest) == 24,
                "TgpuDeviceSynchronizeRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemoryRequest) == 32,
                "TgpuMemoryRequest UAPI size changed");
+_Static_assert(sizeof(TgpuManagedRequest) == 96,
+               "TgpuManagedRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpyRequest) == 40,
                "TgpuMemcpyRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpyAsyncRequest) == 56,
