@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          11U
+#define TGPU_UAPI_VERSION          12U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 

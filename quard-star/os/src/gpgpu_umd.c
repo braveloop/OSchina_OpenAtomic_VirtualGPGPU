@@ -525,8 +525,7 @@ static int vm_map_identity_page(TgpuKmdContext *context, u64 address,
     }
     entry = page | permissions | GPGPU_VM_PTE_VALID |
             GPGPU_VM_PTE_LEAF;
-    gpu_upload(context->l2_table[l1] + (u64)l2 * sizeof(entry),
-               &entry, sizeof(entry));
+    gpu_write_pte(context->l2_table[l1] + (u64)l2 * sizeof(entry), entry);
     if (gpu_vm_range_invalidate(context->context_id, page, 1) != 0) {
         return TGPU_ERROR_INVALID;
     }
@@ -2243,8 +2242,7 @@ static void managed_write_pte(TgpuKmdContext *context, u64 va, u64 entry)
     u32 l1 = (va >> 24) & 0xff;
     u32 l2 = (va >> 16) & 0xff;
 
-    gpu_upload(context->l2_table[l1] + (u64)l2 * sizeof(entry),
-               &entry, sizeof(entry));
+    gpu_write_pte(context->l2_table[l1] + (u64)l2 * sizeof(entry), entry);
 }
 
 static void managed_unmap_cpu_block(TgpuKmdContext *context, u64 va)
@@ -2569,13 +2567,23 @@ int gpu_umd_managed_fault_service(u32 context_id, u32 va, u32 access,
     vma = gpuva_lookup(&context->va_space, va);
     memory = vma ? get_memory(context, vma->memory) : NULL;
     block = managed_block_for_va(context, memory, va, &block_index);
-    if (!block || block->residency != TGPU_MANAGED_CPU_RESIDENT ||
+    if (!block ||
         !(vma->permissions & (access == GPGPU_VM_ACCESS_WRITE
                             ? TGPU_VM_WRITE : TGPU_VM_READ))) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_INVALID;
     }
     memory->managed_gpu_faults++;
+    if (block->residency == TGPU_MANAGED_GPU_RESIDENT) {
+        block->dirty |= access == GPGPU_VM_ACCESS_WRITE;
+        memory->managed_resumes++;
+        spin_unlock_irqrestore(&context->vm_lock, flags);
+        return TGPU_SUCCESS;
+    }
+    if (block->residency != TGPU_MANAGED_CPU_RESIDENT) {
+        spin_unlock_irqrestore(&context->vm_lock, flags);
+        return TGPU_ERROR_INVALID;
+    }
     memory_handle = vma->memory;
     block->residency = TGPU_MANAGED_MIGRATING_TO_GPU;
     block_va = memory->gpu_va +
@@ -2593,7 +2601,10 @@ int gpu_umd_managed_fault_service(u32 context_id, u32 va, u32 access,
     flags = spin_lock_irqsave(&context->vm_lock);
     memory = get_memory(context, memory_handle);
     block = managed_block_for_va(context, memory, va, &block_index);
-    if (status != TGPU_SUCCESS || !block ||
+    if (status != TGPU_SUCCESS ||
+        reset_generation != gpu_reset_generation() ||
+        !context->active || context->context_id != context_id ||
+        !context->managed_lease || !block ||
         block->residency != TGPU_MANAGED_MIGRATING_TO_GPU) {
         if (memory) {
             memory->managed_failures++;

@@ -132,7 +132,7 @@ until serial_text |
 done
 umd_deadline=$((SECONDS + 15))
 until serial_text |
-    grep -Eq '^GPU UMD PASS abi=11 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=12 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -aq '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1
@@ -145,7 +145,7 @@ until serial_text |
 done
 cuda_facade_deadline=$((SECONDS + 60))
 until serial_text |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=11 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=12 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
     if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1

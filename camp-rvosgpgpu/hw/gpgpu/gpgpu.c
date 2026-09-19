@@ -57,49 +57,35 @@ static void gpgpu_raise_error(GPGPUState *s, uint32_t bits)
     gpgpu_update_intx(s);
 }
 
-static int gpgpu_execute_current(GPGPUState *s)
+static int gpgpu_execute_current(GPGPUState *s, bool started)
 {
     bool is_fast = (s->kernel.shared_mem_size & GPGPU_FAST_KERNEL_MASK) ==
                    GPGPU_FAST_KERNEL_MAGIC;
-    int64_t started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
-    int result = gpgpu_fast_exec_kernel(s);
+    int64_t started_ns;
+    int result;
 
-    if (result == 0) {
-        result = gpgpu_core_exec_kernel(s);
-    } else if (result > 0) {
-        /* Fast helpers historically return one for success.  The ring and
-         * indirect cursor use the execution-state contract, whose completed
-         * value is zero; PAUSED is produced only by the RV32 scheduler. */
-        result = GPGPU_EXEC_DONE;
-    }
-    s->warp_scheduler.dispatch_host_ns +=
-        qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
-    if (result != GPGPU_EXEC_PAUSED) {
-        s->perf.commands++;
-        if (is_fast) {
-            s->perf.fast_commands++;
-        } else {
-            s->perf.rv32_commands++;
+    if (is_fast) {
+        if (started) {
+            return GPGPU_EXEC_FAILED;
         }
-        s->perf.exec_ns += s->warp_scheduler.dispatch_host_ns;
-        s->warp_scheduler.dispatch_host_ns = 0;
+        started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+        result = gpgpu_fast_exec_kernel(s);
+        result = result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
+        s->perf.commands++;
+        s->perf.fast_commands++;
+        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
+        return result;
+    }
+    result = started ? gpgpu_core_poll_kernel(s)
+                     : gpgpu_core_start_kernel(s);
+    if (result == GPGPU_EXEC_DONE || result == GPGPU_EXEC_FAILED) {
+        s->perf.commands++;
+        s->perf.rv32_commands++;
+        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) -
+                           s->warp_scheduler.dispatch_started_ns;
+        s->warp_scheduler.dispatch_started_ns = 0;
     }
     return result;
-}
-
-static void gpgpu_account_aborted_kernel(GPGPUState *s)
-{
-    bool is_fast = (s->kernel.shared_mem_size & GPGPU_FAST_KERNEL_MASK) ==
-                   GPGPU_FAST_KERNEL_MAGIC;
-
-    s->perf.commands++;
-    if (is_fast) {
-        s->perf.fast_commands++;
-    } else {
-        s->perf.rv32_commands++;
-    }
-    s->perf.exec_ns += s->warp_scheduler.dispatch_host_ns;
-    s->warp_scheduler.dispatch_host_ns = 0;
 }
 
 static bool gpgpu_ring_config_valid(GPGPUState *s)
@@ -201,7 +187,7 @@ static bool gpgpu_indirect_valid(const GPGPUCommand *command)
 
 static int gpgpu_execute_command(GPGPUState *s,
                                  const GPGPUCommand *command,
-                                 bool *used_dma)
+                                 bool *used_dma, bool started)
 {
     bool is_dma = command->opcode == GPGPU_CMD_DMA ||
                   command->opcode == GPGPU_CMD_DMA_2D;
@@ -222,7 +208,7 @@ static int gpgpu_execute_command(GPGPUState *s,
         if (!gpgpu_dispatch_validate(s)) {
             return -2;
         }
-        return gpgpu_execute_current(s);
+        return gpgpu_execute_current(s, started);
     }
     if (command->opcode == GPGPU_CMD_DMA) {
         int result = gpgpu_dma_transfer(
@@ -257,23 +243,33 @@ static uint32_t gpgpu_command_fault_bits(const GPGPUCommand *command,
          ? GPGPU_ERR_DMA_FAULT : GPGPU_ERR_KERNEL_FAULT;
 }
 
-static void gpgpu_publish_managed_fault(GPGPUState *s)
+static bool gpgpu_publish_managed_fault(GPGPUState *s)
 {
-    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
     GPGPUManagedFault *fault = &s->managed_fault;
+    uint16_t group;
+    uint32_t context;
+    uint32_t va;
+    uint32_t access;
+
+    if (fault->valid ||
+        !gpgpu_core_next_fault(s, &group, &context, &va, &access)) {
+        return false;
+    }
 
     fault->valid = true;
     fault->token = ++s->next_fault_token;
     if (!fault->token) {
         fault->token = ++s->next_fault_token;
     }
-    fault->context_id = scheduler->fault_context;
-    fault->va = scheduler->fault_addr;
-    fault->access = scheduler->fault_access;
+    fault->context_id = context;
+    fault->va = va;
+    fault->access = access;
     fault->reset_generation = s->reset_generation;
     fault->dispatch_id = s->continuation.outer.seqno;
+    fault->group = group;
     s->irq_status |= GPGPU_IRQ_MANAGED_FAULT;
     gpgpu_update_intx(s);
+    return true;
 }
 
 static bool gpgpu_ring_process_one(GPGPUState *s)
@@ -290,9 +286,6 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
         return false;
     }
     if (continuation->active) {
-        if (s->managed_fault.valid) {
-            return false;
-        }
         command = continuation->outer;
     } else {
         offset = s->ring.base +
@@ -354,34 +347,52 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     indirect = continuation->indirect;
     used_dma = continuation->used_dma;
     if (continuation->abort) {
-        gpgpu_account_aborted_kernel(s);
-        result = GPGPU_EXEC_FAILED;
+        result = gpgpu_execute_current(s, continuation->rv32_started);
+        if (result == GPGPU_EXEC_RUNNING || result == GPGPU_EXEC_WAITING) {
+            return false;
+        }
         fault_bits = GPGPU_ERR_PAGE_FAULT | GPGPU_ERR_KERNEL_FAULT;
     } else if (result == 0 && indirect) {
         while (continuation->ib_cursor < continuation->ib_count) {
             GPGPUCommand *embedded =
                 &s->ib_commands[continuation->ib_cursor];
 
-            result = gpgpu_execute_command(s, embedded, &used_dma);
+            result = gpgpu_execute_command(s, embedded, &used_dma,
+                                           continuation->rv32_started);
             if (result == GPGPU_EXEC_DONE) {
+                continuation->rv32_started = false;
                 continuation->ib_cursor++;
                 continue;
+            }
+            if (result == GPGPU_EXEC_RUNNING ||
+                result == GPGPU_EXEC_WAITING) {
+                continuation->rv32_started = true;
             }
             fault_bits = gpgpu_command_fault_bits(embedded, used_dma, result);
             break;
         }
     } else {
-        result = gpgpu_execute_command(s, &command, &used_dma);
+        result = gpgpu_execute_command(s, &command, &used_dma,
+                                       continuation->rv32_started);
+        if (result == GPGPU_EXEC_RUNNING || result == GPGPU_EXEC_WAITING) {
+            continuation->rv32_started = true;
+        }
         fault_bits = gpgpu_command_fault_bits(&command, used_dma, result);
     }
     continuation->used_dma = used_dma;
-    if (result == GPGPU_EXEC_PAUSED) {
+    if (result == GPGPU_EXEC_WAITING) {
         gpgpu_publish_managed_fault(s);
+        return false;
+    }
+    if (result == GPGPU_EXEC_RUNNING) {
         return false;
     }
     s->ring.head++;
     if (result < 0) {
         s->ring.fault_seq = command.seqno;
+        s->managed_fault.valid = false;
+        s->managed_fault.action_token = 0;
+        s->irq_status &= ~GPGPU_IRQ_MANAGED_FAULT;
         memset(continuation, 0, sizeof(*continuation));
         s->global_status &= ~GPGPU_STATUS_BUSY;
         s->global_status |= GPGPU_STATUS_READY;
@@ -438,6 +449,21 @@ static void gpgpu_ring_async_tick(void *opaque)
 {
     GPGPUState *s = opaque;
 
+    if (s->direct_dispatch_active) {
+        int result = gpgpu_execute_current(s, true);
+
+        if (result == GPGPU_EXEC_RUNNING || result == GPGPU_EXEC_WAITING) {
+            return;
+        }
+        s->direct_dispatch_active = false;
+        s->kernel_failed = result < 0;
+        if (result < 0) {
+            gpgpu_raise_error(s, GPGPU_ERR_KERNEL_FAULT);
+        }
+        gpgpu_kernel_complete(s);
+        return;
+    }
+
     /* A resumed/aborted managed continuation is always deferred out of the
      * mailbox MMIO callback, including when its original ring was synchronous.
      * Only fetching a new item through this path requires ASYNC mode. */
@@ -474,14 +500,18 @@ static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
         uint32_t bytes = MIN(size - done, chunk_size);
 
         if (from_vram) {
+            gpgpu_vm_access_lock_all(s);
             memcpy(buffer, s->vram_ptr + vram_offset + done, bytes);
+            gpgpu_vm_access_unlock_all(s);
             tx_result = pci_dma_write(PCI_DEVICE(s), guest_addr + done,
                                       buffer, bytes);
         } else {
             tx_result = pci_dma_read(PCI_DEVICE(s), guest_addr + done,
                                      buffer, bytes);
             if (tx_result == MEMTX_OK) {
+                gpgpu_vm_access_lock_all(s);
                 memcpy(s->vram_ptr + vram_offset + done, buffer, bytes);
+                gpgpu_vm_access_unlock_all(s);
             }
         }
         if (tx_result != MEMTX_OK) {
@@ -763,9 +793,16 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
         READ64(GPGPU_REG_PENDING_LOADS_PEAK_LO,
                GPGPU_REG_PENDING_LOADS_PEAK_HI,
                s->perf.pending_loads_peak);
+        case GPGPU_REG_WAITING_WARPS:
+            return gpgpu_core_waiting_warps(s);
+        case GPGPU_REG_PENDING_FAULT_GROUPS:
+            return gpgpu_core_pending_fault_groups(s);
+        READ64(GPGPU_REG_FAULT_WAIT_WARP_CYCLES_LO,
+               GPGPU_REG_FAULT_WAIT_WARP_CYCLES_HI,
+               s->perf.fault_wait_warp_cycles);
         case GPGPU_REG_MANAGED_FAULT_STATUS:
             return s->managed_fault.valid
-                 ? GPGPU_MANAGED_FAULT_VALID | GPGPU_MANAGED_FAULT_PAUSED : 0;
+                 ? GPGPU_MANAGED_FAULT_VALID | GPGPU_MANAGED_FAULT_WAITING : 0;
         READ64(GPGPU_REG_MANAGED_FAULT_TOKEN_LO,
                GPGPU_REG_MANAGED_FAULT_TOKEN_HI, s->managed_fault.token);
         case GPGPU_REG_MANAGED_FAULT_RECORD_SELECT:
@@ -1013,17 +1050,20 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             if (!s->managed_fault.valid ||
                 s->managed_fault.action_token != s->managed_fault.token ||
                 s->managed_fault.reset_generation != s->reset_generation ||
-                !s->continuation.active || !s->warp_scheduler.parked) {
+                !s->continuation.active) {
                 break;
             }
             if (val == GPGPU_MANAGED_ACTION_RESUME) {
+                if (!gpgpu_core_resolve_fault(s, s->managed_fault.group)) {
+                    break;
+                }
                 s->managed_fault.valid = false;
                 s->managed_fault.action_token = 0;
                 s->irq_status &= ~GPGPU_IRQ_MANAGED_FAULT;
                 gpgpu_update_intx(s);
                 gpgpu_ring_async_schedule(s);
             } else if (val == GPGPU_MANAGED_ACTION_ABORT) {
-                gpgpu_core_abort_kernel(s);
+                gpgpu_core_cancel_kernel(s);
                 s->continuation.abort = true;
                 s->managed_fault.valid = false;
                 s->managed_fault.action_token = 0;
@@ -1099,13 +1139,18 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             s->irq_status &= ~GPGPU_IRQ_KERNEL_DONE;
             s->kernel.context_id = 0;
             gpgpu_update_intx(s);
-            int exec_result = gpgpu_execute_current(s);
+            int exec_result = gpgpu_execute_current(s, false);
             s->kernel_failed = exec_result < 0;
             if (exec_result < 0) {
                 gpgpu_raise_error(s, GPGPU_ERR_KERNEL_FAULT);
             }
-            /* Both interpreters execute synchronously in this device model. */
-            gpgpu_kernel_complete(s);
+            if (exec_result == GPGPU_EXEC_RUNNING ||
+                exec_result == GPGPU_EXEC_WAITING) {
+                s->direct_dispatch_active = true;
+                gpgpu_ring_async_schedule(s);
+            } else {
+                gpgpu_kernel_complete(s);
+            }
             break;
         
         case GPGPU_REG_ERROR_STATUS:
@@ -1142,7 +1187,9 @@ static uint64_t gpgpu_vram_read(void *opaque, hwaddr addr, unsigned size)
         gpgpu_raise_error(s, GPGPU_ERR_VRAM_FAULT);
         return 0;
     }
+    gpgpu_vm_access_lock_all(s);
     memcpy(&val, s->vram_ptr + addr, size);
+    gpgpu_vm_access_unlock_all(s);
     
     
     return val;
@@ -1156,7 +1203,9 @@ static void gpgpu_vram_write(void *opaque, hwaddr addr, uint64_t val,
         gpgpu_raise_error(s, GPGPU_ERR_VRAM_FAULT);
         return;
     }
-    memcpy(s->vram_ptr + addr, &val,size);
+    gpgpu_vm_access_lock_all(s);
+    memcpy(s->vram_ptr + addr, &val, size);
+    gpgpu_vm_access_unlock_all(s);
 
 }
 
@@ -1436,9 +1485,9 @@ static void gpgpu_exit(PCIDevice *pdev)
 {
     GPGPUState *s = GPGPU(pdev);
 
+    gpgpu_core_pool_cleanup(s);
     timer_free(s->ring_timer);
     qemu_bh_delete(s->ring_bh);
-    gpgpu_core_pool_cleanup(s);
     gpgpu_fast_cleanup(s);
     gpgpu_vram_free(s);
     msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
@@ -1474,6 +1523,7 @@ static void gpgpu_reset(DeviceState *dev)
     s->vm_invalidate_pages = 0;
     s->tlb_clock = 0;
     s->kernel_failed = false;
+    s->direct_dispatch_active = false;
     s->reset_generation++;
     timer_del(s->ring_timer);
     qemu_bh_cancel(s->ring_bh);

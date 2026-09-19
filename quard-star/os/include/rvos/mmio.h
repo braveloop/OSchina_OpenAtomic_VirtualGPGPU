@@ -13,6 +13,11 @@ static inline void mmio_write32(u64 address, u32 value)
     *(volatile u32 *)address = value;
 }
 
+static inline void mmio_write64(u64 address, u64 value)
+{
+    *(volatile u64 *)address = value;
+}
+
 static inline void mmio_mb(void)
 {
     asm volatile("fence iorw, iorw" ::: "memory");

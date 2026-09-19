@@ -315,6 +315,7 @@ typedef struct GPGPUPerfState {
     uint64_t warp_switches;
     uint64_t resident_warps_peak;
     uint64_t pending_loads_peak;
+    uint64_t fault_wait_warp_cycles;
     GPGPUFastOpPerf fast_ops[GPGPU_FAST_OP_COUNT];
     uint64_t fast_mapping_hits;
     uint64_t fast_mapping_misses;
@@ -364,12 +365,29 @@ typedef struct GPGPUWarpWorker {
     uint64_t warp_switches;
     uint64_t resident_warps_peak;
     uint64_t pending_loads_peak;
+    uint64_t fault_wait_warp_cycles;
+    GMutex vm_access_lock;
 } GPGPUWarpWorker;
+
+#define GPGPU_MAX_FAULT_GROUPS \
+    (GPGPU_WARP_POOL_SIZE * GPGPU_MAX_RESIDENT_WARPS)
+
+typedef struct GPGPUFaultGroup {
+    bool active;
+    bool published;
+    uint64_t sequence;
+    uint64_t dispatch_epoch;
+    uint32_t context_id;
+    uint32_t page_va;
+    uint32_t access;
+    uint32_t slot_masks[GPGPU_WARP_POOL_SIZE];
+} GPGPUFaultGroup;
 
 typedef struct GPGPUWarpScheduler {
     GMutex lock;
     GCond start_cond;
     GCond done_cond;
+    GCond work_cond;
     bool initialized;
     bool stopping;
     bool active;
@@ -381,17 +399,20 @@ typedef struct GPGPUWarpScheduler {
     uint32_t block_threads;
     uint32_t dispatch_reset_generation;
     int cancelled;
-    int park_requested;
     int result;
     int running_workers;
     int max_running_workers;
-    bool fault_valid;
-    uint32_t fault_addr;
-    uint32_t fault_context;
-    uint32_t fault_access;
     uint32_t error_bits;
-    bool parked;
-    uint64_t dispatch_host_ns;
+    bool fatal_valid;
+    uint32_t fatal_addr;
+    uint32_t fatal_context;
+    uint32_t fatal_access;
+    bool accounted;
+    uint64_t dispatch_started_ns;
+    uint64_t next_fault_sequence;
+    uint32_t waiting_warps;
+    uint32_t pending_fault_groups;
+    GPGPUFaultGroup fault_groups[GPGPU_MAX_FAULT_GROUPS];
     GPGPUKernelParams dispatch;
     GPGPUWarpWorker workers[GPGPU_WARP_POOL_SIZE];
 } GPGPUWarpScheduler;
@@ -405,6 +426,7 @@ typedef struct GPGPUManagedFault {
     uint32_t reset_generation;
     uint64_t dispatch_id;
     uint64_t action_token;
+    uint16_t group;
 } GPGPUManagedFault;
 
 typedef struct GPGPURingContinuation {
@@ -414,6 +436,7 @@ typedef struct GPGPURingContinuation {
     bool used_dma;
     uint32_t ib_count;
     uint32_t ib_cursor;
+    bool rv32_started;
     GPGPUCommand outer;
 } GPGPURingContinuation;
 
@@ -508,6 +531,7 @@ struct GPGPUState {
 
     /*-- 内核执行状态 (用于模拟) --*/
     bool kernel_failed;
+    bool direct_dispatch_active;
 
     /*-- RVOS command ring (VRAM descriptors + BAR4 doorbell) --*/
     GPGPURingState ring;
@@ -563,6 +587,8 @@ void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id);
 void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
                                uint32_t va_start, uint32_t page_count);
+void gpgpu_vm_access_lock_all(GPGPUState *s);
+void gpgpu_vm_access_unlock_all(GPGPUState *s);
 void gpgpu_vm_worker_enter(GPGPUWarpWorker *worker);
 void gpgpu_vm_worker_leave(void);
 GPGPUWarpWorker *gpgpu_vm_current_worker(GPGPUState *s);

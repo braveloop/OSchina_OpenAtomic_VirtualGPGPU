@@ -28,6 +28,7 @@ int gpu_umd_managed_cpu_fault(u64 va, bool write);
 int gpu_umd_init(void);
 void gpuva_selftest(void);
 void gpu_upload(u64 offset, const void *source, size_t size);
+void gpu_write_pte(u64 offset, u64 entry);
 void gpu_download(void *destination, u64 offset, size_t size);
 int gpu_launch(u64 kernel_offset, u64 args_offset,
                const u32 grid[3], const u32 block[3], u32 shared_memory);

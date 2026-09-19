@@ -34,8 +34,14 @@ typedef struct GPGPUState GPGPUState;
 typedef enum GPGPUExecResult {
     GPGPU_EXEC_FAILED = -1,
     GPGPU_EXEC_DONE = 0,
-    GPGPU_EXEC_PAUSED = 2,
+    GPGPU_EXEC_RUNNING = 1,
+    GPGPU_EXEC_WAITING = 2,
 } GPGPUExecResult;
+
+typedef enum GPGPUWarpSlotRunState {
+    GPGPU_WARP_SLOT_RUNNABLE,
+    GPGPU_WARP_SLOT_WAITING_FAULT,
+} GPGPUWarpSlotRunState;
 
 /* 浮点 CSR 地址 */
 #define CSR_FFLAGS          0x001
@@ -120,6 +126,8 @@ typedef struct GPGPUWarpSlot {
     uint32_t linear_warp;
     uint64_t slot_generation;
     uint64_t issued;
+    uint16_t fault_group;
+    int run_state;
     bool occupied;
 } GPGPUWarpSlot;
 
@@ -165,14 +173,19 @@ void gpgpu_core_init_warp(GPGPUWarp *warp, uint32_t pc,
                           uint32_t warp_id, uint32_t block_id_linear);
 
 /**
- * gpgpu_core_exec_kernel - 执行完整的 kernel
- * @s: GPGPU 设备状态
- *
- * 根据 s->kernel 中配置的 grid/block 维度执行内核。
- * 返回: 0 成功，-1 错误
+ * RV32 dispatches have one asynchronous lifecycle.  start publishes work to
+ * the persistent workers, poll observes it without executing guest code on the
+ * device thread, and cancel wakes every worker before reset or device exit.
  */
-int gpgpu_core_exec_kernel(GPGPUState *s);
-void gpgpu_core_abort_kernel(GPGPUState *s);
+int gpgpu_core_start_kernel(GPGPUState *s);
+int gpgpu_core_poll_kernel(GPGPUState *s);
+void gpgpu_core_cancel_kernel(GPGPUState *s);
+bool gpgpu_core_next_fault(GPGPUState *s, uint16_t *group,
+                           uint32_t *context, uint32_t *va,
+                           uint32_t *access);
+bool gpgpu_core_resolve_fault(GPGPUState *s, uint16_t group);
+uint32_t gpgpu_core_waiting_warps(GPGPUState *s);
+uint32_t gpgpu_core_pending_fault_groups(GPGPUState *s);
 
 void gpgpu_core_pool_init(GPGPUState *s);
 void gpgpu_core_pool_cleanup(GPGPUState *s);

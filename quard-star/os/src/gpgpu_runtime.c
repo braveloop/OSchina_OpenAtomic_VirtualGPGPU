@@ -468,6 +468,16 @@ void gpu_upload(u64 offset, const void *source, size_t size)
     mmio_mb();
 }
 
+void gpu_write_pte(u64 offset, u64 entry)
+{
+    check_window(offset, sizeof(entry));
+    if (offset & (sizeof(entry) - 1)) {
+        panic("GPU PTE is not naturally aligned");
+    }
+    mmio_write64(vram_base + offset, entry);
+    mmio_mb();
+}
+
 void gpu_download(void *destination, u64 offset, size_t size)
 {
     u8 *bytes = destination;

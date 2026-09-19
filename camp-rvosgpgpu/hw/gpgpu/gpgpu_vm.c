@@ -92,6 +92,33 @@ GPGPUWarpWorker *gpgpu_vm_current_worker(GPGPUState *s)
     return worker && worker->device == s ? worker : NULL;
 }
 
+/* Page-table publication, TLB invalidation, and VRAM migration take these
+ * locks in fixed worker-id order.  No caller may hold scheduler->lock or carry
+ * them across pci_dma_*: worker issue never nests the metadata lock either. */
+void gpgpu_vm_access_lock_all(GPGPUState *s)
+{
+    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
+
+    if (!scheduler->initialized) {
+        return;
+    }
+    for (unsigned i = 0; i < GPGPU_WARP_POOL_SIZE; i++) {
+        g_mutex_lock(&scheduler->workers[i].vm_access_lock);
+    }
+}
+
+void gpgpu_vm_access_unlock_all(GPGPUState *s)
+{
+    GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
+
+    if (!scheduler->initialized) {
+        return;
+    }
+    for (unsigned i = GPGPU_WARP_POOL_SIZE; i-- > 0;) {
+        g_mutex_unlock(&scheduler->workers[i].vm_access_lock);
+    }
+}
+
 static void vm_fault(GPGPUState *s, uint32_t address, uint32_t access)
 {
     GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
@@ -122,9 +149,7 @@ void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id)
 {
     GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
 
-    if (scheduler->initialized) {
-        g_mutex_lock(&scheduler->lock);
-    }
+    gpgpu_vm_access_lock_all(s);
     for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
         if (s->tlb[i].valid && s->tlb[i].context_id == context_id) {
             s->tlb[i].valid = false;
@@ -140,8 +165,8 @@ void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id)
                 }
             }
         }
-        g_mutex_unlock(&scheduler->lock);
     }
+    gpgpu_vm_access_unlock_all(s);
     gpgpu_fast_mapping_invalidate_context(s, context_id);
     s->perf.tlb_context_invalidates++;
 }
@@ -153,9 +178,7 @@ void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
     uint32_t last_vpn = first_vpn + page_count;
     GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
 
-    if (scheduler->initialized) {
-        g_mutex_lock(&scheduler->lock);
-    }
+    gpgpu_vm_access_lock_all(s);
 
     for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
         GPGPUTLBEntry *entry = &s->tlb[i];
@@ -176,8 +199,8 @@ void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
                 }
             }
         }
-        g_mutex_unlock(&scheduler->lock);
     }
+    gpgpu_vm_access_unlock_all(s);
     gpgpu_fast_mapping_invalidate_range(s, context_id, va_start,
                                         page_count);
     s->perf.tlb_range_invalidates++;

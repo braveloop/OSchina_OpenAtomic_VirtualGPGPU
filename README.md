@@ -110,7 +110,7 @@ ROM Loader → OpenSBI → RVOS ELF Loader → U-mode tgpuqwen
 
 **GPUVM 是异构地址空间。** CPU 访问用户 VA 或 MMIO VA，GPU 访问 GPUVA。GPUVA 不是 CPU 指针，而是由 KMD 建立的设备虚拟地址；QEMU 设备执行命令时用 context id 选择页表，再把 GPUVA 翻译成 BAR2 VRAM offset。
 
-**Managed v1 是可恢复的软件一致性路径。** `tgpuMallocManaged` 在 `0xc0000000..0xd0000000` 为 CPU Sv39 与 GPUVM 保留同数值 VA，按 64 KiB 块在 RAM/VRAM 间排他迁移。提交先撤 CPU PTE 建立 GPU lease；首次 GPU 访问发布 fault token 并原位暂停 Warp，KMD 按“撤旧映射→失效→DMA→发布新映射”迁入后恢复同一指令；CPU 普通解引用再由 Sv39 fault 路径迁回并重试。它不是共享硬件页表、不是 cache-line 硬件一致性，也不支持 oversubscription、Host Fast 直访或多 GPU。
+**Managed v1 是可恢复的软件一致性路径。** `tgpuMallocManaged` 在 `0xc0000000..0xd0000000` 为 CPU Sv39 与 GPUVM 保留同数值 VA，按 64 KiB 块在 RAM/VRAM 间排他迁移。提交先撤 CPU PTE 建立 GPU lease；首次 GPU 访问只让 faulting resident Warp Slot 进入 WAITING，同 Worker 与其他 Worker 的 Runnable Slot 继续执行。KMD 按“撤旧映射→失效→DMA→发布新映射”迁入并用匹配 token 恢复关联 fault group，原 Warp 从同一指令继续；CPU 普通解引用再由 Sv39 fault 路径迁回并重试。它不是共享硬件页表、不是 cache-line 硬件一致性，也不支持 oversubscription、Host Fast 直访或多 GPU。
 
 **Graph 是降低提交开销的执行对象。** 普通 Stream 仍是 FIFO 工作队列；Graph 把重复出现的 Qwen token decode DAG 固化成 KMD 常驻 IB。当前 Token Graph 由 221 个逻辑节点编译为 4 个 resident IB，对外只需要一次 Doorbell、一次完成 Fence 和一次 IRQ。
 
@@ -178,11 +178,11 @@ tgpuFree(x_device);
 | 基础设备 QTest | `17/17` |
 | KMD/ABI QTest | `11/11` |
 | 软件驻留 Warp / Scoreboard QTest | `21/21` |
-| Managed pause/resume QTest | `5/5` |
+| Managed per-Warp wait/resume QTest | `11/11` |
 | GPUVA 随机状态机 | `100,000` 次 |
 | VM_BIND 整机门禁 | `5/5` 批 |
 | context 销毁 | `VMA=0、BO=0、PT page=0` |
-| CUDA 风格门面 | `UAPI 10`，覆盖 Stream/Event/Graph/Host pin/2D async |
+| CUDA 风格门面 | `UAPI 12`，覆盖 Stream/Event/Graph/Host pin/2D async/Managed v1 |
 | Graph 提交微基准 | `31.634x` 历史整机样本 |
 | Worker 配置 | `8 Fast + 8 Warp Worker`；每个 Warp Worker 默认 8 resident slots，load latency 32 model cycles |
 | Token Graph | `221节点 → 4个常驻IB → 1次Doorbell/Fence/IRQ` |
@@ -190,7 +190,7 @@ tgpuFree(x_device);
 | 权重流量归因 | MLP `63.52%`、LM Head `27.56%`、QKV+O `8.92%` |
 | 用户态完整推理 | 24层 Qwen、U-mode ELF、只读 imported BO、GPU fault=0 |
 
-最近一次完整 U-mode GraphExec/IB 高水位样本：短回归 decode `9.004 tokens/s`，42-token Challenge decode `10.672 tokens/s`。该数字来自固定8/8 Worker、只读文件 backing、Fast GPUVA 缓存、K=128 微内核和正确 BH/IRQ/WFI 链路；不要与旧内核自测、物理 offset 快路径或异常诊断样本混写。
+最近一次完整 U-mode GraphExec/IB 样本：短回归 TTFT `1039 ms`、decode `19.275 tokens/s`；42-token Challenge TTFT `1510 ms`、decode `18.844 tokens/s`；12节点提交微基准 `27.776x`。该数字来自固定8/8 Worker、只读文件 backing、Fast GPUVA 缓存、K=128 微内核和正确 BH/IRQ/WFI 链路；不要与旧内核自测、物理 offset 快路径或异常诊断样本混写。
 
 预期尾标记：
 

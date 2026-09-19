@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           11U
+#define GPGPU_ABI_VERSION           12U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -157,7 +157,7 @@
 /* Software-resident SIMT scheduling model.  Time-valued counters below are
  * model cycles, never host nanoseconds.  The configuration registers are
  * read-only device properties; the counter bank follows PERF_CTRL semantics. */
-#define GPGPU_SIMT_MODEL_VERSION                    1U
+#define GPGPU_SIMT_MODEL_VERSION                    2U
 #define GPGPU_REG_SIMT_MODEL_VERSION                0x0800
 #define GPGPU_REG_RESIDENT_WARPS_PER_SM             0x0804
 #define GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES         0x0808
@@ -179,10 +179,14 @@
 #define GPGPU_REG_RESIDENT_WARPS_PEAK_HI             0x084c
 #define GPGPU_REG_PENDING_LOADS_PEAK_LO              0x0850
 #define GPGPU_REG_PENDING_LOADS_PEAK_HI              0x0854
+#define GPGPU_REG_WAITING_WARPS                      0x0858
+#define GPGPU_REG_PENDING_FAULT_GROUPS                0x085c
+#define GPGPU_REG_FAULT_WAIT_WARP_CYCLES_LO           0x0860
+#define GPGPU_REG_FAULT_WAIT_WARP_CYCLES_HI           0x0864
 
-/* Replayable managed-memory fault mailbox.  A fault parks the current RV32
- * dispatch at an instruction boundary; software services the selected record
- * and resumes the exact resident contexts with the matching token. */
+/* Replayable managed-memory fault mailbox.  A fault waits only the affected
+ * resident Warp; software services one coalesced group and resumes its exact
+ * Slot set with the matching token. */
 #define GPGPU_REG_MANAGED_FAULT_STATUS                0x0900
 #define GPGPU_REG_MANAGED_FAULT_TOKEN_LO              0x0904
 #define GPGPU_REG_MANAGED_FAULT_TOKEN_HI              0x0908
@@ -234,7 +238,7 @@
 #define GPGPU_IRQ_MANAGED_FAULT     (1U << 3)
 
 #define GPGPU_MANAGED_FAULT_VALID   (1U << 0)
-#define GPGPU_MANAGED_FAULT_PAUSED  (1U << 1)
+#define GPGPU_MANAGED_FAULT_WAITING (1U << 1)
 #define GPGPU_MANAGED_ACTION_RESUME 1U
 #define GPGPU_MANAGED_ACTION_ABORT  2U
 

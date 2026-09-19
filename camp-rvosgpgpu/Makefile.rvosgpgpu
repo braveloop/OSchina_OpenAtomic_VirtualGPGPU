@@ -131,7 +131,9 @@ GPGPU_KMD_SUBTESTS := kmd-disabled-dispatch kmd-invalid-geometry \
                       kmd-vm-context-tlb kmd-vm-range-invalidate \
                       kmd-warp-workers
 GPGPU_MANAGED_SUBTESTS := managed-replay managed-store-transaction \
-	managed-indirect-resume managed-reset-parked managed-abort
+		managed-indirect-resume managed-reset-waiting managed-abort \
+		managed-warp-progress managed-fault-coalesce managed-fault-serial \
+		managed-access-groups managed-waiting-fatal managed-divergence
 GPGPU_SIMT_SUBTESTS := model-abi-properties zero-latency \
                        static-map-slot-reuse load-independent-issue \
                        min-pc-no-skip raw-scoreboard waw-scoreboard \
