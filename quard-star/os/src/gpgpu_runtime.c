@@ -68,6 +68,12 @@ static u64 system_l2[GPGPU_VM_TABLE_ENTRIES]
 static RvosSpinLock vm_mmio_lock = RVOS_SPINLOCK_INITIALIZER;
 static RvosSpinLock ring_submit_lock = RVOS_SPINLOCK_INITIALIZER;
 
+static void mmio_write_pair(u64 low_register, u64 value)
+{
+    mmio_write32(control_base + low_register, (u32)value);
+    mmio_write32(control_base + low_register + 4, (u32)(value >> 32));
+}
+
 int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
                            bool enable)
 {
@@ -80,8 +86,7 @@ int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
     }
     flags = spin_lock_irqsave(&vm_mmio_lock);
     mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
-    mmio_write32(control_base + GPGPU_REG_VM_ROOT_LO, (u32)root);
-    mmio_write32(control_base + GPGPU_REG_VM_ROOT_HI, (u32)(root >> 32));
+    mmio_write_pair(GPGPU_REG_VM_ROOT_LO, root);
     mmio_write32(control_base + GPGPU_REG_VM_GENERATION, generation);
     mmio_write32(control_base + GPGPU_REG_VM_CONTROL,
                  enable ? GPGPU_VM_CONTROL_ENABLE : 0);
@@ -90,21 +95,6 @@ int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
     mmio_mb();
     spin_unlock_irqrestore(&vm_mmio_lock, flags);
     return 0;
-}
-
-void gpu_vm_context_invalidate(u32 context_id)
-{
-    reg_t flags;
-
-    if (context_id >= GPGPU_VM_MAX_CONTEXTS) {
-        return;
-    }
-    flags = spin_lock_irqsave(&vm_mmio_lock);
-    mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
-    mmio_write32(control_base + GPGPU_REG_VM_INVALIDATE,
-                 GPGPU_VM_INVALIDATE_CONTEXT);
-    mmio_mb();
-    spin_unlock_irqrestore(&vm_mmio_lock, flags);
 }
 
 int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count)
@@ -212,9 +202,7 @@ static int gpu_ring_program(void)
         return -1;
     }
     ring_tail = 0;
-    mmio_write32(control_base + GPGPU_REG_RING_BASE_LO, (u32)ring_offset);
-    mmio_write32(control_base + GPGPU_REG_RING_BASE_HI,
-                 (u32)(ring_offset >> 32));
+    mmio_write_pair(GPGPU_REG_RING_BASE_LO, ring_offset);
     mmio_write32(control_base + GPGPU_REG_RING_SIZE, GPU_RING_ENTRIES);
     mmio_write32(control_base + GPGPU_REG_RING_CTRL,
                  GPGPU_RING_ENABLE |
@@ -369,10 +357,7 @@ void gpu_handle_irq(void)
         int fault_status = gpu_umd_managed_fault_service(
             context, va, access, generation, dispatch);
 
-        mmio_write32(control_base + GPGPU_REG_MANAGED_ACTION_TOKEN_LO,
-                     (u32)token);
-        mmio_write32(control_base + GPGPU_REG_MANAGED_ACTION_TOKEN_HI,
-                     (u32)(token >> 32));
+        mmio_write_pair(GPGPU_REG_MANAGED_ACTION_TOKEN_LO, token);
         mmio_release();
         mmio_write32(control_base + GPGPU_REG_MANAGED_FAULT_ACTION,
                      fault_status == 0
@@ -645,27 +630,6 @@ int gpu_submit_indirect(u64 ib_guest_pa, u32 command_count,
     return gpu_submit_batch(&command, 1, fence);
 }
 
-int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
-                   bool from_vram, u32 context_id, GpuFence *fence)
-{
-    GPGPUCommand command;
-
-    if (context_id >= GPGPU_VM_MAX_CONTEXTS || !fence) {
-        return -1;
-    }
-    memset(&command, 0, sizeof(command));
-    command.version = GPGPU_CMD_VERSION;
-    command.opcode = GPGPU_CMD_DMA;
-    command.kernel_addr = guest_pa;
-    command.kernel_args = vram_offset;
-    command.grid_dim[0] = length;
-    command.flags = GPGPU_CMD_FLAG_VM | context_id;
-    if (from_vram) {
-        command.flags |= GPGPU_CMD_FLAG_DMA_FROM_VRAM;
-    }
-    return gpu_submit_batch(&command, 1, fence);
-}
-
 int gpu_launch(u64 kernel_offset, u64 args_offset,
                const u32 grid[3], const u32 block[3], u32 shared_memory)
 {
@@ -690,42 +654,21 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
         return -2;
     }
 
-    if (gpu_ring_init() == 0) {
-        command.version = GPGPU_CMD_VERSION;
-        command.opcode = GPGPU_CMD_DISPATCH;
-        command.seqno = 0;
-        command.kernel_addr = kernel_offset;
-        command.kernel_args = args_offset;
-        for (int index = 0; index < 3; index++) {
-            command.grid_dim[index] = grid[index];
-            command.block_dim[index] = block[index];
-        }
-        command.shared_mem_size = shared_memory;
-        command.flags = GPGPU_CMD_FLAG_VM;
-        GpuFence fence;
-        return gpu_submit_batch(&command, 1, &fence);
+    if (gpu_ring_init() != 0) {
+        return -2;
     }
-
-    /* ABI v1 compatibility path for older device models. */
-    mmio_write32(control_base + GPGPU_REG_KERNEL_ADDR_LO,
-                 (u32)kernel_offset);
-    mmio_write32(control_base + GPGPU_REG_KERNEL_ADDR_HI,
-                 (u32)(kernel_offset >> 32));
-    mmio_write32(control_base + GPGPU_REG_KERNEL_ARGS_LO,
-                 (u32)args_offset);
-    mmio_write32(control_base + GPGPU_REG_KERNEL_ARGS_HI,
-                 (u32)(args_offset >> 32));
-    mmio_write32(control_base + GPGPU_REG_GRID_DIM_X, grid[0]);
-    mmio_write32(control_base + GPGPU_REG_GRID_DIM_Y, grid[1]);
-    mmio_write32(control_base + GPGPU_REG_GRID_DIM_Z, grid[2]);
-    mmio_write32(control_base + GPGPU_REG_BLOCK_DIM_X, block[0]);
-    mmio_write32(control_base + GPGPU_REG_BLOCK_DIM_Y, block[1]);
-    mmio_write32(control_base + GPGPU_REG_BLOCK_DIM_Z, block[2]);
-    mmio_write32(control_base + GPGPU_REG_SHARED_MEM_SIZE, shared_memory);
-    mmio_mb();
-    mmio_write32(control_base + GPGPU_REG_DISPATCH, 1);
-    pending_seqno = 0;
-    return 0;
+    command.version = GPGPU_CMD_VERSION;
+    command.opcode = GPGPU_CMD_DISPATCH;
+    command.kernel_addr = kernel_offset;
+    command.kernel_args = args_offset;
+    for (int index = 0; index < 3; index++) {
+        command.grid_dim[index] = grid[index];
+        command.block_dim[index] = block[index];
+    }
+    command.shared_mem_size = shared_memory;
+    command.flags = GPGPU_CMD_FLAG_VM;
+    GpuFence fence;
+    return gpu_submit_batch(&command, 1, &fence);
 }
 
 static int gpu_check_seqno(u64 seqno)
@@ -948,23 +891,10 @@ int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
     }
 
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, GPGPU_IRQ_DMA_DONE);
-    if (to_vram) {
-        mmio_write32(control_base + GPGPU_REG_DMA_SRC_LO, (u32)guest_pa);
-        mmio_write32(control_base + GPGPU_REG_DMA_SRC_HI,
-                     (u32)(guest_pa >> 32));
-        mmio_write32(control_base + GPGPU_REG_DMA_DST_LO,
-                     (u32)vram_offset);
-        mmio_write32(control_base + GPGPU_REG_DMA_DST_HI,
-                     (u32)(vram_offset >> 32));
-    } else {
-        mmio_write32(control_base + GPGPU_REG_DMA_SRC_LO,
-                     (u32)vram_offset);
-        mmio_write32(control_base + GPGPU_REG_DMA_SRC_HI,
-                     (u32)(vram_offset >> 32));
-        mmio_write32(control_base + GPGPU_REG_DMA_DST_LO, (u32)guest_pa);
-        mmio_write32(control_base + GPGPU_REG_DMA_DST_HI,
-                     (u32)(guest_pa >> 32));
-    }
+    mmio_write_pair(GPGPU_REG_DMA_SRC_LO,
+                    to_vram ? guest_pa : vram_offset);
+    mmio_write_pair(GPGPU_REG_DMA_DST_LO,
+                    to_vram ? vram_offset : guest_pa);
     mmio_write32(control_base + GPGPU_REG_DMA_SIZE, length);
     mmio_release();
     mmio_write32(control_base + GPGPU_REG_DMA_CTRL,

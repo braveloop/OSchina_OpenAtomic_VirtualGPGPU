@@ -269,24 +269,22 @@ static inline void exec_fp(GPGPULane *lane, uint32_t insn) {
 }
 
 // 每个函数只管一类指令，参数统一
-static inline bool exec_store(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
+static size_t store_width(uint32_t funct3, bool fpr)
+{
+    return funct3 == 2 ? 4 : !fpr && funct3 == 0 ? 1 : 0;
+}
+
+static inline bool exec_store(GPGPUState *s, GPGPULane *lane,
+                              uint32_t insn, bool fpr) {
     uint32_t funct3 = (insn >> 12) & 0x7;
     uint32_t rs1 = (insn >> 15) & 0x1F;
     uint32_t rs2 = (insn >> 20) & 0x1F;
     int32_t imm = ((int32_t)(insn & 0xFE000000) >> 20) | ((insn >> 7) & 0x1F);
+    size_t width = store_width(funct3, fpr);
     uint32_t addr = lane->gpr[rs1] + imm;
+    const uint32_t *value = fpr ? &lane->fpr[rs2] : &lane->gpr[rs2];
 
-    switch (funct3) {
-    case 0x0:
-        { uint8_t value = lane->gpr[rs2];
-          if (!gpgpu_vm_write(s, addr, &value, sizeof(value))) return false; }
-        break; /* sb */
-    case 0x2:
-        if (!gpgpu_vm_write(s, addr, &lane->gpr[rs2], sizeof(uint32_t)))
-            return false;
-        break; /* sw */
-    }
-    return true;
+    return !width || gpgpu_vm_write(s, addr, value, width);
 }
 
 static inline void exec_op_imm(GPGPULane *lane, uint32_t insn) {
@@ -447,21 +445,6 @@ static inline void exec_jalr(GPGPULane *lane, uint32_t insn) {
         lane->gpr[rd] = next_pc;
 }
 
-static inline bool exec_fstore(GPGPUState *s, GPGPULane *lane, uint32_t insn) {
-    uint32_t funct3 = (insn >> 12) & 0x7;
-    uint32_t rs1 = (insn >> 15) & 0x1F;
-    uint32_t rs2 = (insn >> 20) & 0x1F;
-    int32_t imm = ((int32_t)(insn & 0xFE000000) >> 20) | ((insn >> 7) & 0x1F);
-
-    uint32_t addr = lane->gpr[rs1] + imm;
-
-    if (funct3 == 0x2) {
-        if (!gpgpu_vm_write(s, addr, &lane->fpr[rs2], sizeof(uint32_t)))
-            return false;
-    }
-    return true;
-}
-
 /* A replayable fault must not leave stores from earlier lanes visible.  Probe
  * the complete min-PC mask, including any 64 KiB boundary crossing, before
  * the first write.  Publishing remains safe because issue holds this worker's
@@ -474,7 +457,7 @@ static bool preflight_store_mask(GPGPUState *s, GPGPUWarp *warp,
     uint32_t rs1 = (insn >> 15) & 0x1f;
     int32_t imm = ((int32_t)(insn & 0xfe000000) >> 20) |
                   ((insn >> 7) & 0x1f);
-    size_t width = fpr || funct3 == 2 ? 4 : funct3 == 0 ? 1 : 0;
+    size_t width = store_width(funct3, fpr);
 
     if (!width) {
         return true;
@@ -915,12 +898,12 @@ static int gpgpu_core_issue_slot(GPGPUWarpWorker *worker,
                 exec_op_imm(lane, insn);
                 break;
             case 0x23:
-                if (!exec_store(s, lane, insn)) {
+                if (!exec_store(s, lane, insn, false)) {
                     return -1;
                 }
                 break;
             case 0x27:
-                if (!exec_fstore(s, lane, insn)) {
+                if (!exec_store(s, lane, insn, true)) {
                     return -1;
                 }
                 break;

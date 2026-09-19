@@ -18,7 +18,6 @@ int gpu_enable_async_ring(void);
 int gpu_vm_system_init(void);
 int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
                            bool enable);
-void gpu_vm_context_invalidate(u32 context_id);
 int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count);
 void gpu_umd_vm_restore(void);
 void gpu_umd_progress(void);
@@ -37,8 +36,6 @@ int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
                      GpuFence *fence);
 int gpu_submit_indirect(u64 ib_guest_pa, u32 command_count,
                         u32 context_id, GpuFence *fence);
-int gpu_submit_dma(u64 guest_pa, u64 vram_offset, u32 length,
-                   bool from_vram, u32 context_id, GpuFence *fence);
 int gpu_wait_fence(GpuFence *fence, u64 timeout_spins);
 int gpu_query_fence(GpuFence *fence);
 u32 gpu_reset_generation(void);

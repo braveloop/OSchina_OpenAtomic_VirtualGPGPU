@@ -145,25 +145,32 @@ static void vm_fault(GPGPUState *s, uint32_t address, uint32_t access)
     s->irq_status |= GPGPU_IRQ_ERROR;
 }
 
+static void vm_tlb_invalidate(GPGPUTLBEntry *tlb, uint32_t context_id,
+                              uint32_t first_vpn, uint32_t page_count)
+{
+    uint32_t last_vpn = first_vpn + page_count;
+
+    for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
+        GPGPUTLBEntry *entry = &tlb[i];
+
+        if (entry->valid && entry->context_id == context_id &&
+            (!page_count ||
+             (entry->vpn >= first_vpn && entry->vpn < last_vpn))) {
+            entry->valid = false;
+        }
+    }
+}
+
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id)
 {
     GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
 
     gpgpu_vm_access_lock_all(s);
-    for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
-        if (s->tlb[i].valid && s->tlb[i].context_id == context_id) {
-            s->tlb[i].valid = false;
-        }
-    }
+    vm_tlb_invalidate(s->tlb, context_id, 0, 0);
     if (scheduler->initialized) {
         for (unsigned worker = 0; worker < GPGPU_WARP_POOL_SIZE; worker++) {
-            for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
-                GPGPUTLBEntry *entry = &scheduler->workers[worker].vm.tlb[i];
-
-                if (entry->valid && entry->context_id == context_id) {
-                    entry->valid = false;
-                }
-            }
+            vm_tlb_invalidate(scheduler->workers[worker].vm.tlb,
+                              context_id, 0, 0);
         }
     }
     gpgpu_vm_access_unlock_all(s);
@@ -175,29 +182,15 @@ void gpgpu_vm_invalidate_range(GPGPUState *s, uint32_t context_id,
                                uint32_t va_start, uint32_t page_count)
 {
     uint32_t first_vpn = va_start >> GPGPU_VM_PAGE_SHIFT;
-    uint32_t last_vpn = first_vpn + page_count;
     GPGPUWarpScheduler *scheduler = &s->warp_scheduler;
 
     gpgpu_vm_access_lock_all(s);
 
-    for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
-        GPGPUTLBEntry *entry = &s->tlb[i];
-
-        if (entry->valid && entry->context_id == context_id &&
-            entry->vpn >= first_vpn && entry->vpn < last_vpn) {
-            entry->valid = false;
-        }
-    }
+    vm_tlb_invalidate(s->tlb, context_id, first_vpn, page_count);
     if (scheduler->initialized) {
         for (unsigned worker = 0; worker < GPGPU_WARP_POOL_SIZE; worker++) {
-            for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
-                GPGPUTLBEntry *entry = &scheduler->workers[worker].vm.tlb[i];
-
-                if (entry->valid && entry->context_id == context_id &&
-                    entry->vpn >= first_vpn && entry->vpn < last_vpn) {
-                    entry->valid = false;
-                }
-            }
+            vm_tlb_invalidate(scheduler->workers[worker].vm.tlb,
+                              context_id, first_vpn, page_count);
         }
     }
     gpgpu_vm_access_unlock_all(s);
@@ -319,6 +312,23 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
     return true;
 }
 
+static bool vm_access_chunk(GPGPUState *s, uint32_t address, size_t size,
+                            uint32_t access, uint8_t **host,
+                            size_t *chunk)
+{
+    uint64_t page;
+
+    *chunk = MIN(size, (size_t)(GPGPU_VM_PAGE_SIZE -
+                                (address & GPGPU_VM_PAGE_MASK)));
+    if (!vm_translate_page(s, address, access, &page)) {
+        return false;
+    }
+    if (host) {
+        *host = s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK);
+    }
+    return true;
+}
+
 bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
                    size_t size, uint32_t access)
 {
@@ -330,19 +340,16 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
     }
 
     while (size) {
-        uint64_t page;
-        size_t chunk = MIN(size, (size_t)(GPGPU_VM_PAGE_SIZE -
-                                         (address & GPGPU_VM_PAGE_MASK)));
-        if (!vm_translate_page(s, address, access, &page)) {
+        uint8_t *host;
+        size_t chunk;
+
+        if (!vm_access_chunk(s, address, size, access, &host, &chunk)) {
             return false;
         }
         if (gpgpu_vm_current_worker(s)) {
-            worker_atomic_read(
-                out, s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK),
-                chunk);
+            worker_atomic_read(out, host, chunk);
         } else {
-            memcpy(out, s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK),
-                   chunk);
+            memcpy(out, host, chunk);
         }
         address += chunk;
         out += chunk;
@@ -359,11 +366,9 @@ bool gpgpu_vm_probe(GPGPUState *s, uint32_t address, size_t size,
         return false;
     }
     while (size) {
-        uint64_t page;
-        size_t chunk = MIN(size, (size_t)(GPGPU_VM_PAGE_SIZE -
-                                         (address & GPGPU_VM_PAGE_MASK)));
+        size_t chunk;
 
-        if (!vm_translate_page(s, address, access, &page)) {
+        if (!vm_access_chunk(s, address, size, access, NULL, &chunk)) {
             return false;
         }
         address += chunk;
@@ -383,19 +388,17 @@ bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
     }
 
     while (size) {
-        uint64_t page;
-        size_t chunk = MIN(size, (size_t)(GPGPU_VM_PAGE_SIZE -
-                                         (address & GPGPU_VM_PAGE_MASK)));
-        if (!vm_translate_page(s, address, GPGPU_VM_ACCESS_WRITE, &page)) {
+        uint8_t *host;
+        size_t chunk;
+
+        if (!vm_access_chunk(s, address, size, GPGPU_VM_ACCESS_WRITE,
+                             &host, &chunk)) {
             return false;
         }
         if (gpgpu_vm_current_worker(s)) {
-            worker_atomic_write(
-                s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK), in,
-                chunk);
+            worker_atomic_write(host, in, chunk);
         } else {
-            memcpy(s->vram_ptr + page + (address & GPGPU_VM_PAGE_MASK), in,
-                   chunk);
+            memcpy(host, in, chunk);
         }
         address += chunk;
         in += chunk;

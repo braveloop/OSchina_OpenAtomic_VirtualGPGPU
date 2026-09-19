@@ -7,19 +7,6 @@ PhysAddr phys_addr_from_size_t(uint64_t v) {
     return addr;
 }
 
-PhysPageNum phys_page_num_from_size_t(uint64_t v) {
-    PhysPageNum pageNum;
-    pageNum.value = v & ((1ULL << PPN_WIDTH_SV39) - 1);
-    return pageNum;
-}
-
-uint64_t size_t_from_phys_addr(PhysAddr v) {
-    return v.value;
-}
-
-uint64_t size_t_from_phys_page_num(PhysPageNum v) {
-    return v.value;
-}
 /* 从物理页号转换为实际物理地址 */
 PhysAddr phys_addr_from_phys_page_num(PhysPageNum ppn)
 {
@@ -32,24 +19,6 @@ VirtAddr virt_addr_from_size_t(uint64_t v) {
     VirtAddr addr;
     addr.value = v & ((1ULL << VA_WIDTH_SV39) - 1);
     return addr;
-}
-
-VirtPageNum virt_page_num_from_size_t(uint64_t v) {
-    VirtPageNum pageNum;
-    pageNum.value = v & ((1ULL << VPN_WIDTH_SV39) - 1);
-    return pageNum;
-}
-
-uint64_t size_t_from_virt_addr(VirtAddr v) {
-    if (v.value >= (1ULL << (VA_WIDTH_SV39 - 1))) {
-        return v.value | ~((1ULL << VA_WIDTH_SV39) - 1);
-    } else {
-        return v.value;
-    }
-}
-
-uint64_t size_t_from_virt_page_num(VirtPageNum v) {
-    return v.value;
 }
 
 /* 物理地址向下取整 */
@@ -114,13 +83,6 @@ uint8_t PageTableEntry_flags(PageTableEntry *entry) {
 bool PageTableEntry_is_valid(PageTableEntry *entry) {
     uint8_t entryFlags = PageTableEntry_flags(entry);
     return (entryFlags & PTE_V) != 0;
-}
-
-uint8_t* get_bytes_array(PhysPageNum ppn)
-{
-    // 先从物理页号转换为物理地址
-    PhysAddr addr = phys_addr_from_phys_page_num(ppn);
-    return (uint8_t*) addr.value;
 }
 
 PageTableEntry* get_pte_array(PhysPageNum ppn)

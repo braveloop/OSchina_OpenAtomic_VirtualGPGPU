@@ -1634,87 +1634,50 @@ static int reservation_destroy(TgpuKmdContext *context,
     }
     return status;
 }
+static int memory_publish_object(TgpuKmdContext *context, u64 physical,
+                                 u64 size, bool require_granularity,
+                                 bool imported, TgpuMemory *handle)
+{
+    u64 allocated = align_up_vm(size);
+    if (!size || allocated == VRAM_ALLOC_FAIL ||
+        (require_granularity && size != allocated) ||
+        (imported && (physical & GPGPU_VM_PAGE_MASK))) {
+        return TGPU_ERROR_INVALID;
+    }
+    for (u32 index = 0; index < TGPU_MAX_MEMORY_OBJECTS; index++) {
+        TgpuKmdMemory *memory = &context->memory[index];
+        if (!memory->active) {
+            u32 generation = next_generation(memory->generation);
+
+            if (!imported) {
+                physical = vram_alloc(allocated);
+            }
+            if (physical == VRAM_ALLOC_FAIL) {
+                return TGPU_ERROR_NO_MEMORY;
+            }
+            memset(memory, 0, sizeof(*memory));
+            memory->generation = generation;
+            memory->physical_offset = physical;
+            memory->size = size;
+            memory->mapped_size = allocated;
+            memory->imported = imported;
+            memory->read_only = imported;
+            memory->active = true;
+            *handle = make_handle(index, generation);
+            return TGPU_SUCCESS;
+        }
+    }
+    return TGPU_ERROR_NO_MEMORY;
+}
+
 static int memory_create_object(TgpuKmdContext *context, u64 size,
                                 bool require_granularity,
                                 TgpuMemory *handle)
 {
-    u64 allocated = align_up_vm(size);
-    if (!size || allocated == VRAM_ALLOC_FAIL ||
-        (require_granularity && size != allocated)) {
-        return TGPU_ERROR_INVALID;
-    }
-    for (u32 index = 0; index < TGPU_MAX_MEMORY_OBJECTS; index++) {
-        TgpuKmdMemory *memory = &context->memory[index];
-        if (!memory->active) {
-            u64 offset = vram_alloc(allocated);
-            if (offset == VRAM_ALLOC_FAIL) {
-                return TGPU_ERROR_NO_MEMORY;
-            }
-            memory->generation = next_generation(memory->generation);
-            memory->physical_offset = offset;
-            memory->size = size;
-            memory->mapped_size = allocated;
-            memory->gpu_va = 0;
-            memory->legacy_reservation = 0;
-            memory->map_refs = 0;
-            memory->graph_refs = 0;
-            memory->imported = false;
-            memory->read_only = false;
-            memory->managed = false;
-            memory->managed_first_block = 0;
-            memory->managed_block_count = 0;
-            memory->managed_reservation = 0;
-            memory->managed_gpu_faults = 0;
-            memory->managed_cpu_faults = 0;
-            memory->managed_h2d = 0;
-            memory->managed_d2h = 0;
-            memory->managed_failures = 0;
-            memory->managed_resumes = 0;
-            memory->active = true;
-            *handle = make_handle(index, memory->generation);
-            return TGPU_SUCCESS;
-        }
-    }
-    return TGPU_ERROR_NO_MEMORY;
+    return memory_publish_object(context, 0, size, require_granularity,
+                                 false, handle);
 }
-static int memory_import_object(TgpuKmdContext *context, u64 physical,
-                                u64 size, TgpuMemory *handle)
-{
-    u64 mapped = align_up_vm(size);
-    if (!size || mapped == VRAM_ALLOC_FAIL ||
-        (physical & GPGPU_VM_PAGE_MASK)) {
-        return TGPU_ERROR_INVALID;
-    }
-    for (u32 index = 0; index < TGPU_MAX_MEMORY_OBJECTS; index++) {
-        TgpuKmdMemory *memory = &context->memory[index];
-        if (!memory->active) {
-            memory->generation = next_generation(memory->generation);
-            memory->physical_offset = physical;
-            memory->size = size;
-            memory->mapped_size = mapped;
-            memory->gpu_va = 0;
-            memory->legacy_reservation = 0;
-            memory->map_refs = 0;
-            memory->graph_refs = 0;
-            memory->imported = true;
-            memory->read_only = true;
-            memory->managed = false;
-            memory->managed_first_block = 0;
-            memory->managed_block_count = 0;
-            memory->managed_reservation = 0;
-            memory->managed_gpu_faults = 0;
-            memory->managed_cpu_faults = 0;
-            memory->managed_h2d = 0;
-            memory->managed_d2h = 0;
-            memory->managed_failures = 0;
-            memory->managed_resumes = 0;
-            memory->active = true;
-            *handle = make_handle(index, memory->generation);
-            return TGPU_SUCCESS;
-        }
-    }
-    return TGPU_ERROR_NO_MEMORY;
-}
+
 static bool pending_references_memory(const TgpuKmdContext *context,
                                       TgpuMemory handle)
 {
@@ -1747,26 +1710,9 @@ static int memory_destroy_object(TgpuKmdContext *context, TgpuMemory handle)
         vram_free(memory->physical_offset, memory->mapped_size) != 0) {
         return TGPU_ERROR_INVALID;
     }
-    memory->active = false;
-    memory->physical_offset = 0;
-    memory->gpu_va = 0;
-    memory->size = 0;
-    memory->mapped_size = 0;
-    memory->legacy_reservation = 0;
-    memory->map_refs = 0;
-    memory->graph_refs = 0;
-    memory->imported = false;
-    memory->read_only = false;
-    memory->managed = false;
-    memory->managed_first_block = 0;
-    memory->managed_block_count = 0;
-    memory->managed_reservation = 0;
-    memory->managed_gpu_faults = 0;
-    memory->managed_cpu_faults = 0;
-    memory->managed_h2d = 0;
-    memory->managed_d2h = 0;
-    memory->managed_failures = 0;
-    memory->managed_resumes = 0;
+    u32 generation = memory->generation;
+    memset(memory, 0, sizeof(*memory));
+    memory->generation = generation;
     return TGPU_SUCCESS;
 }
 static int vm_apply_operation(TgpuKmdContext *context,
@@ -2316,6 +2262,38 @@ static int managed_begin_lease_locked(TgpuKmdContext *context)
     return TGPU_SUCCESS;
 }
 
+static void managed_alloc_rollback_locked(
+    TgpuKmdContext *context, TgpuKmdMemory *memory, TgpuMemory handle,
+    TgpuVaReservation reservation, u64 address, u64 mapped, u32 first,
+    u32 blocks, bool mappings_published)
+{
+    for (u32 block = 0; block < blocks; block++) {
+        TgpuManagedBlock *managed =
+            &context->managed_blocks[first + block];
+
+        if (mappings_published) {
+            u64 va = address + (u64)block * TGPU_MANAGED_BLOCK_SIZE;
+
+            managed_unmap_cpu_block(context, va);
+            managed_write_pte(context, va, 0);
+        }
+        if (managed->ram.cpu_addr) {
+            dma_free_pages(&managed->ram);
+        }
+        memset(managed, 0, sizeof(*managed));
+    }
+    if (mappings_published) {
+        sfence_vma();
+    }
+    gpuva_unmap(&context->va_space, address, mapped);
+    memory->managed = false;
+    memory->managed_reservation = 0;
+    memory->legacy_reservation = 0;
+    memory->gpu_va = 0;
+    reservation_destroy(context, reservation);
+    memory_destroy_object(context, handle);
+}
+
 static int managed_alloc(TgpuManagedRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
@@ -2429,21 +2407,8 @@ static int managed_alloc(TgpuManagedRequest *request)
         }
     }
     if (status != TGPU_SUCCESS) {
-        for (u32 block = 0; block < blocks; block++) {
-            TgpuManagedBlock *managed =
-                &context->managed_blocks[first + block];
-            if (managed->ram.cpu_addr) {
-                dma_free_pages(&managed->ram);
-            }
-            memset(managed, 0, sizeof(*managed));
-        }
-        gpuva_unmap(&context->va_space, address, mapped);
-        memory->managed = false;
-        memory->managed_reservation = 0;
-        memory->legacy_reservation = 0;
-        memory->gpu_va = 0;
-        reservation_destroy(context, reservation);
-        memory_destroy_object(context, handle);
+        managed_alloc_rollback_locked(context, memory, handle, reservation,
+                                      address, mapped, first, blocks, false);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return status;
     }
@@ -2460,26 +2425,8 @@ static int managed_alloc(TgpuManagedRequest *request)
         }
     }
     if (status != TGPU_SUCCESS) {
-        for (u32 block = 0; block < blocks; block++) {
-            u64 va = address + (u64)block * TGPU_MANAGED_BLOCK_SIZE;
-            TgpuManagedBlock *managed =
-                &context->managed_blocks[first + block];
-
-            managed_unmap_cpu_block(context, va);
-            managed_write_pte(context, va, 0);
-            if (managed->ram.cpu_addr) {
-                dma_free_pages(&managed->ram);
-            }
-            memset(managed, 0, sizeof(*managed));
-        }
-        sfence_vma();
-        gpuva_unmap(&context->va_space, address, mapped);
-        memory->managed = false;
-        memory->managed_reservation = 0;
-        memory->legacy_reservation = 0;
-        memory->gpu_va = 0;
-        reservation_destroy(context, reservation);
-        memory_destroy_object(context, handle);
+        managed_alloc_rollback_locked(context, memory, handle, reservation,
+                                      address, mapped, first, blocks, true);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return status;
     }
@@ -2920,19 +2867,19 @@ static int host_release(TgpuHostMemoryRequest *request, bool allocated)
     }
     return TGPU_SUCCESS;
 }
-static int memory_alloc(TgpuMemoryRequest *request)
+
+static int memory_map_legacy(TgpuKmdContext *context, u64 physical,
+                             u64 size, u32 permissions, bool imported,
+                             TgpuMemory *handle, u64 *device_ptr)
 {
-    TgpuKmdContext *context = get_context(request->context);
     TgpuVmBindOp operation;
     TgpuVmFence fence;
-    TgpuMemory handle;
+    TgpuMemory memory_handle;
     TgpuVaReservation reservation;
     u64 address = 0;
     int status;
     reg_t flags;
-    if (!context || !request->size) {
-        return TGPU_ERROR_INVALID;
-    }
+
     flags = spin_lock_irqsave(&context->vm_lock);
     /* reservation_create mutates the published VA tree.  A pending bind owns
      * a snapshot that will replace that tree at commit, so legacy malloc must
@@ -2941,13 +2888,14 @@ static int memory_alloc(TgpuMemoryRequest *request)
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_BUSY;
     }
-    status = reservation_create(context, &address, request->size,
+    status = reservation_create(context, &address, size,
                                 GPGPU_VM_PAGE_SIZE, 0, &reservation);
     if (status != TGPU_SUCCESS) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return status;
     }
-    status = memory_create_object(context, request->size, false, &handle);
+    status = memory_publish_object(context, physical, size, false,
+                                   imported, &memory_handle);
     if (status != TGPU_SUCCESS) {
         reservation_destroy(context, reservation);
         spin_unlock_irqrestore(&context->vm_lock, flags);
@@ -2955,14 +2903,14 @@ static int memory_alloc(TgpuMemoryRequest *request)
     }
     operation = (TgpuVmBindOp) {
         .opcode = TGPU_VM_BIND_MAP,
-        .memory = handle,
-        .permissions = TGPU_VM_READ | TGPU_VM_WRITE,
+        .memory = memory_handle,
+        .permissions = permissions,
         .va = address,
-        .size = align_up_vm(request->size),
+        .size = align_up_vm(size),
     };
     status = vm_enqueue_bind_locked(context, &operation, 1, 0, &fence);
     if (status != TGPU_SUCCESS) {
-        memory_destroy_object(context, handle);
+        memory_destroy_object(context, memory_handle);
         reservation_destroy(context, reservation);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return status;
@@ -2975,30 +2923,36 @@ static int memory_alloc(TgpuMemoryRequest *request)
         return status;
     }
     flags = spin_lock_irqsave(&context->vm_lock);
-    TgpuKmdMemory *memory = get_memory(context, handle);
+    TgpuKmdMemory *memory = get_memory(context, memory_handle);
     if (!memory) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_INVALID;
     }
     memory->gpu_va = address;
     memory->legacy_reservation = reservation;
-    request->device_ptr = address;
-    request->memory = handle;
+    *device_ptr = address;
+    *handle = memory_handle;
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return TGPU_SUCCESS;
 }
+
+static int memory_alloc(TgpuMemoryRequest *request)
+{
+    TgpuKmdContext *context = get_context(request->context);
+
+    if (!context || !request->size) {
+        return TGPU_ERROR_INVALID;
+    }
+    return memory_map_legacy(context, 0, request->size,
+                             TGPU_VM_READ | TGPU_VM_WRITE, false,
+                             &request->memory, &request->device_ptr);
+}
+
 static int preload_import(TgpuPreloadImportRequest *request)
 {
     TgpuKmdContext *context = get_context(request->context);
-    TgpuVmBindOp operation;
-    TgpuVmFence fence;
-    TgpuMemory handle;
-    TgpuVaReservation reservation;
     u64 physical;
     u64 size;
-    u64 address = 0;
-    int status;
-    reg_t flags;
     if (!context || request->flags || request->reserved) {
         return TGPU_ERROR_INVALID;
     }
@@ -3015,55 +2969,9 @@ static int preload_import(TgpuPreloadImportRequest *request)
         size > g_gpu.bar[2].size - physical) {
         return TGPU_ERROR_NOT_SUPPORTED;
     }
-    flags = spin_lock_irqsave(&context->vm_lock);
-    if (context->bind_count) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_BUSY;
-    }
-    status = reservation_create(context, &address, size,
-                                GPGPU_VM_PAGE_SIZE, 0, &reservation);
-    if (status != TGPU_SUCCESS) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return status;
-    }
-    status = memory_import_object(context, physical, size, &handle);
-    if (status != TGPU_SUCCESS) {
-        reservation_destroy(context, reservation);
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return status;
-    }
-    operation = (TgpuVmBindOp) {
-        .opcode = TGPU_VM_BIND_MAP,
-        .memory = handle,
-        .permissions = TGPU_VM_READ,
-        .va = address,
-        .size = align_up_vm(size),
-    };
-    status = vm_enqueue_bind_locked(context, &operation, 1, 0, &fence);
-    if (status != TGPU_SUCCESS) {
-        memory_destroy_object(context, handle);
-        reservation_destroy(context, reservation);
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return status;
-    }
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    status = vm_fence_wait(context, fence);
-    if (status != TGPU_SUCCESS) {
-        return status;
-    }
-    flags = spin_lock_irqsave(&context->vm_lock);
-    TgpuKmdMemory *memory = get_memory(context, handle);
-    if (!memory) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_INVALID;
-    }
-    memory->gpu_va = address;
-    memory->legacy_reservation = reservation;
-    request->memory = handle;
-    request->device_ptr = address;
     request->size = size;
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    return TGPU_SUCCESS;
+    return memory_map_legacy(context, physical, size, TGPU_VM_READ, true,
+                             &request->memory, &request->device_ptr);
 }
 static int memory_free(TgpuMemoryRequest *request)
 {
@@ -3490,33 +3398,43 @@ static void async_copy_fill_command(GPGPUCommand *command,
         command->flags |= GPGPU_CMD_FLAG_DMA_FROM_VRAM;
     }
 }
-static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
+
+typedef struct {
+    TgpuKmdContext *context;
+    TgpuMemory memory;
+    TgpuStream stream;
+    u32 kind;
+    u64 user_ptr;
+    u64 memory_offset;
+    u64 staging_size;
+    u64 host_span;
+    u64 memory_span;
+    u64 host_pitch;
+    u32 memory_pitch;
+    u32 width;
+    u32 height;
+} TgpuAsyncCopyRequest;
+
+static int memory_copy_enqueue(TgpuAsyncCopyRequest *request,
+                               u64 *fence_seqno)
 {
-    TgpuKmdContext *context = get_context(request->context);
+    TgpuKmdContext *context = request->context;
     TgpuKmdMemory *memory;
     TgpuStreamQueue *stream_queue;
     TgpuAsyncCopy *copy = NULL;
     GPGPUCommand command;
     void *cpu_addr = NULL;
     u64 phys_addr = 0;
-    u32 dma_size;
     u32 first_page = 0;
     u32 page_count = 0;
     u64 device_offset;
     u64 ticket = 0;
     reg_t flags;
     int status;
-    if (!context || request->reserved || !request->user_ptr ||
-        !request->size || request->size > GPGPU_DMA_MAX_BYTES ||
-        (request->kind != TGPU_MEMCPY_HOST_TO_DEVICE &&
-         request->kind != TGPU_MEMCPY_DEVICE_TO_HOST)) {
-        return TGPU_ERROR_INVALID;
-    }
     status = async_copy_finalize_through(context, ~(u64)0, true);
     if (status < TGPU_SUCCESS) {
         return status;
     }
-    dma_size = (u32)request->size;
     flags = spin_lock_irqsave(&context->vm_lock);
     memory = get_memory(context, request->memory);
     stream_queue = get_stream_queue(context, request->stream);
@@ -3528,17 +3446,18 @@ static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
         (memory->read_only &&
          request->kind == TGPU_MEMCPY_HOST_TO_DEVICE) ||
         request->memory_offset > memory->size ||
-        request->size > memory->size - request->memory_offset ||
+        request->memory_span > memory->size - request->memory_offset ||
+        memory->physical_offset > ~(u64)0 - request->memory_offset ||
         memory->physical_offset + request->memory_offset >
-            ~(u64)0 - dma_size ||
-        dma_size > memory->size - request->memory_offset) {
+            ~(u64)0 - request->memory_span) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_INVALID;
     }
     copy = async_copy_reserve_locked(
         context, request->kind, request->memory, request->stream,
-        request->user_ptr, request->size, dma_size, 1, dma_size,
-        request->size, &phys_addr);
+        request->user_ptr, request->staging_size, request->width,
+        request->height, request->host_pitch, request->host_span,
+        &phys_addr);
     if (!copy) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return TGPU_ERROR_BUSY;
@@ -3550,144 +3469,13 @@ static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
      * non-submitted slot pins the BO lifetime while this syscall prepares
      * its KMD-owned staging range. */
     if (!copy->direct) {
-        status = async_dma_alloc(dma_size, &first_page, &page_count,
-                                 &phys_addr, &cpu_addr);
-        if (status != TGPU_SUCCESS) {
-            goto abort_slot;
-        }
-        memset(cpu_addr, 0, dma_size);
-        if (request->kind == TGPU_MEMCPY_HOST_TO_DEVICE &&
-            copy_from_user(cpu_addr, request->user_ptr,
-                           request->size) != 0) {
-            status = TGPU_ERROR_INVALID;
-            goto abort_staging;
-        }
-    }
-    flags = spin_lock_irqsave(&context->vm_lock);
-    memory = get_memory(context, request->memory);
-    stream_queue = get_stream_queue(context, request->stream);
-    if (!copy->active || copy->submitted || !memory || !stream_queue ||
-        memory->physical_offset + request->memory_offset != device_offset) {
-        async_copy_drop_unsubmitted_locked(context, copy);
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        status = TGPU_ERROR_STALE;
-        goto abort_staging_only;
-    }
-    copy->pool_page = first_page;
-    copy->pool_pages = page_count;
-    async_copy_fill_command(&command, copy, phys_addr, device_offset, 0,
-                            context->context_id);
-    status = stream_enqueue_command_locked(
-        context, request->stream, &command,
-        (int)(copy - context->async_copies), &ticket);
-    if (status != TGPU_SUCCESS) {
-        async_copy_drop_unsubmitted_locked(context, copy);
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        goto abort_staging_only;
-    }
-    /* A software-queued copy may not own a hardware seqno yet.  Never
-     * report the previous work item's fence as if it belonged to this copy.
-     * The public completion contract is the stream timeline; this field is
-     * diagnostics-only and remains zero until this ticket is published. */
-    request->fence_seqno = stream_queue->submitted_ticket >= ticket
-                         ? stream_queue->last_fence.seqno : 0;
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    return TGPU_SUCCESS;
-abort_staging:
-    async_dma_free(first_page, page_count);
-abort_slot:
-    flags = spin_lock_irqsave(&context->vm_lock);
-    async_copy_drop_unsubmitted_locked(context, copy);
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    return status;
-abort_staging_only:
-    async_dma_free(first_page, page_count);
-    return status;
-}
-static int rectangle_span(u64 pitch, u64 width, u64 height, u64 *span)
-{
-    u64 rows;
-    if (!span || !width || !height || width > pitch) {
-        return TGPU_ERROR_INVALID;
-    }
-    rows = height - 1;
-    if (rows && pitch > (~(u64)0 - width) / rows) {
-        return TGPU_ERROR_INVALID;
-    }
-    *span = rows * pitch + width;
-    return TGPU_SUCCESS;
-}
-static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
-{
-    TgpuKmdContext *context = get_context(request->context);
-    TgpuKmdMemory *memory;
-    TgpuStreamQueue *stream_queue;
-    TgpuAsyncCopy *copy = NULL;
-    GPGPUCommand command;
-    void *cpu_addr = NULL;
-    u64 phys_addr = 0;
-    u64 host_span;
-    u64 memory_span;
-    u64 staging_size;
-    u64 device_offset;
-    u64 ticket = 0;
-    u32 first_page = 0;
-    u32 page_count = 0;
-    reg_t flags;
-    int status;
-    if (!context || request->reserved || !request->user_ptr ||
-        request->width > ~(u32)0 || request->height > ~(u32)0 ||
-        request->memory_pitch > ~(u32)0 ||
-        request->host_pitch > ~(u32)0 ||
-        (request->kind != TGPU_MEMCPY_HOST_TO_DEVICE &&
-         request->kind != TGPU_MEMCPY_DEVICE_TO_HOST) ||
-        rectangle_span(request->host_pitch, request->width,
-                       request->height, &host_span) != TGPU_SUCCESS ||
-        rectangle_span(request->memory_pitch, request->width,
-                       request->height, &memory_span) != TGPU_SUCCESS ||
-        request->width > GPGPU_DMA_MAX_BYTES / request->height) {
-        return TGPU_ERROR_INVALID;
-    }
-    staging_size = request->width * request->height;
-    status = async_copy_finalize_through(context, ~(u64)0, true);
-    if (status < TGPU_SUCCESS) {
-        return status;
-    }
-    flags = spin_lock_irqsave(&context->vm_lock);
-    memory = get_memory(context, request->memory);
-    stream_queue = get_stream_queue(context, request->stream);
-    if (memory && memory->managed) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_NOT_SUPPORTED;
-    }
-    if (!memory || !stream_queue ||
-        (memory->read_only &&
-         request->kind == TGPU_MEMCPY_HOST_TO_DEVICE) ||
-        request->memory_offset > memory->size ||
-        memory_span > memory->size - request->memory_offset ||
-        memory->physical_offset + request->memory_offset <
-            memory->physical_offset) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_INVALID;
-    }
-    copy = async_copy_reserve_locked(
-        context, request->kind, request->memory, request->stream,
-        request->user_ptr, staging_size, request->width, request->height,
-        request->host_pitch, host_span, &phys_addr);
-    if (!copy) {
-        spin_unlock_irqrestore(&context->vm_lock, flags);
-        return TGPU_ERROR_BUSY;
-    }
-    device_offset = memory->physical_offset + request->memory_offset;
-    spin_unlock_irqrestore(&context->vm_lock, flags);
-    if (!copy->direct) {
-        status = async_dma_alloc((u32)staging_size,
+        status = async_dma_alloc((u32)request->staging_size,
                                  &first_page, &page_count,
                                  &phys_addr, &cpu_addr);
         if (status != TGPU_SUCCESS) {
             goto abort_slot;
         }
-        memset(cpu_addr, 0, staging_size);
+        memset(cpu_addr, 0, request->staging_size);
         if (request->kind == TGPU_MEMCPY_HOST_TO_DEVICE) {
             for (u32 row = 0; row < request->height; row++) {
                 if (copy_from_user(
@@ -3723,8 +3511,12 @@ static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
         spin_unlock_irqrestore(&context->vm_lock, flags);
         goto abort_staging_only;
     }
-    request->fence_seqno = stream_queue->submitted_ticket >= ticket
-                         ? stream_queue->last_fence.seqno : 0;
+    /* A software-queued copy may not own a hardware seqno yet.  Never
+     * report the previous work item's fence as if it belonged to this copy.
+     * The public completion contract is the stream timeline; this field is
+     * diagnostics-only and remains zero until this ticket is published. */
+    *fence_seqno = stream_queue->submitted_ticket >= ticket
+                 ? stream_queue->last_fence.seqno : 0;
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return TGPU_SUCCESS;
 abort_staging:
@@ -3737,6 +3529,80 @@ abort_slot:
 abort_staging_only:
     async_dma_free(first_page, page_count);
     return status;
+}
+
+static int memory_copy_async(TgpuMemcpyAsyncRequest *request)
+{
+    TgpuAsyncCopyRequest copy = {
+        .context = get_context(request->context),
+        .memory = request->memory,
+        .stream = request->stream,
+        .kind = request->kind,
+        .user_ptr = request->user_ptr,
+        .memory_offset = request->memory_offset,
+        .staging_size = request->size,
+        .host_span = request->size,
+        .memory_span = request->size,
+        .host_pitch = request->size,
+        .width = request->size,
+        .height = 1,
+    };
+
+    if (!copy.context || request->reserved || !request->user_ptr ||
+        !request->size || request->size > GPGPU_DMA_MAX_BYTES ||
+        (request->kind != TGPU_MEMCPY_HOST_TO_DEVICE &&
+         request->kind != TGPU_MEMCPY_DEVICE_TO_HOST)) {
+        return TGPU_ERROR_INVALID;
+    }
+    return memory_copy_enqueue(&copy, &request->fence_seqno);
+}
+static int rectangle_span(u64 pitch, u64 width, u64 height, u64 *span)
+{
+    u64 rows;
+    if (!span || !width || !height || width > pitch) {
+        return TGPU_ERROR_INVALID;
+    }
+    rows = height - 1;
+    if (rows && pitch > (~(u64)0 - width) / rows) {
+        return TGPU_ERROR_INVALID;
+    }
+    *span = rows * pitch + width;
+    return TGPU_SUCCESS;
+}
+static int memory_copy_2d_async(TgpuMemcpy2DAsyncRequest *request)
+{
+    TgpuAsyncCopyRequest copy = {
+        .context = get_context(request->context),
+        .memory = request->memory,
+        .stream = request->stream,
+        .kind = request->kind,
+        .user_ptr = request->user_ptr,
+        .memory_offset = request->memory_offset,
+        .host_pitch = request->host_pitch,
+        .memory_pitch = request->memory_pitch,
+        .width = request->width,
+        .height = request->height,
+    };
+    u64 host_span;
+    u64 memory_span;
+
+    if (!copy.context || request->reserved || !request->user_ptr ||
+        request->width > ~(u32)0 || request->height > ~(u32)0 ||
+        request->memory_pitch > ~(u32)0 ||
+        request->host_pitch > ~(u32)0 ||
+        (request->kind != TGPU_MEMCPY_HOST_TO_DEVICE &&
+         request->kind != TGPU_MEMCPY_DEVICE_TO_HOST) ||
+        rectangle_span(request->host_pitch, request->width,
+                       request->height, &host_span) != TGPU_SUCCESS ||
+        rectangle_span(request->memory_pitch, request->width,
+                       request->height, &memory_span) != TGPU_SUCCESS ||
+        request->width > GPGPU_DMA_MAX_BYTES / request->height) {
+        return TGPU_ERROR_INVALID;
+    }
+    copy.staging_size = request->width * request->height;
+    copy.host_span = host_span;
+    copy.memory_span = memory_span;
+    return memory_copy_enqueue(&copy, &request->fence_seqno);
 }
 static int stream_create_common(TgpuKmdContext *context, u32 flags,
                                 int priority, TgpuStream *handle)
@@ -4825,54 +4691,6 @@ static int graph_launch(TgpuGraphLaunchRequest *request)
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return TGPU_SUCCESS;
 }
-#define REQUEST_SIZE(operation, type) [operation] = sizeof(type)
-static const u16 operation_sizes[TGPU_OP_MANAGED_QUERY + 1] = {
-    REQUEST_SIZE(TGPU_OP_DEVICE_GET, TgpuDeviceProperties),
-    REQUEST_SIZE(TGPU_OP_CONTEXT_CREATE, TgpuContextRequest),
-    REQUEST_SIZE(TGPU_OP_CONTEXT_DESTROY, TgpuContextRequest),
-    REQUEST_SIZE(TGPU_OP_MEMORY_ALLOC, TgpuMemoryRequest),
-    REQUEST_SIZE(TGPU_OP_MEMORY_FREE, TgpuMemoryRequest),
-    REQUEST_SIZE(TGPU_OP_MEMCPY, TgpuMemcpyRequest),
-    REQUEST_SIZE(TGPU_OP_MEMCPY_ASYNC, TgpuMemcpyAsyncRequest),
-    REQUEST_SIZE(TGPU_OP_MEMCPY_2D_ASYNC, TgpuMemcpy2DAsyncRequest),
-    REQUEST_SIZE(TGPU_OP_HOST_ALLOC, TgpuHostMemoryRequest),
-    REQUEST_SIZE(TGPU_OP_HOST_FREE, TgpuHostMemoryRequest),
-    REQUEST_SIZE(TGPU_OP_HOST_REGISTER, TgpuHostMemoryRequest),
-    REQUEST_SIZE(TGPU_OP_HOST_UNREGISTER, TgpuHostMemoryRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_CREATE, TgpuStreamRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_DESTROY, TgpuStreamRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_QUERY, TgpuStreamRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_SYNCHRONIZE, TgpuStreamRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_CREATE_CONFIG, TgpuStreamConfigRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_GET_FLAGS, TgpuStreamConfigRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_GET_PRIORITY, TgpuStreamConfigRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_PRIORITY_RANGE, TgpuStreamConfigRequest),
-    REQUEST_SIZE(TGPU_OP_STREAM_WAIT_EVENT, TgpuStreamWaitEventRequest),
-    REQUEST_SIZE(TGPU_OP_KERNEL_LAUNCH, TgpuLaunchRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_CREATE, TgpuEventRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_DESTROY, TgpuEventRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_RECORD, TgpuEventRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_QUERY, TgpuEventRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_SYNCHRONIZE, TgpuEventRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_CREATE_FLAGS, TgpuEventCreateRequest),
-    REQUEST_SIZE(TGPU_OP_EVENT_ELAPSED_TIME, TgpuEventElapsedTimeRequest),
-    REQUEST_SIZE(TGPU_OP_VA_RESERVE, TgpuVaRequest),
-    REQUEST_SIZE(TGPU_OP_VA_FREE, TgpuVaRequest),
-    REQUEST_SIZE(TGPU_OP_MEM_CREATE, TgpuMemoryCreateRequest),
-    REQUEST_SIZE(TGPU_OP_MEM_DESTROY, TgpuMemoryCreateRequest),
-    REQUEST_SIZE(TGPU_OP_VM_BIND, TgpuVmBindRequest),
-    REQUEST_SIZE(TGPU_OP_VM_BIND_QUERY, TgpuVmFenceRequest),
-    REQUEST_SIZE(TGPU_OP_VM_BIND_WAIT, TgpuVmFenceRequest),
-    REQUEST_SIZE(TGPU_OP_VM_STATS, TgpuVmStats),
-    REQUEST_SIZE(TGPU_OP_DEVICE_SYNCHRONIZE, TgpuDeviceSynchronizeRequest),
-    REQUEST_SIZE(TGPU_OP_GRAPH_LAUNCH, TgpuGraphLaunchRequest),
-    REQUEST_SIZE(TGPU_OP_PRELOAD_IMPORT, TgpuPreloadImportRequest),
-    REQUEST_SIZE(TGPU_OP_GRAPH_INSTANTIATE, TgpuGraphInstantiateRequest),
-    REQUEST_SIZE(TGPU_OP_GRAPH_EXEC_DESTROY, TgpuGraphExecRequest),
-    REQUEST_SIZE(TGPU_OP_MANAGED_ALLOC, TgpuManagedRequest),
-    REQUEST_SIZE(TGPU_OP_MANAGED_QUERY, TgpuManagedRequest),
-};
-#undef REQUEST_SIZE
 typedef int (*TgpuOperationHandler)(TgpuRequest *request);
 #define REQUEST_HANDLER(name, member, function) \
 static int handle_##name(TgpuRequest *request) \
@@ -4953,64 +4771,71 @@ static int handle_vm_wait(TgpuRequest *request)
 static int handle_device_sync(TgpuRequest *request)
 { return synchronize_context_info(get_context(request->device_sync.context),
                                   &request->device_sync); }
-static const TgpuOperationHandler operation_handlers[] = {
-    [TGPU_OP_DEVICE_GET] = handle_device_get,
-    [TGPU_OP_CONTEXT_CREATE] = handle_context_create,
-    [TGPU_OP_CONTEXT_DESTROY] = handle_context_destroy,
-    [TGPU_OP_MEMORY_ALLOC] = handle_memory_alloc,
-    [TGPU_OP_MEMORY_FREE] = handle_memory_free,
-    [TGPU_OP_MEMCPY] = handle_memcpy,
-    [TGPU_OP_MEMCPY_ASYNC] = handle_memcpy_async,
-    [TGPU_OP_MEMCPY_2D_ASYNC] = handle_memcpy_2d_async,
-    [TGPU_OP_HOST_ALLOC] = handle_host_alloc,
-    [TGPU_OP_HOST_FREE] = handle_host_free,
-    [TGPU_OP_HOST_REGISTER] = handle_host_register,
-    [TGPU_OP_HOST_UNREGISTER] = handle_host_unregister,
-    [TGPU_OP_STREAM_CREATE] = handle_stream_create,
-    [TGPU_OP_STREAM_DESTROY] = handle_stream_destroy,
-    [TGPU_OP_STREAM_QUERY] = handle_stream_query,
-    [TGPU_OP_STREAM_SYNCHRONIZE] = handle_stream_sync,
-    [TGPU_OP_STREAM_CREATE_CONFIG] = handle_stream_create_config,
-    [TGPU_OP_STREAM_GET_FLAGS] = handle_stream_get_flags,
-    [TGPU_OP_STREAM_GET_PRIORITY] = handle_stream_get_priority,
-    [TGPU_OP_STREAM_PRIORITY_RANGE] = handle_stream_priority_range,
-    [TGPU_OP_STREAM_WAIT_EVENT] = handle_stream_wait_event,
-    [TGPU_OP_KERNEL_LAUNCH] = handle_kernel_launch,
-    [TGPU_OP_EVENT_CREATE] = handle_event_create,
-    [TGPU_OP_EVENT_DESTROY] = handle_event_destroy,
-    [TGPU_OP_EVENT_RECORD] = handle_event_record,
-    [TGPU_OP_EVENT_QUERY] = handle_event_query,
-    [TGPU_OP_EVENT_SYNCHRONIZE] = handle_event_sync,
-    [TGPU_OP_EVENT_CREATE_FLAGS] = handle_event_create_flags,
-    [TGPU_OP_EVENT_ELAPSED_TIME] = handle_event_elapsed,
-    [TGPU_OP_GRAPH_LAUNCH] = handle_graph_launch,
-    [TGPU_OP_PRELOAD_IMPORT] = handle_preload_import,
-    [TGPU_OP_GRAPH_INSTANTIATE] = handle_graph_instantiate,
-    [TGPU_OP_GRAPH_EXEC_DESTROY] = handle_graph_destroy,
-    [TGPU_OP_VA_RESERVE] = handle_va_reserve,
-    [TGPU_OP_VA_FREE] = handle_va_free,
-    [TGPU_OP_MEM_CREATE] = handle_mem_create,
-    [TGPU_OP_MEM_DESTROY] = handle_mem_destroy,
-    [TGPU_OP_VM_BIND] = handle_vm_bind,
-    [TGPU_OP_VM_BIND_QUERY] = handle_vm_query,
-    [TGPU_OP_VM_BIND_WAIT] = handle_vm_wait,
-    [TGPU_OP_VM_STATS] = handle_vm_stats,
-    [TGPU_OP_DEVICE_SYNCHRONIZE] = handle_device_sync,
-    [TGPU_OP_MANAGED_ALLOC] = handle_managed_alloc,
-    [TGPU_OP_MANAGED_QUERY] = handle_managed_query,
+typedef struct {
+    u16 size;
+    TgpuOperationHandler handler;
+} TgpuOperationMetadata;
+#define OPERATION(op, type, handler) \
+    [op] = { sizeof(type), handler }
+static const TgpuOperationMetadata operations[TGPU_OP_MANAGED_QUERY + 1] = {
+    OPERATION(TGPU_OP_DEVICE_GET, TgpuDeviceProperties, handle_device_get),
+    OPERATION(TGPU_OP_CONTEXT_CREATE, TgpuContextRequest, handle_context_create),
+    OPERATION(TGPU_OP_CONTEXT_DESTROY, TgpuContextRequest, handle_context_destroy),
+    OPERATION(TGPU_OP_MEMORY_ALLOC, TgpuMemoryRequest, handle_memory_alloc),
+    OPERATION(TGPU_OP_MEMORY_FREE, TgpuMemoryRequest, handle_memory_free),
+    OPERATION(TGPU_OP_MEMCPY, TgpuMemcpyRequest, handle_memcpy),
+    OPERATION(TGPU_OP_MEMCPY_ASYNC, TgpuMemcpyAsyncRequest, handle_memcpy_async),
+    OPERATION(TGPU_OP_MEMCPY_2D_ASYNC, TgpuMemcpy2DAsyncRequest, handle_memcpy_2d_async),
+    OPERATION(TGPU_OP_HOST_ALLOC, TgpuHostMemoryRequest, handle_host_alloc),
+    OPERATION(TGPU_OP_HOST_FREE, TgpuHostMemoryRequest, handle_host_free),
+    OPERATION(TGPU_OP_HOST_REGISTER, TgpuHostMemoryRequest, handle_host_register),
+    OPERATION(TGPU_OP_HOST_UNREGISTER, TgpuHostMemoryRequest, handle_host_unregister),
+    OPERATION(TGPU_OP_STREAM_CREATE, TgpuStreamRequest, handle_stream_create),
+    OPERATION(TGPU_OP_STREAM_DESTROY, TgpuStreamRequest, handle_stream_destroy),
+    OPERATION(TGPU_OP_STREAM_QUERY, TgpuStreamRequest, handle_stream_query),
+    OPERATION(TGPU_OP_STREAM_SYNCHRONIZE, TgpuStreamRequest, handle_stream_sync),
+    OPERATION(TGPU_OP_STREAM_CREATE_CONFIG, TgpuStreamConfigRequest, handle_stream_create_config),
+    OPERATION(TGPU_OP_STREAM_GET_FLAGS, TgpuStreamConfigRequest, handle_stream_get_flags),
+    OPERATION(TGPU_OP_STREAM_GET_PRIORITY, TgpuStreamConfigRequest, handle_stream_get_priority),
+    OPERATION(TGPU_OP_STREAM_PRIORITY_RANGE, TgpuStreamConfigRequest, handle_stream_priority_range),
+    OPERATION(TGPU_OP_STREAM_WAIT_EVENT, TgpuStreamWaitEventRequest, handle_stream_wait_event),
+    OPERATION(TGPU_OP_KERNEL_LAUNCH, TgpuLaunchRequest, handle_kernel_launch),
+    OPERATION(TGPU_OP_EVENT_CREATE, TgpuEventRequest, handle_event_create),
+    OPERATION(TGPU_OP_EVENT_DESTROY, TgpuEventRequest, handle_event_destroy),
+    OPERATION(TGPU_OP_EVENT_RECORD, TgpuEventRequest, handle_event_record),
+    OPERATION(TGPU_OP_EVENT_QUERY, TgpuEventRequest, handle_event_query),
+    OPERATION(TGPU_OP_EVENT_SYNCHRONIZE, TgpuEventRequest, handle_event_sync),
+    OPERATION(TGPU_OP_EVENT_CREATE_FLAGS, TgpuEventCreateRequest, handle_event_create_flags),
+    OPERATION(TGPU_OP_EVENT_ELAPSED_TIME, TgpuEventElapsedTimeRequest, handle_event_elapsed),
+    OPERATION(TGPU_OP_VA_RESERVE, TgpuVaRequest, handle_va_reserve),
+    OPERATION(TGPU_OP_VA_FREE, TgpuVaRequest, handle_va_free),
+    OPERATION(TGPU_OP_MEM_CREATE, TgpuMemoryCreateRequest, handle_mem_create),
+    OPERATION(TGPU_OP_MEM_DESTROY, TgpuMemoryCreateRequest, handle_mem_destroy),
+    OPERATION(TGPU_OP_VM_BIND, TgpuVmBindRequest, handle_vm_bind),
+    OPERATION(TGPU_OP_VM_BIND_QUERY, TgpuVmFenceRequest, handle_vm_query),
+    OPERATION(TGPU_OP_VM_BIND_WAIT, TgpuVmFenceRequest, handle_vm_wait),
+    OPERATION(TGPU_OP_VM_STATS, TgpuVmStats, handle_vm_stats),
+    OPERATION(TGPU_OP_DEVICE_SYNCHRONIZE, TgpuDeviceSynchronizeRequest, handle_device_sync),
+    OPERATION(TGPU_OP_GRAPH_LAUNCH, TgpuGraphLaunchRequest, handle_graph_launch),
+    OPERATION(TGPU_OP_PRELOAD_IMPORT, TgpuPreloadImportRequest, handle_preload_import),
+    OPERATION(TGPU_OP_GRAPH_INSTANTIATE, TgpuGraphInstantiateRequest, handle_graph_instantiate),
+    OPERATION(TGPU_OP_GRAPH_EXEC_DESTROY, TgpuGraphExecRequest, handle_graph_destroy),
+    OPERATION(TGPU_OP_MANAGED_ALLOC, TgpuManagedRequest, handle_managed_alloc),
+    OPERATION(TGPU_OP_MANAGED_QUERY, TgpuManagedRequest, handle_managed_query),
 };
+#undef OPERATION
 int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
 {
     TgpuRequest request;
     size_t expected = operation <= TGPU_OP_MANAGED_QUERY
-                    ? operation_sizes[operation] : 0;
+                    ? operations[operation].size : 0;
     int status;
     if (!expected || request_size != expected ||
         copy_from_user(&request, user_request, expected) != 0 ||
         request.properties.version != TGPU_UAPI_VERSION) {
         return TGPU_ERROR_INVALID;
     }
-    status = operation_handlers[operation](&request);
+    status = operations[operation].handler(&request);
     if (status >= TGPU_SUCCESS &&
         copy_to_user(user_request, &request, expected) != 0) {
         return TGPU_ERROR_INVALID;

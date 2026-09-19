@@ -3369,6 +3369,11 @@ static void gpgpu_test_simt_scheduler(void *obj, void *data,
             RV_I(0, 10, 2, 5, 0x03), RV_I(4, 10, 2, 6, 0x03),
             RV_S(0, 6, 5, 2), 0x00100073,
         };
+        const uint32_t invalid_fstore[] = {
+            RV_I(0, 10, 2, 1, 0x07),
+            (RV_S(8, 1, 10, 0) & ~0x7fU) | 0x27U,
+            0x00100073,
+        };
 
         simt_upload(pdev, bar2, branch, G_N_ELEMENTS(branch));
         qpci_io_writel(pdev, bar2, 0x4000, 0);
@@ -3395,6 +3400,13 @@ static void gpgpu_test_simt_scheduler(void *obj, void *data,
         g_assert_cmpuint(qpci_io_readl(pdev, bar2, 0x4010), ==, 77);
         g_assert_cmpuint(perf_read(pdev, bar0,
                    GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO), ==, 31);
+
+        simt_upload(pdev, bar2, invalid_fstore,
+                    G_N_ELEMENTS(invalid_fstore));
+        qpci_io_writel(pdev, bar2, 0x4000, 0x3f800000);
+        qpci_io_writel(pdev, bar2, 0x4008, 0xdeadbeef);
+        simt_dispatch(pdev, bar0, 0x4000, 1, 1);
+        g_assert_cmphex(qpci_io_readl(pdev, bar2, 0x4008), ==, 0xdeadbeef);
     } else if (which == SIMT_DIVERGENCE) {
         const uint32_t program[] = {
             0xf1402373, RV_I(1, 6, 7, 7, 0x13), RV_B(12, 0, 7, 0),

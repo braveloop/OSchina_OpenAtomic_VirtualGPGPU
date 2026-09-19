@@ -257,6 +257,74 @@ static tgpuMemcpyKind runtime_resolve_memcpy_kind(
            !destination_device && !source_device ? tgpuMemcpyHostToHost :
            tgpuMemcpyDeviceToDevice;
 }
+typedef struct {
+    TgpuRuntimeAllocation *allocation;
+    const void *host_pointer;
+    u64 memory_offset;
+    tgpuMemcpyKind kind;
+} TgpuRuntimeMemcpyEndpoints;
+
+static tgpuError_t runtime_memcpy_endpoints(
+    void *destination, size_t destination_span, const void *source,
+    size_t source_span, tgpuMemcpyKind kind,
+    TgpuRuntimeMemcpyEndpoints *endpoints)
+{
+    TgpuRuntimeAllocation *allocation = NULL;
+    const void *device_pointer = NULL;
+
+    kind = runtime_resolve_memcpy_kind(destination, destination_span,
+                                       source, source_span, kind);
+    if (kind == tgpuMemcpyHostToDevice) {
+        device_pointer = destination;
+        allocation = find_allocation(destination, destination_span, false);
+        endpoints->host_pointer = source;
+    } else if (kind == tgpuMemcpyDeviceToHost) {
+        device_pointer = source;
+        allocation = find_allocation(source, source_span, false);
+        endpoints->host_pointer = destination;
+    } else {
+        endpoints->kind = kind;
+        return kind == tgpuMemcpyHostToHost ? tgpuSuccess :
+               kind == tgpuMemcpyDeviceToDevice ? tgpuErrorNotSupported :
+               tgpuErrorInvalidValue;
+    }
+    if (!allocation || allocation->managed) {
+        return tgpuErrorInvalidValue;
+    }
+    endpoints->allocation = allocation;
+    endpoints->memory_offset = (u64)device_pointer - allocation->address;
+    endpoints->kind = kind;
+    return tgpuSuccess;
+}
+
+static void runtime_publish_allocation(TgpuRuntimeAllocation *slot,
+                                       TgpuMemory memory, u64 address,
+                                       u64 size, bool managed)
+{
+    *slot = (TgpuRuntimeAllocation) {
+        .active = true,
+        .managed = managed,
+        .context = runtime_context,
+        .memory = memory,
+        .address = address,
+        .size = size,
+    };
+}
+
+static void runtime_publish_host_region(TgpuRuntimeHostRegion *slot,
+                                        TgpuHostMemory handle,
+                                        const void *pointer, u64 size,
+                                        bool allocated)
+{
+    *slot = (TgpuRuntimeHostRegion) {
+        .active = true,
+        .allocated = allocated,
+        .context = runtime_context,
+        .host_memory = handle,
+        .address = (u64)pointer,
+        .size = size,
+    };
+}
 static u32 runtime_next_generation(u32 generation)
 {
     generation++;
@@ -537,13 +605,7 @@ tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size)
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    *slot = (TgpuRuntimeAllocation) {
-        .active = true,
-        .context = runtime_context,
-        .memory = memory,
-        .address = address,
-        .size = size,
-    };
+    runtime_publish_allocation(slot, memory, address, size, false);
     *device_pointer = (void *)address;
     return remember_error(tgpuSuccess);
 }
@@ -569,14 +631,7 @@ tgpuError_t tgpuRuntimeMallocManaged(void **pointer, size_t size)
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    *allocation = (TgpuRuntimeAllocation) {
-        .active = true,
-        .managed = true,
-        .context = runtime_context,
-        .memory = memory,
-        .address = address,
-        .size = size,
-    };
+    runtime_publish_allocation(allocation, memory, address, size, true);
     *pointer = (void *)address;
     return remember_error(tgpuSuccess);
 }
@@ -625,13 +680,7 @@ tgpuError_t tgpuImportPreloaded(TgpuPreloadKind kind,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    *slot = (TgpuRuntimeAllocation) {
-        .active = true,
-        .context = runtime_context,
-        .memory = memory,
-        .address = address,
-        .size = imported_size,
-    };
+    runtime_publish_allocation(slot, memory, address, imported_size, false);
     *device_pointer = (void *)address;
     *size = imported_size;
     return remember_error(tgpuSuccess);
@@ -656,8 +705,7 @@ tgpuError_t tgpuRuntimeFree(void *device_pointer)
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
                               size_t size, tgpuMemcpyKind kind)
 {
-    TgpuRuntimeAllocation *allocation;
-    u64 offset;
+    TgpuRuntimeMemcpyEndpoints endpoints = { 0 };
     tgpuError_t status;
     if (!destination || !source || !size) {
         return remember_error(tgpuErrorInvalidValue);
@@ -670,43 +718,28 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    kind = runtime_resolve_memcpy_kind(destination, size, source, size,
-                                       kind);
-    if (kind == tgpuMemcpyHostToHost) {
+    status = runtime_memcpy_endpoints(destination, size, source, size,
+                                      kind, &endpoints);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    if (endpoints.kind == tgpuMemcpyHostToHost) {
         memcpy(destination, source, size);
         return remember_error(tgpuSuccess);
     }
-    if (kind == tgpuMemcpyHostToDevice) {
-        allocation = find_allocation(destination, size, false);
-        if (!allocation || allocation->managed) {
-            return remember_error(tgpuErrorInvalidValue);
-        }
-        offset = (u64)destination - allocation->address;
-        status = tgpuMemcpy(runtime_context, allocation->memory, offset,
-                            (void *)source, size,
-                            TGPU_MEMCPY_HOST_TO_DEVICE);
-        return remember_error(status);
-    }
-    if (kind == tgpuMemcpyDeviceToHost) {
-        allocation = find_allocation(source, size, false);
-        if (!allocation || allocation->managed) {
-            return remember_error(tgpuErrorInvalidValue);
-        }
-        offset = (u64)source - allocation->address;
-        status = tgpuMemcpy(runtime_context, allocation->memory, offset,
-                            destination, size,
-                            TGPU_MEMCPY_DEVICE_TO_HOST);
-        return remember_error(status);
-    }
-    return remember_error(kind == tgpuMemcpyDeviceToDevice
-        ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
+    status = tgpuMemcpy(runtime_context, endpoints.allocation->memory,
+                        endpoints.memory_offset,
+                        (void *)endpoints.host_pointer, size,
+                        endpoints.kind == tgpuMemcpyHostToDevice
+                            ? TGPU_MEMCPY_HOST_TO_DEVICE
+                            : TGPU_MEMCPY_DEVICE_TO_HOST);
+    return remember_error(status);
 }
 tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
                                    size_t size, tgpuMemcpyKind kind,
                                    tgpuStream_t stream)
 {
-    TgpuRuntimeAllocation *allocation;
-    u64 offset;
+    TgpuRuntimeMemcpyEndpoints endpoints = { 0 };
     tgpuError_t status;
     if (!destination || !source || !size) {
         return remember_error(tgpuErrorInvalidValue);
@@ -715,46 +748,35 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    kind = runtime_resolve_memcpy_kind(destination, size, source, size,
-                                       kind);
+    status = runtime_memcpy_endpoints(destination, size, source, size,
+                                      kind, &endpoints);
+    if (status != tgpuSuccess) {
+        if (runtime_capture.active && capture_find_stream(stream)) {
+            capture_invalidate(tgpuErrorNotSupported);
+            return remember_error(tgpuErrorNotSupported);
+        }
+        return remember_error(status);
+    }
     if (runtime_capture.active && capture_find_stream(stream)) {
         TgpuGraphNode node;
-        const void *host_pointer;
         int captured;
-        if (kind == tgpuMemcpyHostToDevice) {
-            allocation = find_allocation(destination, size, false);
-            host_pointer = source;
-            if (!allocation || allocation->managed ||
-                !find_host_region(host_pointer, size, false)) {
-                capture_invalidate(tgpuErrorNotSupported);
-                return remember_error(tgpuErrorNotSupported);
-            }
-            offset = (u64)destination - allocation->address;
-        } else if (kind == tgpuMemcpyDeviceToHost) {
-            allocation = find_allocation(source, size, false);
-            host_pointer = destination;
-            if (!allocation || allocation->managed ||
-                !find_host_region(host_pointer, size, false)) {
-                capture_invalidate(tgpuErrorNotSupported);
-                return remember_error(tgpuErrorNotSupported);
-            }
-            offset = (u64)source - allocation->address;
-        } else {
+        if (endpoints.kind == tgpuMemcpyHostToHost ||
+            !find_host_region(endpoints.host_pointer, size, false)) {
             capture_invalidate(tgpuErrorNotSupported);
             return remember_error(tgpuErrorNotSupported);
         }
         memset(&node, 0, sizeof(node));
         node.type = TGPU_GRAPH_NODE_MEMCPY;
-        node.payload.memcpy.memory = allocation->memory;
-        node.payload.memcpy.kind = kind == tgpuMemcpyHostToDevice
+        node.payload.memcpy.memory = endpoints.allocation->memory;
+        node.payload.memcpy.kind = endpoints.kind == tgpuMemcpyHostToDevice
             ? TGPU_MEMCPY_HOST_TO_DEVICE : TGPU_MEMCPY_DEVICE_TO_HOST;
-        node.payload.memcpy.memory_offset = offset;
-        node.payload.memcpy.user_ptr = (u64)host_pointer;
+        node.payload.memcpy.memory_offset = endpoints.memory_offset;
+        node.payload.memcpy.user_ptr = (u64)endpoints.host_pointer;
         node.payload.memcpy.size = size;
         captured = capture_append_node(stream, &node);
         return remember_error(captured == 1 ? tgpuSuccess : captured);
     }
-    if (kind == tgpuMemcpyHostToHost) {
+    if (endpoints.kind == tgpuMemcpyHostToHost) {
         /* NVIDIA likewise defines H2H Async as host-synchronous.  Validate
          * the stream handle without requiring it to be idle. */
         status = tgpuStreamQuery(runtime_context, stream);
@@ -764,30 +786,13 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
         memcpy(destination, source, size);
         return remember_error(tgpuSuccess);
     }
-    if (kind == tgpuMemcpyHostToDevice) {
-        allocation = find_allocation(destination, size, false);
-        if (!allocation || allocation->managed) {
-            return remember_error(tgpuErrorInvalidValue);
-        }
-        offset = (u64)destination - allocation->address;
-        status = tgpuMemcpyAsync(runtime_context, allocation->memory,
-                                 offset, (void *)source, size,
-                                 TGPU_MEMCPY_HOST_TO_DEVICE, stream);
-        return remember_error(status);
-    }
-    if (kind == tgpuMemcpyDeviceToHost) {
-        allocation = find_allocation(source, size, false);
-        if (!allocation || allocation->managed) {
-            return remember_error(tgpuErrorInvalidValue);
-        }
-        offset = (u64)source - allocation->address;
-        status = tgpuMemcpyAsync(runtime_context, allocation->memory,
-                                 offset, destination, size,
-                                 TGPU_MEMCPY_DEVICE_TO_HOST, stream);
-        return remember_error(status);
-    }
-    return remember_error(kind == tgpuMemcpyDeviceToDevice
-        ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
+    status = tgpuMemcpyAsync(
+        runtime_context, endpoints.allocation->memory,
+        endpoints.memory_offset, (void *)endpoints.host_pointer, size,
+        endpoints.kind == tgpuMemcpyHostToDevice
+            ? TGPU_MEMCPY_HOST_TO_DEVICE : TGPU_MEMCPY_DEVICE_TO_HOST,
+        stream);
+    return remember_error(status);
 }
 tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
                                      size_t destination_pitch,
@@ -797,10 +802,9 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
                                      tgpuMemcpyKind kind,
                                      tgpuStream_t stream)
 {
-    TgpuRuntimeAllocation *allocation;
+    TgpuRuntimeMemcpyEndpoints endpoints = { 0 };
     size_t destination_span;
     size_t source_span;
-    u64 offset;
     tgpuError_t status;
     if (!destination || !source ||
         runtime_rectangle_span(destination_pitch, width, height,
@@ -813,13 +817,21 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    kind = runtime_resolve_memcpy_kind(destination, destination_span,
-                                       source, source_span, kind);
+    status = runtime_memcpy_endpoints(destination, destination_span,
+                                      source, source_span, kind,
+                                      &endpoints);
+    if (status != tgpuSuccess) {
+        if (runtime_capture.active && capture_find_stream(stream)) {
+            capture_invalidate(tgpuErrorNotSupported);
+            return remember_error(tgpuErrorNotSupported);
+        }
+        return remember_error(status);
+    }
     if (runtime_capture.active && capture_find_stream(stream)) {
         capture_invalidate(tgpuErrorNotSupported);
         return remember_error(tgpuErrorNotSupported);
     }
-    if (kind == tgpuMemcpyHostToHost) {
+    if (endpoints.kind == tgpuMemcpyHostToHost) {
         status = tgpuStreamQuery(runtime_context, stream);
         if (status != tgpuSuccess && status != tgpuErrorNotReady) {
             return remember_error(status);
@@ -830,32 +842,19 @@ tgpuError_t tgpuRuntimeMemcpy2DAsync(void *destination,
         }
         return remember_error(tgpuSuccess);
     }
-    if (kind == tgpuMemcpyHostToDevice) {
-        allocation = find_allocation(destination, destination_span, false);
-        if (!allocation || allocation->managed) {
-            return remember_error(tgpuErrorInvalidValue);
-        }
-        offset = (u64)destination - allocation->address;
-        status = tgpuMemcpy2DAsync(
-            runtime_context, allocation->memory, offset,
-            destination_pitch, (void *)source, source_pitch,
-            width, height, TGPU_MEMCPY_HOST_TO_DEVICE, stream);
-        return remember_error(status);
-    }
-    if (kind == tgpuMemcpyDeviceToHost) {
-        allocation = find_allocation(source, source_span, false);
-        if (!allocation || allocation->managed) {
-            return remember_error(tgpuErrorInvalidValue);
-        }
-        offset = (u64)source - allocation->address;
-        status = tgpuMemcpy2DAsync(
-            runtime_context, allocation->memory, offset,
-            source_pitch, destination, destination_pitch,
-            width, height, TGPU_MEMCPY_DEVICE_TO_HOST, stream);
-        return remember_error(status);
-    }
-    return remember_error(kind == tgpuMemcpyDeviceToDevice
-        ? tgpuErrorNotSupported : tgpuErrorInvalidValue);
+    status = tgpuMemcpy2DAsync(
+        runtime_context, endpoints.allocation->memory,
+        endpoints.memory_offset,
+        endpoints.kind == tgpuMemcpyHostToDevice
+            ? destination_pitch : source_pitch,
+        (void *)endpoints.host_pointer,
+        endpoints.kind == tgpuMemcpyHostToDevice
+            ? source_pitch : destination_pitch,
+        width, height,
+        endpoints.kind == tgpuMemcpyHostToDevice
+            ? TGPU_MEMCPY_HOST_TO_DEVICE : TGPU_MEMCPY_DEVICE_TO_HOST,
+        stream);
+    return remember_error(status);
 }
 tgpuError_t tgpuRuntimeMallocHost(void **pointer, size_t size)
 {
@@ -880,14 +879,7 @@ tgpuError_t tgpuRuntimeMallocHost(void **pointer, size_t size)
         *pointer = NULL;
         return remember_error(status);
     }
-    *slot = (TgpuRuntimeHostRegion) {
-        .active = true,
-        .allocated = true,
-        .context = runtime_context,
-        .host_memory = host_memory,
-        .address = (u64)*pointer,
-        .size = size,
-    };
+    runtime_publish_host_region(slot, host_memory, *pointer, size, true);
     return remember_error(tgpuSuccess);
 }
 tgpuError_t tgpuRuntimeFreeHost(void *pointer)
@@ -938,14 +930,7 @@ tgpuError_t tgpuRuntimeHostRegister(void *pointer, size_t size, u32 flags)
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
-    *slot = (TgpuRuntimeHostRegion) {
-        .active = true,
-        .allocated = false,
-        .context = runtime_context,
-        .host_memory = host_memory,
-        .address = (u64)pointer,
-        .size = size,
-    };
+    runtime_publish_host_region(slot, host_memory, pointer, size, false);
     return remember_error(tgpuSuccess);
 }
 tgpuError_t tgpuRuntimeHostUnregister(void *pointer)

@@ -363,27 +363,51 @@ static bool fast_f32_range(GPGPUState *s, uint32_t offset, uint64_t count)
                         GPGPU_VM_ACCESS_READ |
                         GPGPU_VM_ACCESS_WRITE) != NULL;
 }
+typedef struct GPGPUFastMetadata {
+    uint32_t op;
+    uint8_t arg_words;
+    bool user_context_safe;
+} GPGPUFastMetadata;
+
+#define FAST_META(id, operation, words, safe) \
+    [id] = { operation, words, safe }
+static const GPGPUFastMetadata fast_metadata[
+    GPGPU_FAST_MLP_DOWN_RESIDUAL + 1] = {
+    FAST_META(GPGPU_FAST_RMSNORM, GPGPU_FAST_OP_RMSNORM, 8, true),
+    FAST_META(GPGPU_FAST_GEMM, GPGPU_FAST_OP_NONE, 8, true),
+    FAST_META(GPGPU_FAST_BROADCAST_ADD, GPGPU_FAST_OP_NONE, 8, false),
+    FAST_META(GPGPU_FAST_SILU, GPGPU_FAST_OP_NONE, 8, false),
+    FAST_META(GPGPU_FAST_VMUL, GPGPU_FAST_OP_NONE, 8, false),
+    FAST_META(GPGPU_FAST_ROPE, GPGPU_FAST_OP_ROPE, 8, true),
+    FAST_META(GPGPU_FAST_EMBEDDING, GPGPU_FAST_OP_NONE, 8, true),
+    FAST_META(GPGPU_FAST_ARGMAX, GPGPU_FAST_OP_ARGMAX, 8, true),
+    FAST_META(GPGPU_FAST_QKT_DECODE, GPGPU_FAST_OP_NONE, 8, true),
+    FAST_META(GPGPU_FAST_SOFTMAX_DECODE, GPGPU_FAST_OP_NONE, 8, true),
+    FAST_META(GPGPU_FAST_PV_DECODE, GPGPU_FAST_OP_NONE, 8, true),
+    FAST_META(GPGPU_FAST_MEMCPY, GPGPU_FAST_OP_NONE, 8, false),
+    FAST_META(GPGPU_FAST_SWIGLU, GPGPU_FAST_OP_NONE, 8, false),
+    FAST_META(GPGPU_FAST_GEMM_BIAS, GPGPU_FAST_OP_NONE, 8, true),
+    FAST_META(GPGPU_FAST_QKV_PROJ, GPGPU_FAST_OP_QKV, 16, true),
+    FAST_META(GPGPU_FAST_ATTN_DECODE, GPGPU_FAST_OP_ATTENTION, 16, true),
+    FAST_META(GPGPU_FAST_KV_APPEND, GPGPU_FAST_OP_NONE, 16, true),
+    FAST_META(GPGPU_FAST_GATED_MLP, GPGPU_FAST_OP_GATED_MLP, 16, true),
+    FAST_META(GPGPU_FAST_LM_HEAD_ARGMAX, GPGPU_FAST_OP_LM_HEAD, 16, true),
+    FAST_META(GPGPU_FAST_MLP_DOWN_RESIDUAL,
+              GPGPU_FAST_OP_GATED_MLP, 16, true),
+};
+#undef FAST_META
+
+static const GPGPUFastMetadata *fast_metadata_for_id(uint32_t id)
+{
+    return id < ARRAY_SIZE(fast_metadata) && fast_metadata[id].arg_words
+         ? &fast_metadata[id] : NULL;
+}
+
 static uint32_t fast_op_from_id(uint32_t id)
 {
-    switch (id) {
-    case GPGPU_FAST_RMSNORM:
-        return GPGPU_FAST_OP_RMSNORM;
-    case GPGPU_FAST_QKV_PROJ:
-        return GPGPU_FAST_OP_QKV;
-    case GPGPU_FAST_ROPE:
-        return GPGPU_FAST_OP_ROPE;
-    case GPGPU_FAST_ATTN_DECODE:
-        return GPGPU_FAST_OP_ATTENTION;
-    case GPGPU_FAST_GATED_MLP:
-    case GPGPU_FAST_MLP_DOWN_RESIDUAL:
-        return GPGPU_FAST_OP_GATED_MLP;
-    case GPGPU_FAST_ARGMAX:
-        return GPGPU_FAST_OP_ARGMAX;
-    case GPGPU_FAST_LM_HEAD_ARGMAX:
-        return GPGPU_FAST_OP_LM_HEAD;
-    default:
-        return GPGPU_FAST_OP_NONE;
-    }
+    const GPGPUFastMetadata *metadata = fast_metadata_for_id(id);
+
+    return metadata ? metadata->op : GPGPU_FAST_OP_NONE;
 }
 /* The original compatibility operators below still interpret their embedded
  * tensor addresses as context-0 physical VRAM offsets.  Do not let a user
@@ -393,26 +417,9 @@ static uint32_t fast_op_from_id(uint32_t id)
  * read-only imported BOs. */
 static bool fast_user_context_safe(uint32_t id)
 {
-    switch (id) {
-    case GPGPU_FAST_RMSNORM:
-    case GPGPU_FAST_GEMM:
-    case GPGPU_FAST_ROPE:
-    case GPGPU_FAST_EMBEDDING:
-    case GPGPU_FAST_ARGMAX:
-    case GPGPU_FAST_QKT_DECODE:
-    case GPGPU_FAST_SOFTMAX_DECODE:
-    case GPGPU_FAST_PV_DECODE:
-    case GPGPU_FAST_GEMM_BIAS:
-    case GPGPU_FAST_QKV_PROJ:
-    case GPGPU_FAST_ATTN_DECODE:
-    case GPGPU_FAST_KV_APPEND:
-    case GPGPU_FAST_GATED_MLP:
-    case GPGPU_FAST_LM_HEAD_ARGMAX:
-    case GPGPU_FAST_MLP_DOWN_RESIDUAL:
-        return true;
-    default:
-        return false;
-    }
+    const GPGPUFastMetadata *metadata = fast_metadata_for_id(id);
+
+    return metadata && metadata->user_context_safe;
 }
 static uint32_t fast_op_classify(uint32_t id, const uint32_t *args)
 {
@@ -1942,6 +1949,7 @@ static int fast_memcpy(GPGPUState *s, const uint32_t *args)
 int gpgpu_fast_exec_kernel(GPGPUState *s)
 {
     uint32_t request = s->kernel.shared_mem_size;
+    const GPGPUFastMetadata *metadata;
     int64_t started_ns;
     uint32_t op;
     uint32_t id;
@@ -1949,6 +1957,7 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
         return 0;
     }
     id = request & ~GPGPU_FAST_KERNEL_MASK;
+    metadata = fast_metadata_for_id(id);
     if (s->kernel.context_id != 0 && !fast_user_context_safe(id)) {
         return fast_error(s, id);
     }
@@ -1956,13 +1965,7 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
     s->fast_active_op = op;
     s->fast_pending_vm_check_ns = 0;
     started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
-    uint32_t arg_words =
-        (id == GPGPU_FAST_QKV_PROJ ||
-         id == GPGPU_FAST_ATTN_DECODE ||
-         id == GPGPU_FAST_KV_APPEND ||
-         id == GPGPU_FAST_GATED_MLP ||
-         id == GPGPU_FAST_LM_HEAD_ARGMAX ||
-         id == GPGPU_FAST_MLP_DOWN_RESIDUAL) ? 16 : 8;
+    uint32_t arg_words = metadata ? metadata->arg_words : 8;
     const uint32_t *mapped_args = fast_map(
         s, s->kernel.kernel_args, arg_words * sizeof(uint32_t),
         GPGPU_VM_ACCESS_READ);
