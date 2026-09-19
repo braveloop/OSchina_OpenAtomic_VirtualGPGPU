@@ -106,6 +106,8 @@ ROM Loader → OpenSBI → RVOS ELF Loader → U-mode tgpuqwen
     → Fence → INTx → PLIC → Blocked task wakeup
 ```
 
+8 Hart 冷启动使用显式发布协议：只有 Hart 0 从 Flash 向 DRAM 搬运 OpenSBI、DTB、trusted firmware 和 RVOS，其他 Hart 在 SRAM `0x8000` 等待。OpenSBI cold winner 用 release store 发布搬运完成，所有 Hart 执行 `fence.i` 后再携带真实 `mhartid` 进入 `0x80000000`；QEMU system reset 会先把发布字清零。该边界保证 Hart 0 是 cold boot Hart，Hart 7 仍由 OpenSBI domain 选为 trusted boot Hart。
+
 **KMD 是可信边界。** 它负责校验 task owner、opaque handle generation、GPUVA range、R/W/X 权限、BO/imported/read-only 生命周期和 reset generation；提交普通 64B descriptor 或 GraphExec INDIRECT IB；故障时传播 illegal command、page fault、timeout 和 stale fence。
 
 **GPUVM 是异构地址空间。** CPU 访问用户 VA 或 MMIO VA，GPU 访问 GPUVA。GPUVA 不是 CPU 指针，而是由 KMD 建立的设备虚拟地址；QEMU 设备执行命令时用 context id 选择页表，再把 GPUVA 翻译成 BAR2 VRAM offset。
@@ -190,7 +192,7 @@ tgpuFree(x_device);
 | 权重流量归因 | MLP `63.52%`、LM Head `27.56%`、QKV+O `8.92%` |
 | 用户态完整推理 | 24层 Qwen、U-mode ELF、只读 imported BO、GPU fault=0 |
 
-最近一次完整 U-mode GraphExec/IB 样本：短回归 TTFT `1039 ms`、decode `19.275 tokens/s`；42-token Challenge TTFT `1510 ms`、decode `18.844 tokens/s`；12节点提交微基准 `27.776x`。该数字来自固定8/8 Worker、只读文件 backing、Fast GPUVA 缓存、K=128 微内核和正确 BH/IRQ/WFI 链路；不要与旧内核自测、物理 offset 快路径或异常诊断样本混写。
+第一阶段精简等价性样本的短回归/42-token Challenge decode，从`19.333/19.263 tokens/s`变为三次中位数`19.134/19.106 tokens/s`（约`-1.0%/-0.8%`）。这是特定时点的同机对照，不是当前稳定吞吐：多Hart启动修复后，同一组最终二进制最新三次完整运行中位数为`11.508/11.437 tokens/s`。三次Fast调用数与逻辑字节相同，耗时由`pool_wait_ns`主导且宿主load上升；因此既不宣称稳定保持`19 tokens/s`，也不把新样本直接归因于启动修复。业务核心实际净删312行（不计docs/tests），完整功能门禁与token/faults=0/exit=0保持通过；Graph微基准仅用于调度诊断。
 
 预期尾标记：
 

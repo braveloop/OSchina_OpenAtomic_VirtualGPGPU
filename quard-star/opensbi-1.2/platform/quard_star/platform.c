@@ -8,6 +8,7 @@
  */
 #include <libfdt.h>
 #include <sbi/riscv_asm.h>
+#include <sbi/riscv_barrier.h>
 #include <sbi/sbi_hartmask.h>
 #include <sbi/sbi_platform.h>
 #include <sbi/sbi_string.h>
@@ -87,9 +88,10 @@ fail:
 
 static int quard_star_early_init(bool cold_boot)
 {
+	if (cold_boot)
+		__smp_store_release((volatile u32 *)0x8000, 1);
 
-		return 0;
-
+	return 0;
 }
 
 static int quard_star_final_init(bool cold_boot)

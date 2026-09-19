@@ -2,6 +2,10 @@ OUTPUT_ARCH( "riscv" )  /*输出可执行文件平台*/
 
 ENTRY( _start )         /*程序入口函数*/
 
+PROVIDE(__boot_release = 0x8000);
+ASSERT((__boot_release & 3) == 0,
+       "__boot_release must be four-byte aligned");
+
 MEMORY                  /*定义内存域*/
 { 
     /*定义名为flash的内存域属性以及起始地址，大小等*/

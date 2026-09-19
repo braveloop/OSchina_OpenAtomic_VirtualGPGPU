@@ -10,6 +10,7 @@
 #include "hw/riscv/riscv_hart.h"
 #include "hw/riscv/quard_star.h"
 #include "hw/riscv/boot.h"
+#include "hw/core/loader.h"
 #include "hw/riscv/numa.h"
 #include "hw/intc/riscv_aclint.h"
 #include "hw/intc/sifive_plic.h"
@@ -84,6 +85,7 @@ static void create_memory(MachineState *ms)
     MemoryRegion *dram = g_new0(MemoryRegion, 1);
     MemoryRegion *sram = g_new0(MemoryRegion, 1);
     MemoryRegion *mrom = g_new0(MemoryRegion, 1);
+    const uint32_t boot_release_reset = 0;
 
     memory_region_init_ram(dram, NULL, "quard-star.dram",
                            memmap[QUARD_STAR_DRAM].size, &error_fatal);
@@ -91,6 +93,9 @@ static void create_memory(MachineState *ms)
     memory_region_init_ram(sram, NULL, "quard-star.sram",
                            memmap[QUARD_STAR_SRAM].size, &error_fatal);
     memory_region_add_subregion(sysmem, memmap[QUARD_STAR_SRAM].base, sram);
+    rom_add_blob_fixed("quard-star.boot-release", &boot_release_reset,
+                       sizeof(boot_release_reset),
+                       memmap[QUARD_STAR_SRAM].base);
     memory_region_init_rom(mrom, NULL, "quard-star.mrom",
                            memmap[QUARD_STAR_MROM].size, &error_fatal);
     memory_region_add_subregion(sysmem, memmap[QUARD_STAR_MROM].base, mrom);
