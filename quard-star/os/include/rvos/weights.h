@@ -2,6 +2,8 @@
 #define RVOS_WEIGHTS_H
 
 #include <rvos/types.h>
+#include <rvos/pci.h>
+typedef struct GpuDevice GpuDevice;
 
 #define WEIGHTS_EXPECTED_BASE 0x10000000ULL
 #define WEIGHTS_EXPECTED_SIZE 2520669696ULL
@@ -12,10 +14,10 @@
 #define WEIGHTS_FINAL_NORM_OFFSET 1976127488ULL
 #define WEIGHTS_LM_HEAD_OFFSET 1976131072ULL
 
-int weights_init(void);
-u64 weights_base(void);
-u64 sincos_base(void);
-u64 weights_reserved_end(void);
+int weights_init(GpuDevice *device, const struct PciDevice *pci);
+u64 weights_base(GpuDevice *device);
+u64 sincos_base(GpuDevice *device);
+u64 weights_reserved_end(GpuDevice *device);
 void test_preloaded_resources(void);
 
 #endif

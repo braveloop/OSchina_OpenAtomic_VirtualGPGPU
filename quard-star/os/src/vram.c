@@ -1,14 +1,12 @@
 #include <rvos/os.h>
 #include <rvos/vram.h>
+#include <rvos/gpgpu.h>
 #include <rvos/spinlock.h>
 
 typedef struct {
     u64 next;
     u64 end;
 } VramArena;
-
-static VramArena control_arena;
-static VramArena device_arena;
 
 #define VRAM_FREE_EXTENTS 512
 #define VRAM_CTRL_FREE_EXTENTS 4096
@@ -17,14 +15,32 @@ typedef struct {
     u64 size;
 } VramExtent;
 
-static VramExtent free_extents[VRAM_FREE_EXTENTS];
-static VramExtent control_free_extents[VRAM_CTRL_FREE_EXTENTS];
-static u32 free_extent_count;
-static u32 control_free_extent_count;
-static u64 device_start;
-static u64 device_live_bytes;
-static u64 control_live_bytes;
-static RvosSpinLock vram_lock = RVOS_SPINLOCK_INITIALIZER;
+typedef struct {
+    VramArena control_arena;
+    VramArena device_arena;
+    VramExtent free_extents[VRAM_FREE_EXTENTS];
+    VramExtent control_free_extents[VRAM_CTRL_FREE_EXTENTS];
+    u32 free_extent_count;
+    u32 control_free_extent_count;
+    u64 device_start;
+    u64 device_live_bytes;
+    u64 control_live_bytes;
+    RvosSpinLock lock;
+} VramState;
+
+static VramState states[GPU_MAX_DEVICES];
+
+#define VRAM_STATE() VramState *state = &states[gpu_device_ordinal(device)]
+#define control_arena state->control_arena
+#define device_arena state->device_arena
+#define free_extents state->free_extents
+#define control_free_extents state->control_free_extents
+#define free_extent_count state->free_extent_count
+#define control_free_extent_count state->control_free_extent_count
+#define device_start state->device_start
+#define device_live_bytes state->device_live_bytes
+#define control_live_bytes state->control_live_bytes
+#define vram_lock state->lock
 
 static u64 align_up_u64(u64 value, u64 alignment)
 {
@@ -126,8 +142,9 @@ static int extent_free(VramExtent *extents, u32 *count, u32 limit,
     return 0;
 }
 
-int vram_init(u64 vram_size, u64 zone_b_start)
+int vram_init(GpuDevice *device, u64 vram_size, u64 zone_b_start)
 {
+    VRAM_STATE();
     zone_b_start = align_up_u64(zone_b_start, VRAM_DEV_ALIGN);
     if (zone_b_start == VRAM_ALLOC_FAIL || vram_size < VRAM_CTRL_SIZE ||
         zone_b_start < VRAM_CTRL_SIZE || zone_b_start > vram_size) {
@@ -149,13 +166,14 @@ int vram_init(u64 vram_size, u64 zone_b_start)
     return 0;
 }
 
-u64 vram_alloc_ctrl(size_t size)
+u64 vram_alloc_ctrl(GpuDevice *device, size_t size)
 {
-    return vram_alloc_ctrl_aligned(size, 16);
+    return vram_alloc_ctrl_aligned(device, size, 16);
 }
 
-u64 vram_alloc_ctrl_aligned(size_t size, u64 alignment)
+u64 vram_alloc_ctrl_aligned(GpuDevice *device, size_t size, u64 alignment)
 {
+    VRAM_STATE();
     reg_t flags = spin_lock_irqsave(&vram_lock);
     u64 offset = extent_alloc(control_free_extents,
                               &control_free_extent_count,
@@ -171,8 +189,9 @@ u64 vram_alloc_ctrl_aligned(size_t size, u64 alignment)
     return offset;
 }
 
-int vram_free_ctrl(u64 offset, size_t size)
+int vram_free_ctrl(GpuDevice *device, u64 offset, size_t size)
 {
+    VRAM_STATE();
     reg_t flags = spin_lock_irqsave(&vram_lock);
     int status;
 
@@ -191,8 +210,9 @@ int vram_free_ctrl(u64 offset, size_t size)
     return status;
 }
 
-u64 vram_alloc(size_t size)
+u64 vram_alloc(GpuDevice *device, size_t size)
 {
+    VRAM_STATE();
     u64 rounded = align_up_u64(size, VRAM_DEV_ALIGN);
     reg_t flags;
     u64 offset;
@@ -213,8 +233,9 @@ u64 vram_alloc(size_t size)
     return offset;
 }
 
-int vram_free(u64 offset, size_t size)
+int vram_free(GpuDevice *device, u64 offset, size_t size)
 {
+    VRAM_STATE();
     u64 rounded = align_up_u64(size, VRAM_DEV_ALIGN);
     reg_t flags = spin_lock_irqsave(&vram_lock);
     int status;
@@ -235,8 +256,9 @@ int vram_free(u64 offset, size_t size)
     return status;
 }
 
-u64 vram_device_live_bytes(void)
+u64 vram_device_live_bytes(GpuDevice *device)
 {
+    VRAM_STATE();
     reg_t flags = spin_lock_irqsave(&vram_lock);
     u64 value = device_live_bytes;
 
@@ -244,8 +266,9 @@ u64 vram_device_live_bytes(void)
     return value;
 }
 
-u64 vram_control_live_bytes(void)
+u64 vram_control_live_bytes(GpuDevice *device)
 {
+    VRAM_STATE();
     reg_t flags = spin_lock_irqsave(&vram_lock);
     u64 value = control_live_bytes;
 
@@ -253,11 +276,12 @@ u64 vram_control_live_bytes(void)
     return value;
 }
 
-void vram_selftest(void)
+void vram_selftest(GpuDevice *device)
 {
-    u64 control_a = vram_alloc_ctrl(1);
-    u64 control_b = vram_alloc_ctrl(17);
-    u64 device_a = vram_alloc(1);
+    VRAM_STATE();
+    u64 control_a = vram_alloc_ctrl(device, 1);
+    u64 control_b = vram_alloc_ctrl(device, 17);
+    u64 device_a = vram_alloc(device, 1);
     u64 device_b;
 
     if (control_a == VRAM_ALLOC_FAIL || control_b == VRAM_ALLOC_FAIL ||
@@ -265,8 +289,8 @@ void vram_selftest(void)
         (control_b & 15) || (device_a & (VRAM_DEV_ALIGN - 1))) {
         panic("VRAM arena selftest failed");
     }
-    if (vram_free(device_a, 1) != 0 ||
-        (device_b = vram_alloc(1)) != device_a) {
+    if (vram_free(device, device_a, 1) != 0 ||
+        (device_b = vram_alloc(device, 1)) != device_a) {
         panic("VRAM free/reuse selftest failed");
     }
 

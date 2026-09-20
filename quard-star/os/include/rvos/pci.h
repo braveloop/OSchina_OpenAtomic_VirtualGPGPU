@@ -31,6 +31,7 @@
 
 #define GPGPU_VENDOR_ID 0x1234
 #define GPGPU_DEVICE_ID 0x1337
+#define GPU_MAX_DEVICES 3U
 
 typedef struct {
     u64 addr;
@@ -40,7 +41,7 @@ typedef struct {
     bool prefetch;
 } PciBar;
 
-typedef struct {
+typedef struct PciDevice {
     u8 bus;
     u8 dev;
     u8 func;
@@ -51,8 +52,8 @@ typedef struct {
     PciBar bar[6];
 } PciDevice;
 
-extern PciDevice g_gpu;
-extern bool g_gpu_found;
+extern PciDevice gpu_pci_devices[GPU_MAX_DEVICES];
+extern u32 gpu_pci_device_count;
 
 u32 pci_config_read32(u8 bus, u8 dev, u8 func, u16 off);
 u16 pci_config_read16(u8 bus, u8 dev, u8 func, u16 off);
@@ -60,10 +61,10 @@ u8 pci_config_read8(u8 bus, u8 dev, u8 func, u16 off);
 void pci_config_write32(u8 bus, u8 dev, u8 func, u16 off, u32 value);
 void pci_config_write16(u8 bus, u8 dev, u8 func, u16 off, u16 value);
 
-bool pci_find_device(u16 vendor, u16 device, PciDevice *out);
+u32 pci_find_devices(u16 vendor, u16 device, PciDevice *out, u32 capacity);
 void pci_enable_device(PciDevice *device);
 void pci_dump_device(const PciDevice *device);
 void gpu_map_kernel_mmio(void);
-void gpu_selftest(void);
+void gpu_selftest(const PciDevice *device);
 
 #endif

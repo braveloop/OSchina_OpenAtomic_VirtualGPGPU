@@ -3,10 +3,10 @@
 #include <rvos/mmio.h>
 #include <rvos/gpgpu_abi.h>
 
-void gpu_selftest(void)
+void gpu_selftest(const PciDevice *device)
 {
-    u64 control = g_gpu.bar[0].addr;
-    u64 vram = g_gpu.bar[2].addr;
+    u64 control = device->bar[0].addr;
+    u64 vram = device->bar[2].addr;
     const u32 pattern[4] = {
         0xdeadbeef, 0xcafebabe, 0x12345678, 0xa5a5a5a5
     };

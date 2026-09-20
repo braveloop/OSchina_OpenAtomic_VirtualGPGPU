@@ -12,7 +12,7 @@ void test_gpu_dma(void)
     };
     DmaBuffer source;
     DmaBuffer destination;
-    u64 vram_offset = vram_alloc(DMA_TEST_MAX);
+    u64 vram_offset = vram_alloc(gpu_device_get(0), DMA_TEST_MAX);
 
     if (vram_offset == VRAM_ALLOC_FAIL ||
         dma_alloc_pages(DMA_TEST_ORDER, &source) != 0 ||
@@ -32,9 +32,9 @@ void test_gpu_dma(void)
             destination_words[index] = 0;
         }
         u64 start = r_mtime();
-        if (gpu_dma_copy(source.phys_addr, vram_offset, size, true,
+        if (gpu_dma_copy(gpu_device_get(0), source.phys_addr, vram_offset, size, true,
                          GPU_TIMEOUT_SPINS) != 0 ||
-            gpu_dma_copy(destination.phys_addr, vram_offset, size, false,
+            gpu_dma_copy(gpu_device_get(0), destination.phys_addr, vram_offset, size, false,
                          GPU_TIMEOUT_SPINS) != 0) {
             panic("GPU DMA copy failed");
         }
@@ -52,5 +52,5 @@ void test_gpu_dma(void)
     }
     dma_free_pages(&destination);
     dma_free_pages(&source);
-    gpu_dump_stats();
+    gpu_dump_stats(gpu_device_get(0));
 }

@@ -1,5 +1,6 @@
 #include <rvos/tgpu_runtime_api.h>
 #include <rvos/gpgpu_abi.h>
+#include <rvos/pci.h>
 #include <rvos/string.h>
 /* Access the explicit-context implementation hidden by facade macros. */
 #undef tgpuGetDeviceProperties
@@ -70,12 +71,14 @@ typedef struct {
 typedef struct {
     bool active;
     u32 generation;
+    TgpuContext context;
     u32 node_count;
     TgpuRuntimeGraphNode nodes[TGPU_GRAPH_MAX_NODES];
 } TgpuRuntimeGraph;
 typedef struct {
     bool active;
     u32 generation;
+    TgpuContext context;
     TgpuGraphExecutable kmd_exec;
 } TgpuRuntimeGraphExec;
 typedef struct {
@@ -100,20 +103,31 @@ typedef struct {
     TgpuRuntimeCaptureStream streams[TGPU_RUNTIME_CAPTURE_STREAMS];
     TgpuRuntimeCaptureEvent events[TGPU_RUNTIME_CAPTURE_EVENTS];
 } TgpuRuntimeCapture;
+
+typedef struct {
+    TgpuContext context;
+    TgpuRuntimeAllocation allocations[TGPU_RUNTIME_MAX_ALLOCATIONS];
+    TgpuRuntimeHostRegion host_regions[TGPU_RUNTIME_MAX_HOST_REGIONS];
+    TgpuRuntimeGraph graphs[TGPU_RUNTIME_MAX_GRAPHS];
+    TgpuRuntimeGraphExec graph_execs[TGPU_RUNTIME_MAX_GRAPH_EXECS];
+    TgpuRuntimeCapture capture;
+} TgpuRuntimeDeviceState;
+
 static int runtime_device = -1;
-static TgpuContext runtime_context;
 static tgpuError_t runtime_last_error = tgpuSuccess;
-static TgpuRuntimeAllocation runtime_allocations[
-    TGPU_RUNTIME_MAX_ALLOCATIONS];
-static TgpuRuntimeHostRegion runtime_host_regions[
-    TGPU_RUNTIME_MAX_HOST_REGIONS];
-static TgpuRuntimeGraph runtime_graphs[TGPU_RUNTIME_MAX_GRAPHS];
-static TgpuRuntimeGraphExec runtime_graph_execs[
-    TGPU_RUNTIME_MAX_GRAPH_EXECS];
+static u32 runtime_graph_generation;
+static TgpuRuntimeDeviceState runtime_devices[GPU_MAX_DEVICES];
+#define runtime_state_for_device \
+    runtime_devices[runtime_device < 0 ? 0 : runtime_device]
+#define runtime_context runtime_state_for_device.context
+#define runtime_allocations runtime_state_for_device.allocations
+#define runtime_host_regions runtime_state_for_device.host_regions
+#define runtime_graphs runtime_state_for_device.graphs
+#define runtime_graph_execs runtime_state_for_device.graph_execs
+#define runtime_capture runtime_state_for_device.capture
 /* Topological output is needed only during synchronous Instantiate.  A
  * single workspace avoids duplicating 64 nodes in every executable handle. */
 static TgpuGraphNode runtime_instantiate_nodes[TGPU_GRAPH_MAX_NODES];
-static TgpuRuntimeCapture runtime_capture;
 /* Non-zero initializers stay in .data even on the minimal RVOS ELF loader. */
 static u32 runtime_state = TGPU_RUNTIME_STATE_COLD;
 static void runtime_initialize(void)
@@ -122,13 +136,9 @@ static void runtime_initialize(void)
         return;
     }
     runtime_device = -1;
-    runtime_context = 0;
     runtime_last_error = tgpuSuccess;
-    memset(runtime_allocations, 0, sizeof(runtime_allocations));
-    memset(runtime_host_regions, 0, sizeof(runtime_host_regions));
-    memset(runtime_graphs, 0, sizeof(runtime_graphs));
-    memset(runtime_graph_execs, 0, sizeof(runtime_graph_execs));
-    memset(&runtime_capture, 0, sizeof(runtime_capture));
+    runtime_graph_generation = 0;
+    memset(runtime_devices, 0, sizeof(runtime_devices));
     runtime_state = TGPU_RUNTIME_STATE_READY;
 }
 static tgpuError_t remember_error(tgpuError_t status)
@@ -137,24 +147,33 @@ static tgpuError_t remember_error(tgpuError_t status)
     runtime_last_error = status;
     return status;
 }
+static tgpuError_t ensure_device_context(int device, TgpuContext *context)
+{
+    TgpuRuntimeDeviceState *state;
+    tgpuError_t status;
+
+    runtime_initialize();
+    if (device < 0 || device >= (int)GPU_MAX_DEVICES || !context) {
+        return tgpuErrorInvalidValue;
+    }
+    state = &runtime_devices[device];
+    if (!state->context) {
+        status = tgpuContextCreateOnDevice(&state->context, device);
+        if (status != tgpuSuccess) {
+            state->context = 0;
+            return status;
+        }
+    }
+    *context = state->context;
+    return tgpuSuccess;
+}
 static tgpuError_t ensure_context(void)
 {
-    tgpuError_t status;
     runtime_initialize();
-    if (runtime_context) {
-        return tgpuSuccess;
-    }
     if (runtime_device < 0) {
         runtime_device = 0;
     }
-    if (runtime_device != 0) {
-        return tgpuErrorInvalidValue;
-    }
-    status = tgpuContextCreate(&runtime_context);
-    if (status != tgpuSuccess) {
-        runtime_context = 0;
-    }
-    return status;
+    return ensure_device_context(runtime_device, &runtime_context);
 }
 static TgpuRuntimeAllocation *find_allocation(const void *pointer,
                                               size_t size,
@@ -325,10 +344,13 @@ static void runtime_publish_host_region(TgpuRuntimeHostRegion *slot,
         .size = size,
     };
 }
-static u32 runtime_next_generation(u32 generation)
+static u32 runtime_next_generation(void)
 {
-    generation++;
-    return generation ? generation : 1U;
+    runtime_graph_generation++;
+    if (!runtime_graph_generation) {
+        runtime_graph_generation = 1U;
+    }
+    return runtime_graph_generation;
 }
 static u32 runtime_graph_handle(u32 index, u32 generation)
 {
@@ -352,7 +374,8 @@ static TgpuRuntimeGraph *runtime_get_graph(tgpuGraph_t handle)
     if (runtime_graph_decode(handle, TGPU_RUNTIME_MAX_GRAPHS,
                              &index, &generation) != 0 ||
         !runtime_graphs[index].active ||
-        runtime_graphs[index].generation != generation) {
+        runtime_graphs[index].generation != generation ||
+        runtime_graphs[index].context != runtime_context) {
         return NULL;
     }
     return &runtime_graphs[index];
@@ -365,7 +388,8 @@ static TgpuRuntimeGraphExec *runtime_get_graph_exec(
     if (runtime_graph_decode(handle, TGPU_RUNTIME_MAX_GRAPH_EXECS,
                              &index, &generation) != 0 ||
         !runtime_graph_execs[index].active ||
-        runtime_graph_execs[index].generation != generation) {
+        runtime_graph_execs[index].generation != generation ||
+        runtime_graph_execs[index].context != runtime_context) {
         return NULL;
     }
     return &runtime_graph_execs[index];
@@ -528,41 +552,51 @@ tgpuError_t tgpuGetDeviceCount(int *count)
     if (!count) {
         return remember_error(tgpuErrorInvalidValue);
     }
-    status = tgpuGetDeviceProperties(&properties);
-    *count = status == tgpuSuccess ? 1 : 0;
+    status = tgpuGetDevicePropertiesRaw(&properties, 0);
+    *count = status == tgpuSuccess ? (int)properties.device_count : 0;
     return remember_error(status);
 }
 tgpuError_t tgpuRuntimeGetDeviceProperties(tgpuDeviceProp *properties,
                                            int device)
 {
     runtime_initialize();
-    if (!properties || device != 0) {
+    if (!properties || device < 0) {
         return remember_error(tgpuErrorInvalidValue);
     }
-    return remember_error(tgpuGetDeviceProperties(properties));
+    return remember_error(tgpuGetDevicePropertiesRaw(properties, device));
 }
 tgpuError_t tgpuSetDevice(int device)
 {
+    TgpuContext context;
     tgpuError_t status;
+    TgpuDeviceProperties properties;
+
     runtime_initialize();
-    if (device != 0 || (runtime_context && runtime_device != device)) {
+    if (device < 0 || tgpuGetDevicePropertiesRaw(&properties, device) !=
+                      tgpuSuccess) {
         return remember_error(tgpuErrorInvalidValue);
     }
-    runtime_device = device;
-    status = ensure_context();
+    if (runtime_device >= 0 && runtime_device != device &&
+        runtime_capture.active) {
+        return remember_error(tgpuErrorNotSupported);
+    }
+    status = ensure_device_context(device, &context);
+    if (status == tgpuSuccess) {
+        runtime_device = device;
+    }
     return remember_error(status);
 }
 tgpuError_t tgpuGetDevice(int *device)
 {
-    tgpuError_t status;
+    runtime_initialize();
     if (!device) {
         return remember_error(tgpuErrorInvalidValue);
     }
-    status = ensure_context();
-    if (status == tgpuSuccess) {
-        *device = runtime_device;
+    if (runtime_device < 0) {
+        runtime_device = 0;
     }
-    return remember_error(status);
+    *device = runtime_device;
+    return remember_error(tgpuSuccess);
 }
 tgpuError_t tgpuGetCurrentContext(TgpuContext *context)
 {
@@ -881,37 +915,38 @@ tgpuError_t tgpuRuntimeMemPoolGetAttribute(tgpuMemPool_t pool,
 }
 tgpuError_t tgpuRuntimeDeviceSetMemPool(int device, tgpuMemPool_t pool)
 {
-    tgpuError_t status = ensure_context();
+    TgpuContext context;
+    tgpuError_t status = ensure_device_context(device, &context);
 
-    if (device != 0 || !pool || status != tgpuSuccess) {
+    if (!pool || status != tgpuSuccess) {
         return remember_error(status != tgpuSuccess
                             ? status : tgpuErrorInvalidValue);
     }
-    return remember_error(tgpuDeviceSetMemPoolRaw(
-        runtime_context, device, pool));
+    return remember_error(tgpuDeviceSetMemPoolRaw(context, device, pool));
 }
 tgpuError_t tgpuRuntimeDeviceGetMemPool(tgpuMemPool_t *pool, int device)
 {
-    tgpuError_t status = ensure_context();
+    TgpuContext context;
+    tgpuError_t status = ensure_device_context(device, &context);
 
-    if (!pool || device != 0 || status != tgpuSuccess) {
+    if (!pool || status != tgpuSuccess) {
         return remember_error(status != tgpuSuccess
                             ? status : tgpuErrorInvalidValue);
     }
-    return remember_error(tgpuDeviceGetMemPoolRaw(
-        runtime_context, device, pool));
+    return remember_error(tgpuDeviceGetMemPoolRaw(context, device, pool));
 }
 tgpuError_t tgpuRuntimeDeviceGetDefaultMemPool(tgpuMemPool_t *pool,
                                                int device)
 {
-    tgpuError_t status = ensure_context();
+    TgpuContext context;
+    tgpuError_t status = ensure_device_context(device, &context);
 
-    if (!pool || device != 0 || status != tgpuSuccess) {
+    if (!pool || status != tgpuSuccess) {
         return remember_error(status != tgpuSuccess
                             ? status : tgpuErrorInvalidValue);
     }
     return remember_error(tgpuDeviceGetDefaultMemPoolRaw(
-        runtime_context, device, pool));
+        context, device, pool));
 }
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
                               size_t size, tgpuMemcpyKind kind)
@@ -1294,8 +1329,8 @@ tgpuError_t tgpuRuntimeStreamEndCapture(tgpuStream_t stream,
         for (u32 index = 0; index < TGPU_RUNTIME_MAX_GRAPHS; index++) {
             if (!runtime_graphs[index].active) {
                 slot = &runtime_graphs[index];
-                slot->generation = runtime_next_generation(
-                    slot->generation);
+                slot->generation = runtime_next_generation();
+                slot->context = runtime_context;
                 slot->active = true;
                 slot->node_count = runtime_capture.node_count;
                 memcpy(slot->nodes, runtime_capture.nodes,
@@ -1461,8 +1496,8 @@ tgpuError_t tgpuRuntimeGraphInstantiate(tgpuGraphExec_t *graph_exec,
     for (u32 index = 0; index < TGPU_RUNTIME_MAX_GRAPH_EXECS; index++) {
         if (!runtime_graph_execs[index].active) {
             destination = &runtime_graph_execs[index];
-            destination->generation = runtime_next_generation(
-                destination->generation);
+            destination->generation = runtime_next_generation();
+            destination->context = runtime_context;
             break;
         }
     }

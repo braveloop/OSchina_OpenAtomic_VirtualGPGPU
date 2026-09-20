@@ -63,11 +63,9 @@ static int probe_bar(PciDevice *device, int index)
     return is_64 ? 2 : 1;
 }
 
-static bool assign_bars(PciDevice *device)
+static bool assign_bars(PciDevice *device, u64 *next32, u64 *next64)
 {
-    u64 next32 = PCIE_MMIO_BASE;
     u64 end32 = PCIE_MMIO_BASE + PCIE_MMIO_SIZE;
-    u64 next64 = PCIE_MMIO_HIGH_BASE;
     u64 end64 = PCIE_MMIO_HIGH_BASE + PCIE_MMIO_HIGH_SIZE;
 
     for (int index = 0; index < 6; ) {
@@ -80,8 +78,8 @@ static bool assign_bars(PciDevice *device)
         }
 
         bool use_high = bar->is_64 && bar->prefetch;
-        u64 address = use_high ? align_up_u64(next64, bar->size)
-                               : align_up_u64(next32, bar->size);
+        u64 address = use_high ? align_up_u64(*next64, bar->size)
+                               : align_up_u64(*next32, bar->size);
         u64 limit = use_high ? end64 : end32;
         if (address + bar->size < address ||
             address + bar->size > limit) {
@@ -110,9 +108,9 @@ static bool assign_bars(PciDevice *device)
 
         bar->addr = address;
         if (use_high) {
-            next64 = address + bar->size;
+            *next64 = address + bar->size;
         } else {
-            next32 = address + bar->size;
+            *next32 = address + bar->size;
         }
         index += slots;
     }
@@ -120,21 +118,14 @@ static bool assign_bars(PciDevice *device)
     return true;
 }
 
-bool pci_find_device(u16 vendor, u16 device, PciDevice *out)
+u32 pci_find_devices(u16 vendor, u16 device, PciDevice *out, u32 capacity)
 {
-    out->bus = 0;
-    out->dev = 0;
-    out->func = 0;
-    out->vendor_id = 0;
-    out->device_id = 0;
-    out->int_pin = 0;
-    out->plic_irq = 0;
-    for (int index = 0; index < 6; index++) {
-        out->bar[index].addr = 0;
-        out->bar[index].size = 0;
-        out->bar[index].is_64 = false;
-        out->bar[index].is_io = false;
-        out->bar[index].prefetch = false;
+    u64 next32 = PCIE_MMIO_BASE;
+    u64 next64 = PCIE_MMIO_HIGH_BASE;
+    u32 count = 0;
+
+    if (!out || !capacity) {
+        return 0;
     }
 
     for (u8 dev = 0; dev < 32; dev++) {
@@ -159,11 +150,18 @@ bool pci_find_device(u16 vendor, u16 device, PciDevice *out)
                 continue;
             }
 
-            out->bus = 0;
-            out->dev = dev;
-            out->func = func;
-            out->vendor_id = found_vendor;
-            out->device_id = found_device;
+            if (count == capacity) {
+                return count;
+            }
+
+            PciDevice *found = &out[count];
+            memset(found, 0, sizeof(*found));
+
+            found->bus = 0;
+            found->dev = dev;
+            found->func = func;
+            found->vendor_id = found_vendor;
+            found->device_id = found_device;
 
             u16 command = pci_config_read16(
                 0, dev, func, PCI_CFG_COMMAND);
@@ -171,24 +169,24 @@ bool pci_find_device(u16 vendor, u16 device, PciDevice *out)
                 command & ~(PCI_CMD_IO_SPACE | PCI_CMD_MEM_SPACE));
 
             for (int index = 0; index < 6; ) {
-                index += probe_bar(out, index);
+                index += probe_bar(found, index);
             }
-            if (!assign_bars(out)) {
+            if (!assign_bars(found, &next32, &next64)) {
                 pci_config_write16(0, dev, func, PCI_CFG_COMMAND, command);
-                return false;
+                return count;
             }
 
-            out->int_pin = pci_config_read8(
+            found->int_pin = pci_config_read8(
                 0, dev, func, PCI_CFG_INT_PIN);
-            if (out->int_pin >= 1 && out->int_pin <= 4) {
-                out->plic_irq = PCIE_IRQ_BASE +
-                    ((dev + out->int_pin - 1) % 4);
+            if (found->int_pin >= 1 && found->int_pin <= 4) {
+                found->plic_irq = PCIE_IRQ_BASE +
+                    ((dev + found->int_pin - 1) % 4);
             }
-            return true;
+            count++;
         }
     }
 
-    return false;
+    return count;
 }
 
 void pci_enable_device(PciDevice *device)

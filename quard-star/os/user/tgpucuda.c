@@ -19,6 +19,179 @@ typedef struct {
     u32 c;
 } TgpuFacadeVecAddArgs;
 
+static int run_multigpu_test(int device_count)
+{
+    void *pointers[3] = { 0 };
+    void *managed[2] = { 0 };
+    u32 *pinned[2] = { 0 };
+    u32 inputs[3] = { 101, 202, 303 };
+    u32 outputs[3] = { 0 };
+    tgpuDeviceProp properties;
+    tgpuMemPoolProps pool_properties = { 0 };
+    tgpuMemPool_t pools[2] = { 0 };
+    tgpuStream_t streams[2] = { 0 };
+    tgpuGraph_t graphs[2] = { 0 };
+    TgpuManagedRequest managed_info;
+    u64 pool_threshold = 0;
+
+    if (device_count == 1) {
+        if (tgpuSetDevice(1) != tgpuErrorInvalidValue ||
+            tgpuPeekAtLastError() != tgpuErrorInvalidValue ||
+            tgpuGetLastError() != tgpuErrorInvalidValue ||
+            tgpuPeekAtLastError() != tgpuSuccess) {
+            return -1;
+        }
+        return 0;
+    }
+    if (device_count != 3) {
+        return -2;
+    }
+    for (int device = 0; device < 3; device++) {
+        tgpuError_t status = tgpuGetDeviceProperties(&properties, device);
+        u32 expected_bdf = ((u32)device + 1U) << 8;
+        u64 expected_bar2 = ((u64)device + 4ULL) << 32;
+
+        if (status != tgpuSuccess || properties.device_count != 3 ||
+            properties.device != (u32)device ||
+            properties.vram_size != 0x100000000ULL ||
+            properties.pci_bdf != expected_bdf ||
+            properties.bar2 != expected_bar2 ||
+            properties.plic_irq != (u32)(device + 15)) {
+            printf("TGPU MULTIGPU PROPERTIES FAIL device=%d status=%d "
+                   "count=%d ordinal=%d vram=%lx bdf=%x bar2=%lx irq=%d\n",
+                   device, status, properties.device_count,
+                   properties.device, properties.vram_size,
+                   properties.pci_bdf, properties.bar2,
+                   properties.plic_irq);
+            return -3 - device;
+        }
+        status = tgpuSetDevice(device);
+        if (status != tgpuSuccess) {
+            printf("TGPU MULTIGPU SET FAIL device=%d status=%d\n",
+                   device, status);
+            return -3 - device;
+        }
+        status = tgpuMalloc(&pointers[device], sizeof(inputs[device]));
+        if (status != tgpuSuccess) {
+            printf("TGPU MULTIGPU MALLOC FAIL device=%d status=%d\n",
+                   device, status);
+            return -3 - device;
+        }
+        status = tgpuMemcpyAsync(pointers[device], &inputs[device],
+                                 sizeof(inputs[device]),
+                                 tgpuMemcpyHostToDevice,
+                                 TGPU_STREAM_DEFAULT);
+        if (status != tgpuSuccess) {
+            printf("TGPU MULTIGPU H2D FAIL device=%d status=%d\n",
+                   device, status);
+            return -3 - device;
+        }
+    }
+    if (pointers[0] != pointers[1] || pointers[1] != pointers[2]) {
+        return -6;
+    }
+    for (int device = 2; device >= 0; device--) {
+        if (tgpuSetDevice(device) != tgpuSuccess ||
+            tgpuDeviceSynchronize() != tgpuSuccess ||
+            tgpuMemcpy(&outputs[device], pointers[device],
+                       sizeof(outputs[device]), tgpuMemcpyDeviceToHost) !=
+                tgpuSuccess || outputs[device] != inputs[device]) {
+            return -7 - device;
+        }
+    }
+    if (tgpuSetDevice(0) != tgpuSuccess) {
+        return -10;
+    }
+    pool_properties.allocType = tgpuMemAllocationTypePinned;
+    pool_properties.handleTypes = tgpuMemHandleTypeNone;
+    pool_properties.location.type = tgpuMemLocationTypeDevice;
+    for (int device = 0; device < 2; device++) {
+        tgpuError_t status;
+
+        pool_properties.location.id = device;
+        status = tgpuSetDevice(device);
+        if (status == tgpuSuccess) {
+            status = tgpuMallocManaged(&managed[device],
+                                       GPGPU_VM_PAGE_SIZE);
+        }
+        if (status == tgpuSuccess) {
+            status = tgpuMallocHost((void **)&pinned[device], sizeof(u32));
+        }
+        if (status == tgpuSuccess) {
+            status = tgpuMemPoolCreate(&pools[device], &pool_properties);
+        }
+        if (status == tgpuSuccess) {
+            status = tgpuStreamCreate(&streams[device]);
+        }
+        if (status == tgpuSuccess) {
+            status = tgpuStreamBeginCapture(streams[device],
+                                            tgpuStreamCaptureModeGlobal);
+        }
+        if (status == tgpuSuccess) {
+            *pinned[device] = inputs[device];
+            status = tgpuMemcpyAsync(pointers[device], pinned[device],
+                                     sizeof(inputs[device]),
+                                     tgpuMemcpyHostToDevice,
+                                     streams[device]);
+        }
+        if (status == tgpuSuccess) {
+            status = tgpuStreamEndCapture(streams[device],
+                                          &graphs[device]);
+        }
+        if (status != tgpuSuccess) {
+            printf("TGPU MULTIGPU ISOLATION SETUP FAIL device=%d status=%d "
+                   "managed=%lx pinned=%lx pool=%x stream=%x graph=%x\n",
+                   device, status, (u64)managed[device],
+                   (u64)pinned[device], pools[device], streams[device],
+                   graphs[device]);
+            return -15 - device;
+        }
+    }
+    memset(&managed_info, 0, sizeof(managed_info));
+    if (managed[0] == managed[1] || pinned[0] == pinned[1] ||
+        pools[0] == pools[1] || streams[0] == streams[1] ||
+        graphs[0] == graphs[1] ||
+        tgpuRuntimeManagedGetInfo(managed[0], &managed_info) !=
+            tgpuErrorInvalidValue ||
+        tgpuMemPoolGetAttribute(pools[0],
+            tgpuMemPoolAttrReleaseThreshold, &pool_threshold) !=
+            tgpuErrorInvalidValue ||
+        tgpuGraphDestroy(graphs[0]) != tgpuErrorInvalidValue ||
+        tgpuStreamDestroy(streams[0]) != tgpuErrorInvalidValue ||
+        tgpuFreeHost(pinned[0]) != tgpuErrorInvalidValue ||
+        tgpuGraphDestroy(graphs[1]) != tgpuSuccess ||
+        tgpuStreamDestroy(streams[1]) != tgpuSuccess ||
+        tgpuMemPoolDestroy(pools[1]) != tgpuSuccess ||
+        tgpuFreeHost(pinned[1]) != tgpuSuccess ||
+        tgpuFree(managed[1]) != tgpuSuccess ||
+        tgpuSetDevice(0) != tgpuSuccess) {
+        return -17;
+    }
+    memset(&managed_info, 0, sizeof(managed_info));
+    if (tgpuRuntimeManagedGetInfo(managed[0], &managed_info) != tgpuSuccess ||
+        tgpuGraphDestroy(graphs[0]) != tgpuSuccess ||
+        tgpuStreamDestroy(streams[0]) != tgpuSuccess ||
+        tgpuMemPoolDestroy(pools[0]) != tgpuSuccess ||
+        tgpuFreeHost(pinned[0]) != tgpuSuccess ||
+        tgpuFree(managed[0]) != tgpuSuccess) {
+        return -18;
+    }
+    for (int device = 0; device < 3; device++) {
+        if (tgpuSetDevice(device) != tgpuSuccess ||
+            tgpuFree(pointers[device]) != tgpuSuccess) {
+            return -11 - device;
+        }
+    }
+    if (tgpuSetDevice(0) != tgpuSuccess) {
+        return -14;
+    }
+    printf("TGPU MULTIGPU PASS count=3 switch=0-1-2-0 gpuva=%lx "
+           "values=%d,%d,%d inflight=3 "
+           "isolation=memory-fence-irq-managed-pool-graph\n",
+           (u64)pointers[0], outputs[0], outputs[1], outputs[2]);
+    return 0;
+}
+
 static int run_cuda_facade_test(void)
 {
     tgpuDeviceProp properties;
@@ -109,7 +282,7 @@ static int run_cuda_facade_test(void)
     } pool_boolean;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
-        device_count != 1) {
+        (device_count != 1 && device_count != 3)) {
         return -101;
     }
     if (tgpuSetDevice(0) != tgpuSuccess) {
@@ -910,10 +1083,10 @@ static int run_cuda_facade_test(void)
         return -10;
     }
 
-    if (tgpuSetDevice(1) != tgpuErrorInvalidValue ||
-        tgpuPeekAtLastError() != tgpuErrorInvalidValue ||
-        tgpuGetLastError() != tgpuErrorInvalidValue ||
-        tgpuPeekAtLastError() != tgpuSuccess) {
+    int multigpu_status = run_multigpu_test(device_count);
+    if (multigpu_status != 0) {
+        printf("TGPU MULTIGPU FAIL status=%d device_count=%d\n",
+               multigpu_status, device_count);
         return -11;
     }
 

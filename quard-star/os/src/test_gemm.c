@@ -39,18 +39,18 @@ void test_gemm(void)
     const GpuKernelBlob *kernel = gpu_kernel_blob(GPU_KERNEL_GEMM);
     size_t kernel_size = (size_t)kernel->end - (size_t)kernel->start;
 
-    gpu_upload(kernel_offset, kernel->start, kernel_size);
-    gpu_upload(a_offset, a, sizeof(a));
-    gpu_upload(b_offset, b, sizeof(b));
-    gpu_upload(c_offset, c, sizeof(c));
-    gpu_upload(args_offset, &args, sizeof(args));
+    gpu_upload(gpu_device_get(0), kernel_offset, kernel->start, kernel_size);
+    gpu_upload(gpu_device_get(0), a_offset, a, sizeof(a));
+    gpu_upload(gpu_device_get(0), b_offset, b, sizeof(b));
+    gpu_upload(gpu_device_get(0), c_offset, c, sizeof(c));
+    gpu_upload(gpu_device_get(0), args_offset, &args, sizeof(args));
 
-    if (gpu_launch(kernel_offset, args_offset, grid, block, 0) != 0 ||
-        gpu_wait_done(GPU_TIMEOUT_SPINS) != 0) {
+    if (gpu_launch(gpu_device_get(0), kernel_offset, args_offset, grid, block, 0) != 0 ||
+        gpu_wait_done(gpu_device_get(0), GPU_TIMEOUT_SPINS) != 0) {
         panic("gemm launch failed");
     }
 
-    gpu_download(c, c_offset, sizeof(c));
+    gpu_download(gpu_device_get(0), c, c_offset, sizeof(c));
     for (int index = 0; index < 4; index++) {
         if (c[index] != expected[index]) {
             printk("GEMM fail index=%d want=%x got=%x\n",

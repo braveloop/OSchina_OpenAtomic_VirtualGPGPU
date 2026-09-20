@@ -21,12 +21,12 @@ static u32 copy_sample(u32 source)
     MemcpyDevArgs args = { source, destination, 1 };
     u32 result = 0;
 
-    gpu_upload(args_offset, &args, sizeof(args));
-    if (gpu_launch(kernel_offset, args_offset, grid, block, 0) != 0 ||
-        gpu_wait_done(GPU_TIMEOUT_SPINS) != 0) {
+    gpu_upload(gpu_device_get(0), args_offset, &args, sizeof(args));
+    if (gpu_launch(gpu_device_get(0), kernel_offset, args_offset, grid, block, 0) != 0 ||
+        gpu_wait_done(gpu_device_get(0), GPU_TIMEOUT_SPINS) != 0) {
         panic("preload sample copy failed");
     }
-    gpu_download(&result, destination, sizeof(result));
+    gpu_download(gpu_device_get(0), &result, destination, sizeof(result));
     return result;
 }
 
@@ -46,11 +46,11 @@ void test_preloaded_resources(void)
         0x3f800000, 0x00000000, 0x3f0a5140, 0x3f576aa4
     };
 
-    gpu_upload(kernel_offset, _binary_memcpy_dev_bin_start, kernel_size);
+    gpu_upload(gpu_device_get(0), kernel_offset, _binary_memcpy_dev_bin_start, kernel_size);
 
     for (int index = 0; index < 4; index++) {
         u32 value = copy_sample(
-            (u32)(weights_base() + weight_offsets[index]));
+            (u32)(weights_base(gpu_device_get(0)) + weight_offsets[index]));
         if (value != weight_expected[index]) {
             printk("WEIGHT sample=%d want=%x got=%x\n",
                    index, weight_expected[index], value);
@@ -60,7 +60,7 @@ void test_preloaded_resources(void)
 
     for (int index = 0; index < 4; index++) {
         u32 value = copy_sample(
-            (u32)(sincos_base() + sincos_offsets[index]));
+            (u32)(sincos_base(gpu_device_get(0)) + sincos_offsets[index]));
         if (value != sincos_expected[index]) {
             printk("SINCOS sample=%d want=%x got=%x\n",
                    index, sincos_expected[index], value);

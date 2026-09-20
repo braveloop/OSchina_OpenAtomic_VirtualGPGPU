@@ -21,26 +21,30 @@ static u64 plic_context_addr(u32 context)
 
 void plic_init(void)
 {
-    u32 irq = g_gpu.plic_irq;
-    u64 enable;
-    u32 bits;
-
-    if (!g_gpu_found || !irq || irq >= 127U) {
+    if (!gpu_pci_device_count) {
         panic("PLIC: invalid GPGPU IRQ");
     }
+    for (u32 ordinal = 0; ordinal < gpu_pci_device_count; ordinal++) {
+        u32 irq = gpu_pci_devices[ordinal].plic_irq;
+        u64 enable;
+        u32 bits;
 
-    mmio_write32(PLIC_BASE + PLIC_PRIORITY_BASE + (u64)irq * 4U, 1U);
-    enable = plic_enable_addr(PLIC_HART0_S_CONTEXT, irq);
-    bits = mmio_read32(enable);
-    mmio_write32(enable, bits | (1U << (irq & 31U)));
+        if (!irq || irq >= 127U) {
+            panic("PLIC: invalid GPGPU IRQ");
+        }
+        mmio_write32(PLIC_BASE + PLIC_PRIORITY_BASE + (u64)irq * 4U, 1U);
+        enable = plic_enable_addr(PLIC_HART0_S_CONTEXT, irq);
+        bits = mmio_read32(enable);
+        mmio_write32(enable, bits | (1U << (irq & 31U)));
+        printk("PLIC GPU IRQ PASS ordinal=%d irq=%d context=%d enable=%lx claim=%lx\n",
+               ordinal, irq, PLIC_HART0_S_CONTEXT, enable,
+               plic_context_addr(PLIC_HART0_S_CONTEXT) + 4U);
+    }
     mmio_write32(plic_context_addr(PLIC_HART0_S_CONTEXT), 0U);
     mmio_mb();
 
     w_sie(r_sie() | SIE_SEIE);
     w_sstatus(r_sstatus() | (1UL << 1));
-    printk("PLIC GPU IRQ PASS irq=%d context=%d enable=%lx claim=%lx\n",
-           irq, PLIC_HART0_S_CONTEXT, enable,
-           plic_context_addr(PLIC_HART0_S_CONTEXT) + 4U);
 }
 
 void plic_handle_external(void)
@@ -54,9 +58,15 @@ void plic_handle_external(void)
     }
 
     external_events++;
-    if (g_gpu_found && irq == g_gpu.plic_irq) {
-        gpu_handle_irq();
-    } else {
+    bool handled = false;
+    for (u32 ordinal = 0; ordinal < gpu_pci_device_count; ordinal++) {
+        if (irq == gpu_pci_devices[ordinal].plic_irq) {
+            gpu_handle_irq_ordinal(ordinal);
+            handled = true;
+            break;
+        }
+    }
+    if (!handled) {
         spurious_events++;
     }
 

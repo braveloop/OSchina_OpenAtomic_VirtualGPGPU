@@ -13,20 +13,30 @@ int tgpuInit(void)
 }
 int tgpuGetDeviceProperties(TgpuDeviceProperties *properties)
 {
-    if (!properties) {
+    return tgpuGetDevicePropertiesRaw(properties, 0);
+}
+int tgpuGetDevicePropertiesRaw(TgpuDeviceProperties *properties, int device)
+{
+    if (!properties || device < 0) {
         return TGPU_ERROR_INVALID;
     }
     memset(properties, 0, sizeof(*properties));
     properties->version = TGPU_UAPI_VERSION;
+    properties->device = (u32)device;
     return call_gpu(TGPU_OP_DEVICE_GET, properties, sizeof(*properties));
 }
 int tgpuContextCreate(TgpuContext *context)
 {
+    return tgpuContextCreateOnDevice(context, 0);
+}
+int tgpuContextCreateOnDevice(TgpuContext *context, int device)
+{
     TgpuContextRequest request = {
         .version = TGPU_UAPI_VERSION,
+        .device = (u32)device,
     };
     int status;
-    if (!context) {
+    if (!context || device < 0) {
         return TGPU_ERROR_INVALID;
     }
     status = call_gpu(TGPU_OP_CONTEXT_CREATE, &request, sizeof(request));
@@ -154,7 +164,8 @@ int tgpuMemPoolCreateRaw(TgpuContext context, TgpuMemPool *pool,
         return TGPU_ERROR_INVALID;
     }
     *pool = 0;
-    return mem_pool_control(TGPU_OP_MEM_POOL_CREATE, context, pool, 0,
+    return mem_pool_control(TGPU_OP_MEM_POOL_CREATE, context, pool,
+                            location_id,
                             0, NULL, allocation_type, handle_types,
                             location_type, location_id);
 }

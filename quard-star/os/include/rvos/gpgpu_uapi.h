@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          13U
+#define TGPU_UAPI_VERSION          14U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -167,7 +167,9 @@ typedef enum {
 
 typedef struct {
     u32 version;
+    u32 device;
     u32 abi_version;
+    u32 device_count;
     u64 vram_size;
     u32 max_threads_per_block;
     u32 max_grid_blocks;
@@ -178,12 +180,19 @@ typedef struct {
     u32 gpu_page_size;
     u32 gpu_va_bits;
     u32 capabilities;
+    u32 pci_bdf;
+    u32 plic_irq;
     u32 reserved;
+    u64 bar0;
+    u64 bar2;
+    u64 bar4;
 } TgpuDeviceProperties;
 
 typedef struct {
     u32 version;
+    u32 device;
     TgpuContext context;
+    u32 reserved;
 } TgpuContextRequest;
 
 /*
@@ -516,9 +525,9 @@ typedef struct {
     u64 reserved;
 } TgpuVmStats;
 
-_Static_assert(sizeof(TgpuDeviceProperties) == 56,
+_Static_assert(sizeof(TgpuDeviceProperties) == 96,
                "TgpuDeviceProperties UAPI size changed");
-_Static_assert(sizeof(TgpuContextRequest) == 8,
+_Static_assert(sizeof(TgpuContextRequest) == 16,
                "TgpuContextRequest UAPI size changed");
 _Static_assert(sizeof(TgpuDeviceSynchronizeRequest) == 24,
                "TgpuDeviceSynchronizeRequest UAPI size changed");

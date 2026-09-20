@@ -18,6 +18,12 @@ WARP_WORKERS=8
 RESIDENT_WARPS_PER_SM=8
 GLOBAL_MEM_LATENCY_CYCLES=32
 TRACE_INTERRUPTS=${RVOSGPGPU_TRACE_INTERRUPTS:-0}
+DEVICE_COUNT=${RVOSGPGPU_DEVICE_COUNT:-3}
+
+if [ "$DEVICE_COUNT" != 1 ] && [ "$DEVICE_COUNT" != 3 ]; then
+    echo 'ERROR: RVOSGPGPU_DEVICE_COUNT must be 1 or 3' >&2
+    exit 1
+fi
 
 for required in "$QEMU" "$FW" "$MODEL" "$SINCOS"; do
     test -e "$required" || { echo "ERROR: missing $required; run ./rvosgpgpu.sh build" >&2; exit 1; }
@@ -35,13 +41,20 @@ trace_args=()
 if [ "$TRACE_INTERRUPTS" = 1 ]; then
     trace_args=(-d int -D "$TRACE")
 fi
-DEVICE="gpgpu,vram_size=4294967296,addr=1.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS,resident_warps_per_sm=$RESIDENT_WARPS_PER_SM,global_mem_latency_cycles=$GLOBAL_MEM_LATENCY_CYCLES"
+device_args=()
+for ((ordinal = 0; ordinal < DEVICE_COUNT; ordinal++)); do
+    slot=$((ordinal + 1))
+    device_args+=(
+        -device
+        "gpgpu,vram_size=4294967296,addr=${slot}.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS,resident_warps_per_sm=$RESIDENT_WARPS_PER_SM,global_mem_latency_cycles=$GLOBAL_MEM_LATENCY_CYCLES"
+    )
+done
 serial_text() {
     tr -d '\000\r' < "$SERIAL"
 }
 "$QEMU" -M quard-star -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
-    -device "$DEVICE" -display none \
+    "${device_args[@]}" -display none \
     -serial "file:$SERIAL" -serial null -serial null \
     -monitor none -parallel none "${trace_args[@]}" &
 qemu_pid=$!
@@ -145,7 +158,7 @@ until serial_text |
 done
 cuda_facade_deadline=$((SECONDS + 60))
 until serial_text |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=13 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=14 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
     if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1
@@ -158,6 +171,12 @@ until serial_text |
 done
 serial_text |
     grep -Eq '^TGPU MEMPOOL PASS default=[0-9a-f]+ custom=[0-9a-f]+ same_stream=1 event_reuse=1 policy_split=1 reserved_high=[1-9][0-9]* used_high=[1-9][0-9]* capture_reject=1 graph_busy=1 zero_noop=1 attr_validation=1 unsupported_free=1$'
+if [ "$DEVICE_COUNT" = 3 ]; then
+    serial_text |
+        grep -Eq '^TGPU MULTIGPU PASS count=3 switch=0-1-2-0 gpuva=[0-9a-f]+ values=101,202,303 inflight=3 isolation=memory-fence-irq-managed-pool-graph$'
+    serial_text |
+        grep -Eq '^GPU MULTI RESET PASS target=1 before=2,1,1 after=2,2,1 survivors=0,2$'
+fi
 serial_text |
     grep -Eq '^TGPU GRAPH PERF rounds=8 nodes=12 ordinary_submit_us=[1-9][0-9]* graph_submit_us=[1-9][0-9]* submit_speedup_milli=[1-9][0-9]*$'
 serial_text | grep '^TGPU GRAPH PERF '
@@ -170,7 +189,7 @@ serial_text |
 serial_text |
     grep -Eq '^GPU SCHED WAIT PASS seq=[0-9a-f]+ blocks=0*[1-9a-f][0-9a-f]* wakes=0*[1-9a-f][0-9a-f]* switches=0*[1-9a-f][0-9a-f]*$'
 serial_text |
-    grep -Eq '^PLIC GPU IRQ PASS irq=15 context=1 '
+    grep -Eq '^PLIC GPU IRQ PASS ordinal=0 irq=15 context=1 '
 serial_text |
     grep -Eq '^GPU PLIC IRQ PASS .*error=0+ .*spurious=0+$'
 serial_text |
@@ -192,4 +211,5 @@ print("RVOS_CHALLENGE_TEXT=" +
       tokenizer.decode(challenge_ids, skip_special_tokens=True))
 PY
 printf 'RVOSGPGPU_KMD_PASS plic=claim-ack-complete ras=hang-reset-generation perf=gated-mlp-counters scheduler=multiwaiter-irq-wake gpuva=interval-tree vm_bind=atomic-range-invalidate umd=context-memory-stream-event spurious=0\n'
-printf 'RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0\n'
+printf 'RVOSGPGPU_RUN_PASS devices=%s qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_tokens=8 challenge=generated faults=0\n' \
+    "$DEVICE_COUNT"

@@ -15,7 +15,8 @@ typedef struct GpuWaiter {
     u64 deadline;
 } GpuWaiter;
 
-typedef struct GPGPUDevice {
+struct GpuDevice {
+    u32 ordinal;
     u64 control_base;
     u64 vram_base;
     u64 doorbell_base;
@@ -43,38 +44,55 @@ typedef struct GPGPUDevice {
     u64 wait_idle_calls;
     GpuWaiter waiters[GPU_MAX_WAITERS];
     bool async_ring;
-} GPGPUDevice;
-
-static GPGPUDevice device = {
-    .ring_offset = VRAM_ALLOC_FAIL,
-    .next_seqno = 1,
+    u64 system_vm_root;
+    u32 system_vm_generation;
+    u64 system_l2[GPGPU_VM_TABLE_ENTRIES] __attribute__((aligned(16)));
+    RvosSpinLock vm_mmio_lock;
+    RvosSpinLock ring_submit_lock;
 };
 
-#define control_base   device.control_base
-#define vram_base      device.vram_base
-#define doorbell_base  device.doorbell_base
-#define vram_size      device.vram_size
-#define ring_offset    device.ring_offset
-#define next_seqno     device.next_seqno
-#define pending_seqno  device.pending_seqno
-#define ring_tail      device.ring_tail
+static GpuDevice devices[GPU_MAX_DEVICES];
+
+GpuDevice *gpu_device_get(u32 ordinal)
+{
+    return ordinal < gpu_pci_device_count ? &devices[ordinal] : NULL;
+}
+
+u32 gpu_device_count(void)
+{
+    return gpu_pci_device_count;
+}
+
+u32 gpu_device_ordinal(const GpuDevice *gpu)
+{
+    return gpu ? gpu->ordinal : GPU_MAX_DEVICES;
+}
+
+#define gpu_state (*gpu)
+
+#define control_base   gpu_state.control_base
+#define vram_base      gpu_state.vram_base
+#define doorbell_base  gpu_state.doorbell_base
+#define vram_size      gpu_state.vram_size
+#define ring_offset    gpu_state.ring_offset
+#define next_seqno     gpu_state.next_seqno
+#define pending_seqno  gpu_state.pending_seqno
+#define ring_tail      gpu_state.ring_tail
+#define system_vm_root gpu_state.system_vm_root
+#define system_vm_generation gpu_state.system_vm_generation
+#define system_l2 gpu_state.system_l2
+#define vm_mmio_lock gpu_state.vm_mmio_lock
+#define ring_submit_lock gpu_state.ring_submit_lock
 
 #define GPU_RING_ENTRIES 64U
 
-static u64 system_vm_root = VRAM_ALLOC_FAIL;
-static u32 system_vm_generation = 1;
-static u64 system_l2[GPGPU_VM_TABLE_ENTRIES]
-    __attribute__((aligned(16)));
-static RvosSpinLock vm_mmio_lock = RVOS_SPINLOCK_INITIALIZER;
-static RvosSpinLock ring_submit_lock = RVOS_SPINLOCK_INITIALIZER;
-
-static void mmio_write_pair(u64 low_register, u64 value)
+static void mmio_write_pair(GpuDevice *gpu, u64 low_register, u64 value)
 {
     mmio_write32(control_base + low_register, (u32)value);
     mmio_write32(control_base + low_register + 4, (u32)(value >> 32));
 }
 
-int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
+int gpu_vm_context_program(GpuDevice *gpu, u32 context_id, u64 root, u32 generation,
                            bool enable)
 {
     reg_t flags;
@@ -86,7 +104,7 @@ int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
     }
     flags = spin_lock_irqsave(&vm_mmio_lock);
     mmio_write32(control_base + GPGPU_REG_VM_CONTEXT_SELECT, context_id);
-    mmio_write_pair(GPGPU_REG_VM_ROOT_LO, root);
+    mmio_write_pair(gpu, GPGPU_REG_VM_ROOT_LO, root);
     mmio_write32(control_base + GPGPU_REG_VM_GENERATION, generation);
     mmio_write32(control_base + GPGPU_REG_VM_CONTROL,
                  enable ? GPGPU_VM_CONTROL_ENABLE : 0);
@@ -97,7 +115,7 @@ int gpu_vm_context_program(u32 context_id, u64 root, u32 generation,
     return 0;
 }
 
-int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count)
+int gpu_vm_range_invalidate(GpuDevice *gpu, u32 context_id, u64 va_start, u32 page_count)
 {
     reg_t flags;
 
@@ -120,7 +138,7 @@ int gpu_vm_range_invalidate(u32 context_id, u64 va_start, u32 page_count)
     return 0;
 }
 
-int gpu_vm_system_init(void)
+int gpu_vm_system_init(GpuDevice *gpu)
 {
     u64 root_entries[GPGPU_VM_TABLE_ENTRIES] = { 0 };
     u64 mapped_pages = vram_size >> GPGPU_VM_PAGE_SHIFT;
@@ -129,13 +147,13 @@ int gpu_vm_system_init(void)
         (u64)GPGPU_VM_TABLE_ENTRIES * GPGPU_VM_TABLE_ENTRIES) {
         return -1;
     }
-    system_vm_root = vram_alloc_ctrl_aligned(
+    system_vm_root = vram_alloc_ctrl_aligned(gpu,
         GPGPU_VM_TABLE_ALIGN, GPGPU_VM_TABLE_ALIGN);
     if (system_vm_root == VRAM_ALLOC_FAIL) {
         return -1;
     }
     for (u32 l1 = 0; l1 < GPGPU_VM_TABLE_ENTRIES && mapped_pages; l1++) {
-        u64 l2 = vram_alloc_ctrl_aligned(
+        u64 l2 = vram_alloc_ctrl_aligned(gpu,
             GPGPU_VM_TABLE_ALIGN, GPGPU_VM_TABLE_ALIGN);
         u32 count = mapped_pages > GPGPU_VM_TABLE_ENTRIES
                   ? GPGPU_VM_TABLE_ENTRIES : (u32)mapped_pages;
@@ -151,12 +169,12 @@ int gpu_vm_system_init(void)
                 GPGPU_VM_PTE_READ | GPGPU_VM_PTE_WRITE |
                 GPGPU_VM_PTE_EXEC | GPGPU_VM_PTE_LEAF;
         }
-        gpu_upload(l2, system_l2, sizeof(system_l2));
+        gpu_upload(gpu, l2, system_l2, sizeof(system_l2));
         root_entries[l1] = l2 | GPGPU_VM_PTE_VALID;
         mapped_pages -= count;
     }
-    gpu_upload(system_vm_root, root_entries, sizeof(root_entries));
-    if (gpu_vm_context_program(0, system_vm_root,
+    gpu_upload(gpu, system_vm_root, root_entries, sizeof(root_entries));
+    if (gpu_vm_context_program(gpu, 0, system_vm_root,
                                system_vm_generation, true) != 0) {
         return -1;
     }
@@ -166,7 +184,7 @@ int gpu_vm_system_init(void)
     return 0;
 }
 
-static u64 read_seqno(u64 low_register)
+static u64 read_seqno(GpuDevice *gpu, u64 low_register)
 {
     u32 high_before;
     u32 low;
@@ -196,17 +214,17 @@ static bool product3_at_most(const u32 value[3], u64 limit)
     return true;
 }
 
-static int gpu_ring_program(void)
+static int gpu_ring_program(GpuDevice *gpu)
 {
     if (ring_offset == VRAM_ALLOC_FAIL || !doorbell_base) {
         return -1;
     }
     ring_tail = 0;
-    mmio_write_pair(GPGPU_REG_RING_BASE_LO, ring_offset);
+    mmio_write_pair(gpu, GPGPU_REG_RING_BASE_LO, ring_offset);
     mmio_write32(control_base + GPGPU_REG_RING_SIZE, GPU_RING_ENTRIES);
     mmio_write32(control_base + GPGPU_REG_RING_CTRL,
                  GPGPU_RING_ENABLE |
-                 (device.async_ring ? GPGPU_RING_ASYNC : 0));
+                 (gpu_state.async_ring ? GPGPU_RING_ASYNC : 0));
     mmio_mb();
     if (!(mmio_read32(control_base + GPGPU_REG_RING_CTRL) &
           GPGPU_RING_ENABLE)) {
@@ -216,12 +234,12 @@ static int gpu_ring_program(void)
     printk("GPU RING PASS entries=%d offset=%lx generation=%d\n",
            GPU_RING_ENTRIES, ring_offset,
            mmio_read32(control_base + GPGPU_REG_RESET_GENERATION));
-    device.generation = mmio_read32(
+    gpu_state.generation = mmio_read32(
         control_base + GPGPU_REG_RESET_GENERATION);
     return 0;
 }
 
-static int gpu_ring_init(void)
+static int gpu_ring_init(GpuDevice *gpu)
 {
     if (ring_offset != VRAM_ALLOC_FAIL) {
         return 0;
@@ -232,40 +250,41 @@ static int gpu_ring_init(void)
         return -1;
     }
 
-    ring_offset = vram_alloc_ctrl(GPU_RING_ENTRIES * GPGPU_CMD_SIZE);
+    ring_offset = vram_alloc_ctrl(gpu,
+                                  GPU_RING_ENTRIES * GPGPU_CMD_SIZE);
     if (ring_offset == VRAM_ALLOC_FAIL || ring_offset > vram_size ||
         GPU_RING_ENTRIES * GPGPU_CMD_SIZE > vram_size - ring_offset) {
         ring_offset = VRAM_ALLOC_FAIL;
         return -1;
     }
-    return gpu_ring_program();
+    return gpu_ring_program(gpu);
 }
 
-static int gpu_engine_recover(void)
+static int gpu_engine_recover(GpuDevice *gpu)
 {
-    u32 old_generation = device.generation;
-    u64 accounted = device.completed + device.abandoned;
-    u64 outstanding = device.submitted > accounted
-                    ? device.submitted - accounted : 0;
+    u32 old_generation = gpu_state.generation;
+    u64 accounted = gpu_state.completed + gpu_state.abandoned;
+    u64 outstanding = gpu_state.submitted > accounted
+                    ? gpu_state.submitted - accounted : 0;
 
     mmio_write32(control_base + GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
     mmio_mb();
-    device.generation = mmio_read32(
+    gpu_state.generation = mmio_read32(
         control_base + GPGPU_REG_RESET_GENERATION);
-    if (device.generation == old_generation) {
+    if (gpu_state.generation == old_generation) {
         return -1;
     }
 
-    device.abandoned += outstanding;
-    device.reset_count++;
-    device.last_error = GPGPU_ERR_ENGINE_HANG;
-    device.irq_completed_seqno = 0;
-    device.irq_error_latched = 0;
+    gpu_state.abandoned += outstanding;
+    gpu_state.reset_count++;
+    gpu_state.last_error = GPGPU_ERR_ENGINE_HANG;
+    gpu_state.irq_completed_seqno = 0;
+    gpu_state.irq_error_latched = 0;
     for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
-        if (device.waiters[index].task) {
-            device.waiters[index].task->wait_result = -4;
-            task_wake(device.waiters[index].task);
-            device.waiters[index].task = NULL;
+        if (gpu_state.waiters[index].task) {
+            gpu_state.waiters[index].task->wait_result = -4;
+            task_wake(gpu_state.waiters[index].task);
+            gpu_state.waiters[index].task = NULL;
         }
     }
     pending_seqno = 0;
@@ -275,26 +294,34 @@ static int gpu_engine_recover(void)
                  GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_DMA_DONE |
                  GPGPU_IRQ_ERROR | GPGPU_IRQ_MANAGED_FAULT);
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, 0xffffffffu);
-    if (gpu_ring_program() != 0) {
+    if (gpu_ring_program(gpu) != 0) {
         return -1;
     }
     if (system_vm_root != VRAM_ALLOC_FAIL &&
-        gpu_vm_context_program(0, system_vm_root,
+        gpu_vm_context_program(gpu, 0, system_vm_root,
                                system_vm_generation, true) != 0) {
         return -1;
     }
-    gpu_umd_vm_restore();
+    gpu_umd_vm_restore(gpu);
     printk("GPU RECOVERY PASS generation=%d->%d abandoned=%lx\n",
-           old_generation, device.generation, outstanding);
+           old_generation, gpu_state.generation, outstanding);
     return 0;
 }
 
-int gpu_init(void)
+int gpu_init(GpuDevice *gpu, const PciDevice *pci)
 {
-    control_base = g_gpu.bar[0].addr;
-    vram_base = g_gpu.bar[2].addr;
-    doorbell_base = g_gpu.bar[4].addr;
-    vram_size = g_gpu.bar[2].size;
+    if (!gpu || !pci) {
+        return -1;
+    }
+    gpu_state.ordinal = pci - gpu_pci_devices;
+    ring_offset = VRAM_ALLOC_FAIL;
+    next_seqno = 1;
+    system_vm_root = VRAM_ALLOC_FAIL;
+    system_vm_generation = 1;
+    control_base = pci->bar[0].addr;
+    vram_base = pci->bar[2].addr;
+    doorbell_base = pci->bar[4].addr;
+    vram_size = pci->bar[2].size;
 
     if (mmio_read32(control_base + GPGPU_REG_DEV_ID) !=
         GPGPU_DEV_ID_VALUE) {
@@ -312,26 +339,30 @@ int gpu_init(void)
     return 0;
 }
 
-int gpu_enable_async_ring(void)
+int gpu_enable_async_ring(GpuDevice *gpu)
 {
     u32 status;
     u32 ctrl;
 
-    if (ring_offset == VRAM_ALLOC_FAIL || !doorbell_base) {
+    /* Secondary cards may not have submitted a boot self-test command yet. */
+    if (ring_offset == VRAM_ALLOC_FAIL && gpu_ring_init(gpu) != 0) {
+        return -1;
+    }
+    if (!doorbell_base) {
         return -1;
     }
     status = mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS);
     if (status & GPGPU_STATUS_BUSY) {
         return -2;
     }
-    device.async_ring = true;
+    gpu_state.async_ring = true;
     mmio_write32(control_base + GPGPU_REG_RING_CTRL,
                  GPGPU_RING_ENABLE | GPGPU_RING_ASYNC);
     mmio_mb();
     ctrl = mmio_read32(control_base + GPGPU_REG_RING_CTRL);
     if ((ctrl & (GPGPU_RING_ENABLE | GPGPU_RING_ASYNC)) !=
         (GPGPU_RING_ENABLE | GPGPU_RING_ASYNC)) {
-        device.async_ring = false;
+        gpu_state.async_ring = false;
         return -1;
     }
     printk("GPU RING ASYNC PASS head=%d tail=%d\n",
@@ -339,14 +370,14 @@ int gpu_enable_async_ring(void)
     return 0;
 }
 
-void gpu_handle_irq(void)
+void gpu_handle_irq(GpuDevice *gpu)
 {
     u32 status = mmio_read32(control_base + GPGPU_REG_IRQ_STATUS);
     int wait_result = 1;
 
     if (status & GPGPU_IRQ_MANAGED_FAULT) {
-        u64 token = read_seqno(GPGPU_REG_MANAGED_FAULT_TOKEN_LO);
-        u64 dispatch = read_seqno(GPGPU_REG_MANAGED_FAULT_DISPATCH_LO);
+        u64 token = read_seqno(gpu, GPGPU_REG_MANAGED_FAULT_TOKEN_LO);
+        u64 dispatch = read_seqno(gpu, GPGPU_REG_MANAGED_FAULT_DISPATCH_LO);
         u32 context = mmio_read32(
             control_base + GPGPU_REG_MANAGED_FAULT_CONTEXT);
         u32 va = mmio_read32(control_base + GPGPU_REG_MANAGED_FAULT_VA);
@@ -355,9 +386,9 @@ void gpu_handle_irq(void)
         u32 generation = mmio_read32(
             control_base + GPGPU_REG_MANAGED_FAULT_RESET_GENERATION);
         int fault_status = gpu_umd_managed_fault_service(
-            context, va, access, generation, dispatch);
+            gpu, context, va, access, generation, dispatch);
 
-        mmio_write_pair(GPGPU_REG_MANAGED_ACTION_TOKEN_LO, token);
+        mmio_write_pair(gpu, GPGPU_REG_MANAGED_ACTION_TOKEN_LO, token);
         mmio_release();
         mmio_write32(control_base + GPGPU_REG_MANAGED_FAULT_ACTION,
                      fault_status == 0
@@ -367,20 +398,20 @@ void gpu_handle_irq(void)
     }
 
     if (status & GPGPU_IRQ_KERNEL_DONE) {
-        u64 completed = read_seqno(GPGPU_REG_COMPLETED_SEQ_LO);
-        if (completed > device.irq_completed_seqno) {
-            device.irq_completed_seqno = completed;
+        u64 completed = read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO);
+        if (completed > gpu_state.irq_completed_seqno) {
+            gpu_state.irq_completed_seqno = completed;
         }
-        device.irq_kernel_events++;
+        gpu_state.irq_kernel_events++;
     }
     if (status & GPGPU_IRQ_DMA_DONE) {
-        device.irq_dma_events++;
+        gpu_state.irq_dma_events++;
     }
     if (status & GPGPU_IRQ_ERROR) {
-        device.last_error = mmio_read32(
+        gpu_state.last_error = mmio_read32(
             control_base + GPGPU_REG_ERROR_STATUS);
-        device.irq_error_latched |= device.last_error;
-        device.irq_error_events++;
+        gpu_state.irq_error_latched |= gpu_state.last_error;
+        gpu_state.irq_error_events++;
         wait_result = -2;
     }
     if (status) {
@@ -389,11 +420,11 @@ void gpu_handle_irq(void)
         mmio_mb();
     }
     for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
-        GpuWaiter *waiter = &device.waiters[index];
+        GpuWaiter *waiter = &gpu_state.waiters[index];
 
         if (waiter->task &&
             (wait_result < 0 ||
-             device.irq_completed_seqno >= waiter->seqno)) {
+             gpu_state.irq_completed_seqno >= waiter->seqno)) {
             TaskControlBlock *task = waiter->task;
 
             waiter->task = NULL;
@@ -403,19 +434,32 @@ void gpu_handle_irq(void)
     }
 }
 
+void gpu_handle_irq_ordinal(u32 ordinal)
+{
+    GpuDevice *target = gpu_device_get(ordinal);
+
+    if (!target) {
+        return;
+    }
+    gpu_handle_irq(target);
+}
+
 void gpu_handle_timer_tick(void)
 {
     u64 now = r_mtime();
 
-    for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
-        GpuWaiter *waiter = &device.waiters[index];
+    for (u32 ordinal = 0; ordinal < gpu_pci_device_count; ordinal++) {
+        GpuDevice *gpu = &devices[ordinal];
+        for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
+            GpuWaiter *waiter = &gpu_state.waiters[index];
 
-        if (waiter->task && now >= waiter->deadline) {
-            TaskControlBlock *task = waiter->task;
+            if (waiter->task && now >= waiter->deadline) {
+                TaskControlBlock *task = waiter->task;
 
-            waiter->task = NULL;
-            task->wait_result = -3;
-            task_wake(task);
+                waiter->task = NULL;
+                task->wait_result = -3;
+                task_wake(task);
+            }
         }
     }
     gpu_umd_progress();
@@ -429,7 +473,7 @@ static void check_window(u64 offset, size_t size)
     }
 }
 
-void gpu_upload(u64 offset, const void *source, size_t size)
+void gpu_upload(GpuDevice *gpu, u64 offset, const void *source, size_t size)
 {
     const u8 *bytes = source;
     size_t index = 0;
@@ -453,7 +497,7 @@ void gpu_upload(u64 offset, const void *source, size_t size)
     mmio_mb();
 }
 
-void gpu_write_pte(u64 offset, u64 entry)
+void gpu_write_pte(GpuDevice *gpu, u64 offset, u64 entry)
 {
     check_window(offset, sizeof(entry));
     if (offset & (sizeof(entry) - 1)) {
@@ -463,7 +507,7 @@ void gpu_write_pte(u64 offset, u64 entry)
     mmio_mb();
 }
 
-void gpu_download(void *destination, u64 offset, size_t size)
+void gpu_download(GpuDevice *gpu, void *destination, u64 offset, size_t size)
 {
     u8 *bytes = destination;
     size_t index = 0;
@@ -551,7 +595,8 @@ static int validate_command(const GPGPUCommand *command)
     return 0;
 }
 
-static int gpu_submit_batch_locked(const GPGPUCommand *commands, u32 count,
+static int gpu_submit_batch_locked(GpuDevice *gpu,
+                                   const GPGPUCommand *commands, u32 count,
                                    GpuFence *fence)
 {
     u32 head;
@@ -559,13 +604,13 @@ static int gpu_submit_batch_locked(const GPGPUCommand *commands, u32 count,
     u64 last_seqno = 0;
 
     if (!commands || !count || count > GPU_RING_ENTRIES || !fence ||
-        gpu_ring_init() != 0) {
+        gpu_ring_init(gpu) != 0) {
         return -1;
     }
     status = mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS);
     if (!(mmio_read32(control_base + GPGPU_REG_GLOBAL_CTRL) &
           GPGPU_CTRL_ENABLE) ||
-        (!device.async_ring && (status & GPGPU_STATUS_BUSY))) {
+        (!gpu_state.async_ring && (status & GPGPU_STATUS_BUSY))) {
         return -2;
     }
     for (u32 index = 0; index < count; index++) {
@@ -583,7 +628,7 @@ static int gpu_submit_batch_locked(const GPGPUCommand *commands, u32 count,
 
         command.flags |= GPGPU_CMD_FLAG_VM;
         command.seqno = next_seqno++;
-        gpu_upload(ring_offset +
+        gpu_upload(gpu, ring_offset +
                    (ring_tail & (GPU_RING_ENTRIES - 1)) * GPGPU_CMD_SIZE,
                    &command, sizeof(command));
         ring_tail++;
@@ -591,9 +636,10 @@ static int gpu_submit_batch_locked(const GPGPUCommand *commands, u32 count,
     }
 
     pending_seqno = last_seqno;
-    device.submitted += count;
+    gpu_state.submitted += count;
     fence->seqno = last_seqno;
-    fence->generation = device.generation;
+    fence->device = gpu;
+    fence->generation = gpu_state.generation;
     fence->status = 0;
     mmio_write32(control_base + GPGPU_REG_RING_TAIL, ring_tail);
     mmio_release();
@@ -601,17 +647,17 @@ static int gpu_submit_batch_locked(const GPGPUCommand *commands, u32 count,
     return 0;
 }
 
-int gpu_submit_batch(const GPGPUCommand *commands, u32 count,
+int gpu_submit_batch(GpuDevice *gpu, const GPGPUCommand *commands, u32 count,
                      GpuFence *fence)
 {
     reg_t flags = spin_lock_irqsave(&ring_submit_lock);
-    int status = gpu_submit_batch_locked(commands, count, fence);
+    int status = gpu_submit_batch_locked(gpu, commands, count, fence);
 
     spin_unlock_irqrestore(&ring_submit_lock, flags);
     return status;
 }
 
-int gpu_submit_indirect(u64 ib_guest_pa, u32 command_count,
+int gpu_submit_indirect(GpuDevice *gpu, u64 ib_guest_pa, u32 command_count,
                         u32 context_id, GpuFence *fence)
 {
     GPGPUCommand command;
@@ -627,10 +673,10 @@ int gpu_submit_indirect(u64 ib_guest_pa, u32 command_count,
     command.kernel_addr = ib_guest_pa;
     command.grid_dim[0] = command_count;
     command.flags = GPGPU_CMD_FLAG_VM | context_id;
-    return gpu_submit_batch(&command, 1, fence);
+    return gpu_submit_batch(gpu, &command, 1, fence);
 }
 
-int gpu_launch(u64 kernel_offset, u64 args_offset,
+int gpu_launch(GpuDevice *gpu, u64 kernel_offset, u64 args_offset,
                const u32 grid[3], const u32 block[3], u32 shared_memory)
 {
     GPGPUCommand command;
@@ -650,11 +696,11 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
     status = mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS);
     if (!(mmio_read32(control_base + GPGPU_REG_GLOBAL_CTRL) &
           GPGPU_CTRL_ENABLE) ||
-        (!device.async_ring && (status & GPGPU_STATUS_BUSY))) {
+        (!gpu_state.async_ring && (status & GPGPU_STATUS_BUSY))) {
         return -2;
     }
 
-    if (gpu_ring_init() != 0) {
+    if (gpu_ring_init(gpu) != 0) {
         return -2;
     }
     command.version = GPGPU_CMD_VERSION;
@@ -668,37 +714,37 @@ int gpu_launch(u64 kernel_offset, u64 args_offset,
     command.shared_mem_size = shared_memory;
     command.flags = GPGPU_CMD_FLAG_VM;
     GpuFence fence;
-    return gpu_submit_batch(&command, 1, &fence);
+    return gpu_submit_batch(gpu, &command, 1, &fence);
 }
 
-static int gpu_check_seqno(u64 seqno)
+static int gpu_check_seqno(GpuDevice *gpu, u64 seqno)
 {
     u32 status = mmio_read32(control_base + GPGPU_REG_IRQ_STATUS);
 
-    if (device.irq_error_latched || (status & GPGPU_IRQ_ERROR)) {
-        u32 error = device.irq_error_latched;
+    if (gpu_state.irq_error_latched || (status & GPGPU_IRQ_ERROR)) {
+        u32 error = gpu_state.irq_error_latched;
         if (!error) {
             error = mmio_read32(control_base + GPGPU_REG_ERROR_STATUS);
         }
-        u64 fault_seq = read_seqno(GPGPU_REG_FAULT_SEQ_LO);
+        u64 fault_seq = read_seqno(gpu, GPGPU_REG_FAULT_SEQ_LO);
         printk("GPU ERROR irq=%x error=%x seq=%lx vm_ctx=%d "
                "vm_addr=%x access=%x\n",
                status, error, fault_seq,
                mmio_read32(control_base + GPGPU_REG_VM_FAULT_CONTEXT),
                mmio_read32(control_base + GPGPU_REG_VM_FAULT_ADDR_LO),
                mmio_read32(control_base + GPGPU_REG_VM_FAULT_ACCESS));
-        device.last_error = error;
-        device.irq_error_latched = 0;
-        device.failed++;
+        gpu_state.last_error = error;
+        gpu_state.irq_error_latched = 0;
+        gpu_state.failed++;
         mmio_write32(control_base + GPGPU_REG_IRQ_ACK, status);
         mmio_write32(control_base + GPGPU_REG_ERROR_STATUS, error);
         return -2;
     }
-    if ((seqno && (device.irq_completed_seqno >= seqno ||
-         read_seqno(GPGPU_REG_COMPLETED_SEQ_LO) >= seqno)) ||
+    if ((seqno && (gpu_state.irq_completed_seqno >= seqno ||
+         read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO) >= seqno)) ||
         (!seqno && (status & GPGPU_IRQ_KERNEL_DONE))) {
         mmio_acquire();
-        device.completed = device.submitted - device.abandoned;
+        gpu_state.completed = gpu_state.submitted - gpu_state.abandoned;
         mmio_write32(control_base + GPGPU_REG_IRQ_ACK,
                      GPGPU_IRQ_KERNEL_DONE);
         mmio_mb();
@@ -707,16 +753,16 @@ static int gpu_check_seqno(u64 seqno)
     return 0;
 }
 
-int gpu_query_fence(GpuFence *fence)
+int gpu_query_fence(GpuDevice *gpu, GpuFence *fence)
 {
     int result;
 
-    if (!fence || !fence->seqno ||
+    if (!fence || fence->device != gpu || !fence->seqno ||
         fence->generation != mmio_read32(
             control_base + GPGPU_REG_RESET_GENERATION)) {
         return -4;
     }
-    result = gpu_check_seqno(fence->seqno);
+    result = gpu_check_seqno(gpu, fence->seqno);
     if (result > 0) {
         fence->status = 0;
         return 0;
@@ -728,20 +774,20 @@ int gpu_query_fence(GpuFence *fence)
     return 1;
 }
 
-u32 gpu_reset_generation(void)
+u32 gpu_reset_generation(GpuDevice *gpu)
 {
     return mmio_read32(control_base + GPGPU_REG_RESET_GENERATION);
 }
 
-void gpu_delay_next_async_batch(u32 nanoseconds)
+void gpu_delay_next_async_batch(GpuDevice *gpu, u32 nanoseconds)
 {
     mmio_write32(control_base + GPGPU_REG_ASYNC_DELAY_ONCE,
                  nanoseconds);
 }
 
-static int gpu_timeout_recover(u64 seqno)
+static int gpu_timeout_recover(GpuDevice *gpu, u64 seqno)
 {
-    int result = gpu_check_seqno(seqno);
+    int result = gpu_check_seqno(gpu, seqno);
 
     /*
      * The completion IRQ may land after the wait loop's deadline check but
@@ -755,18 +801,18 @@ static int gpu_timeout_recover(u64 seqno)
     printk("GPU wait timeout seq=%lx completed=%lx head=%d tail=%d "
            "status=%x error=%x\n",
            seqno,
-           read_seqno(GPGPU_REG_COMPLETED_SEQ_LO),
+           read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO),
            mmio_read32(control_base + GPGPU_REG_RING_HEAD), ring_tail,
            mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS),
            mmio_read32(control_base + GPGPU_REG_ERROR_STATUS));
-    device.failed++;
-    if (ring_offset != VRAM_ALLOC_FAIL && gpu_engine_recover() == 0) {
+    gpu_state.failed++;
+    if (ring_offset != VRAM_ALLOC_FAIL && gpu_engine_recover(gpu) == 0) {
         return -3;
     }
     return -1;
 }
 
-static int gpu_wait_idle(u64 seqno, u64 timeout_ticks)
+static int gpu_wait_idle(GpuDevice *gpu, u64 seqno, u64 timeout_ticks)
 {
     u64 deadline = r_mtime() + timeout_ticks;
     reg_t old_sie = r_sie();
@@ -781,7 +827,7 @@ static int gpu_wait_idle(u64 seqno, u64 timeout_ticks)
     w_sie(old_sie | SIE_STIE);
     w_sstatus(old_sstatus | SSTATUS_SIE);
     for (;;) {
-        result = gpu_check_seqno(seqno);
+        result = gpu_check_seqno(gpu, seqno);
         if (result) {
             w_sstatus(old_sstatus);
             w_sie(old_sie);
@@ -804,12 +850,12 @@ static int gpu_wait_idle(u64 seqno, u64 timeout_ticks)
     } else {
         sbi_set_timer(~0ULL);
     }
-    return gpu_timeout_recover(seqno);
+    return gpu_timeout_recover(gpu, seqno);
 }
 
-static int gpu_wait_seqno_impl(u64 seqno, u64 timeout_ticks)
+static int gpu_wait_seqno_impl(GpuDevice *gpu, u64 seqno, u64 timeout_ticks)
 {
-    int result = gpu_check_seqno(seqno);
+    int result = gpu_check_seqno(gpu, seqno);
     TaskControlBlock *current;
     GpuWaiter *slot = NULL;
 
@@ -819,8 +865,8 @@ static int gpu_wait_seqno_impl(u64 seqno, u64 timeout_ticks)
     current = task_current();
     if (task_scheduler_started() && current) {
         for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
-            if (!device.waiters[index].task) {
-                slot = &device.waiters[index];
+            if (!gpu_state.waiters[index].task) {
+                slot = &gpu_state.waiters[index];
                 break;
             }
         }
@@ -831,17 +877,17 @@ static int gpu_wait_seqno_impl(u64 seqno, u64 timeout_ticks)
         slot->seqno = seqno;
         slot->deadline = r_mtime() + timeout_ticks;
         if (task_block_current()) {
-            device.wait_block_calls++;
+            gpu_state.wait_block_calls++;
             result = current->wait_result;
             if (result == -3) {
-                return gpu_timeout_recover(seqno);
+                return gpu_timeout_recover(gpu, seqno);
             }
             if (result < 0) {
                 /* Consume and report the latched error in process context. */
-                result = gpu_check_seqno(seqno);
+                result = gpu_check_seqno(gpu, seqno);
                 return result < 0 ? result : current->wait_result;
             }
-            result = gpu_check_seqno(seqno);
+            result = gpu_check_seqno(gpu, seqno);
             return result > 0 ? 0 : result;
         }
         if (slot->task == current) {
@@ -849,37 +895,37 @@ static int gpu_wait_seqno_impl(u64 seqno, u64 timeout_ticks)
         }
     }
 
-    device.wait_idle_calls++;
-    return gpu_wait_idle(seqno, timeout_ticks);
+    gpu_state.wait_idle_calls++;
+    return gpu_wait_idle(gpu, seqno, timeout_ticks);
 }
 
-static int gpu_wait_seqno(u64 seqno, u64 timeout_ticks)
+static int gpu_wait_seqno(GpuDevice *gpu, u64 seqno, u64 timeout_ticks)
 {
     u64 started = r_mtime();
-    int result = gpu_wait_seqno_impl(seqno, timeout_ticks);
+    int result = gpu_wait_seqno_impl(gpu, seqno, timeout_ticks);
 
-    device.wait_calls++;
-    device.wait_ticks += r_mtime() - started;
+    gpu_state.wait_calls++;
+    gpu_state.wait_ticks += r_mtime() - started;
     return result;
 }
 
-int gpu_wait_fence(GpuFence *fence, u64 timeout_spins)
+int gpu_wait_fence(GpuDevice *gpu, GpuFence *fence, u64 timeout_spins)
 {
-    if (!fence || !fence->seqno ||
+    if (!fence || fence->device != gpu || !fence->seqno ||
         fence->generation != mmio_read32(
             control_base + GPGPU_REG_RESET_GENERATION)) {
         return -4;
     }
-    fence->status = gpu_wait_seqno(fence->seqno, timeout_spins);
+    fence->status = gpu_wait_seqno(gpu, fence->seqno, timeout_spins);
     return fence->status;
 }
 
-int gpu_wait_done(u64 timeout_spins)
+int gpu_wait_done(GpuDevice *gpu, u64 timeout_spins)
 {
-    return gpu_wait_seqno(pending_seqno, timeout_spins);
+    return gpu_wait_seqno(gpu, pending_seqno, timeout_spins);
 }
 
-int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
+int gpu_dma_copy(GpuDevice *gpu, u64 guest_pa, u64 vram_offset, u32 length,
                  bool to_vram, u64 timeout_spins)
 {
     if (!length || length > GPGPU_DMA_MAX_BYTES ||
@@ -891,9 +937,9 @@ int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
     }
 
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, GPGPU_IRQ_DMA_DONE);
-    mmio_write_pair(GPGPU_REG_DMA_SRC_LO,
+    mmio_write_pair(gpu, GPGPU_REG_DMA_SRC_LO,
                     to_vram ? guest_pa : vram_offset);
-    mmio_write_pair(GPGPU_REG_DMA_DST_LO,
+    mmio_write_pair(gpu, GPGPU_REG_DMA_DST_LO,
                     to_vram ? vram_offset : guest_pa);
     mmio_write32(control_base + GPGPU_REG_DMA_SIZE, length);
     mmio_release();
@@ -906,24 +952,24 @@ int gpu_dma_copy(u64 guest_pa, u64 vram_offset, u32 length,
         u32 status = mmio_read32(control_base + GPGPU_REG_DMA_STATUS);
 
         if (status & GPGPU_DMA_ERROR) {
-            device.last_error = mmio_read32(
+            gpu_state.last_error = mmio_read32(
                 control_base + GPGPU_REG_ERROR_STATUS);
-            device.failed++;
+            gpu_state.failed++;
             return -2;
         }
         if (status & GPGPU_DMA_COMPLETE) {
             mmio_acquire();
             mmio_write32(control_base + GPGPU_REG_IRQ_ACK,
                          GPGPU_IRQ_DMA_DONE);
-            device.dma_completed++;
+            gpu_state.dma_completed++;
             return 0;
         }
     }
-    device.failed++;
+    gpu_state.failed++;
     return -3;
 }
 
-void gpu_dump_stats(void)
+void gpu_dump_stats(GpuDevice *gpu)
 {
     static const char *const fast_op_names[GPGPU_FAST_OP_COUNT] = {
         [GPGPU_FAST_OP_RMSNORM] = "rmsnorm",
@@ -942,45 +988,45 @@ void gpu_dump_stats(void)
            "seq=%lx irq_kernel=%lx irq_dma=%lx irq_error=%lx "
            "plic=%lx spurious=%lx\n",
            mmio_read32(control_base + GPGPU_REG_RING_HEAD), ring_tail,
-           device.submitted, device.completed, device.failed,
-           device.abandoned, device.dma_completed,
-           device.generation, device.reset_count, device.last_error,
-           read_seqno(GPGPU_REG_COMPLETED_SEQ_LO),
-           device.irq_kernel_events, device.irq_dma_events,
-           device.irq_error_events, plic_external_count(),
+           gpu_state.submitted, gpu_state.completed, gpu_state.failed,
+           gpu_state.abandoned, gpu_state.dma_completed,
+           gpu_state.generation, gpu_state.reset_count, gpu_state.last_error,
+           read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO),
+           gpu_state.irq_kernel_events, gpu_state.irq_dma_events,
+           gpu_state.irq_error_events, plic_external_count(),
            plic_spurious_count());
     printk("GPU PERF commands=%lx fast=%lx rv32=%lx doorbells=%lx "
            "dma_h2d=%lx dma_d2h=%lx errors=%lx exec_ns=%lx "
            "mlp_fused=%lx vram_saved=%lx tlb_hit=%lx tlb_miss=%lx "
            "walk=%lx vm_fault=%lx\n",
-           read_seqno(GPGPU_REG_PERF_COMMANDS_LO),
-           read_seqno(GPGPU_REG_PERF_FAST_LO),
-           read_seqno(GPGPU_REG_PERF_RV32_LO),
-           read_seqno(GPGPU_REG_PERF_DOORBELLS_LO),
-           read_seqno(GPGPU_REG_PERF_DMA_TO_VRAM_LO),
-           read_seqno(GPGPU_REG_PERF_DMA_FROM_VRAM_LO),
-           read_seqno(GPGPU_REG_PERF_ERRORS_LO),
-           read_seqno(GPGPU_REG_PERF_EXEC_NS_LO),
-           read_seqno(GPGPU_REG_PERF_MLP_FUSED_LO),
-           read_seqno(GPGPU_REG_PERF_VRAM_SAVED_LO),
-           read_seqno(GPGPU_REG_PERF_TLB_HIT_LO),
-           read_seqno(GPGPU_REG_PERF_TLB_MISS_LO),
-           read_seqno(GPGPU_REG_PERF_PAGE_WALK_LO),
-           read_seqno(GPGPU_REG_PERF_VM_FAULT_LO));
+           read_seqno(gpu, GPGPU_REG_PERF_COMMANDS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_FAST_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_RV32_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_DOORBELLS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_DMA_TO_VRAM_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_DMA_FROM_VRAM_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_ERRORS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_EXEC_NS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_MLP_FUSED_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_VRAM_SAVED_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_TLB_HIT_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_TLB_MISS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_PAGE_WALK_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_VM_FAULT_LO));
     printk("GPU VM PERF ctx_inv=%lx range_inv=%lx\n",
-           read_seqno(GPGPU_REG_PERF_TLB_CTX_INV_LO),
-           read_seqno(GPGPU_REG_PERF_TLB_RANGE_INV_LO));
+           read_seqno(gpu, GPGPU_REG_PERF_TLB_CTX_INV_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_TLB_RANGE_INV_LO));
     printk("GPU WAIT PERF calls=%lx ticks=%lx blocked=%lx idle=%lx\n",
-           device.wait_calls, device.wait_ticks,
-           device.wait_block_calls, device.wait_idle_calls);
+           gpu_state.wait_calls, gpu_state.wait_ticks,
+           gpu_state.wait_block_calls, gpu_state.wait_idle_calls);
     printk("GPU WARP PERF workers=%d batches=%lx jobs=%lx simt_insn=%lx "
            "lane_insn=%lx worker_busy_ns=%lx max_parallel=%d\n",
            mmio_read32(control_base + GPGPU_REG_WARP_WORKERS),
-           read_seqno(GPGPU_REG_PERF_WARP_BATCHES_LO),
-           read_seqno(GPGPU_REG_PERF_WARP_JOBS_LO),
-           read_seqno(GPGPU_REG_PERF_SIMT_INSNS_LO),
-           read_seqno(GPGPU_REG_PERF_LANE_INSNS_LO),
-           read_seqno(GPGPU_REG_PERF_WORKER_BUSY_NS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_WARP_BATCHES_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_WARP_JOBS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_SIMT_INSNS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_LANE_INSNS_LO),
+           read_seqno(gpu, GPGPU_REG_PERF_WORKER_BUSY_NS_LO),
            mmio_read32(control_base + GPGPU_REG_PERF_MAX_PARALLEL));
     printk("GPU SIMT MODEL version=%d resident_warps_per_sm=%d "
            "global_mem_latency_cycles=%d dispatch_sim_cycles=%lx "
@@ -991,19 +1037,19 @@ void gpu_dump_stats(void)
            mmio_read32(control_base + GPGPU_REG_SIMT_MODEL_VERSION),
            mmio_read32(control_base + GPGPU_REG_RESIDENT_WARPS_PER_SM),
            mmio_read32(control_base + GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES),
-           read_seqno(GPGPU_REG_DISPATCH_SIM_CYCLES_LO),
-           read_seqno(GPGPU_REG_SM_CYCLES_SUM_LO),
-           read_seqno(GPGPU_REG_IDLE_CYCLES_SUM_LO),
-           read_seqno(GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO),
-           read_seqno(GPGPU_REG_LOAD_ISSUES_LO),
-           read_seqno(GPGPU_REG_LOAD_COMPLETIONS_LO),
-           read_seqno(GPGPU_REG_WARP_SWITCHES_LO),
-           read_seqno(GPGPU_REG_RESIDENT_WARPS_PEAK_LO),
-           read_seqno(GPGPU_REG_PENDING_LOADS_PEAK_LO));
+           read_seqno(gpu, GPGPU_REG_DISPATCH_SIM_CYCLES_LO),
+           read_seqno(gpu, GPGPU_REG_SM_CYCLES_SUM_LO),
+           read_seqno(gpu, GPGPU_REG_IDLE_CYCLES_SUM_LO),
+           read_seqno(gpu, GPGPU_REG_SCOREBOARD_STALL_WARP_CYCLES_LO),
+           read_seqno(gpu, GPGPU_REG_LOAD_ISSUES_LO),
+           read_seqno(gpu, GPGPU_REG_LOAD_COMPLETIONS_LO),
+           read_seqno(gpu, GPGPU_REG_WARP_SWITCHES_LO),
+           read_seqno(gpu, GPGPU_REG_RESIDENT_WARPS_PEAK_LO),
+           read_seqno(gpu, GPGPU_REG_PENDING_LOADS_PEAK_LO));
     printk("GPU FAST MAP hit=%lx miss=%lx invalidated=%lx entries=%d\n",
-           read_seqno(GPGPU_REG_FAST_MAP_HIT_LO),
-           read_seqno(GPGPU_REG_FAST_MAP_MISS_LO),
-           read_seqno(GPGPU_REG_FAST_MAP_INVALIDATE_LO),
+           read_seqno(gpu, GPGPU_REG_FAST_MAP_HIT_LO),
+           read_seqno(gpu, GPGPU_REG_FAST_MAP_MISS_LO),
+           read_seqno(gpu, GPGPU_REG_FAST_MAP_INVALIDATE_LO),
            mmio_read32(control_base + GPGPU_REG_FAST_MAP_ENTRIES));
     for (u32 op = 0; op < GPGPU_FAST_OP_COUNT; op++) {
         mmio_write32(control_base + GPGPU_REG_FAST_PERF_SELECT, op);
@@ -1011,32 +1057,60 @@ void gpu_dump_stats(void)
         printk("GPU FAST OP name=%s calls=%lx exec_ns=%lx vm_check_ns=%lx "
                "pool_wait_ns=%lx weight_bytes=%lx write_bytes=%lx\n",
                fast_op_names[op],
-               read_seqno(GPGPU_REG_FAST_PERF_CALLS_LO),
-               read_seqno(GPGPU_REG_FAST_PERF_EXEC_NS_LO),
-               read_seqno(GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO),
-               read_seqno(GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO),
-               read_seqno(GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO),
-               read_seqno(GPGPU_REG_FAST_PERF_WRITE_BYTES_LO));
+               read_seqno(gpu, GPGPU_REG_FAST_PERF_CALLS_LO),
+               read_seqno(gpu, GPGPU_REG_FAST_PERF_EXEC_NS_LO),
+               read_seqno(gpu, GPGPU_REG_FAST_PERF_VM_CHECK_NS_LO),
+               read_seqno(gpu, GPGPU_REG_FAST_PERF_POOL_WAIT_NS_LO),
+               read_seqno(gpu, GPGPU_REG_FAST_PERF_WEIGHT_BYTES_LO),
+               read_seqno(gpu, GPGPU_REG_FAST_PERF_WRITE_BYTES_LO));
     }
 }
 
-void gpu_inject_hang_next(void)
+void gpu_inject_hang_next(GpuDevice *gpu)
 {
     mmio_write32(control_base + GPGPU_REG_FAULT_INJECT,
                  GPGPU_FAULT_HANG_NEXT);
     mmio_mb();
 }
 
-void gpu_irq_selftest(void)
+void gpu_irq_selftest(GpuDevice *gpu)
 {
-    if (!device.irq_kernel_events || !device.irq_dma_events ||
-        device.irq_error_events || !plic_external_count() ||
+    if (!gpu_state.irq_kernel_events || !gpu_state.irq_dma_events ||
+        gpu_state.irq_error_events || !plic_external_count() ||
         plic_spurious_count()) {
         panic("GPU PLIC IRQ selftest failed");
     }
     printk("GPU PLIC IRQ PASS kernel=%lx dma=%lx error=%lx plic=%lx "
            "spurious=%lx\n",
-           device.irq_kernel_events, device.irq_dma_events,
-           device.irq_error_events, plic_external_count(),
+           gpu_state.irq_kernel_events, gpu_state.irq_dma_events,
+           gpu_state.irq_error_events, plic_external_count(),
            plic_spurious_count());
+}
+
+void gpu_multidevice_reset_selftest(void)
+{
+    u32 before[GPU_MAX_DEVICES];
+
+    if (gpu_pci_device_count != GPU_MAX_DEVICES) {
+        return;
+    }
+    for (u32 ordinal = 0; ordinal < GPU_MAX_DEVICES; ordinal++) {
+        before[ordinal] = gpu_reset_generation(&devices[ordinal]);
+    }
+    if (gpu_engine_recover(&devices[1]) != 0 ||
+        gpu_reset_generation(&devices[0]) != before[0] ||
+        gpu_reset_generation(&devices[1]) != before[1] + 1 ||
+        gpu_reset_generation(&devices[2]) != before[2] ||
+        !(mmio_read32(gpu_pci_devices[0].bar[0].addr +
+                      GPGPU_REG_GLOBAL_CTRL) &
+          GPGPU_CTRL_ENABLE) ||
+        !(mmio_read32(gpu_pci_devices[2].bar[0].addr +
+                      GPGPU_REG_GLOBAL_CTRL) &
+          GPGPU_CTRL_ENABLE)) {
+        panic("GPU multi-device reset isolation failed");
+    }
+    printk("GPU MULTI RESET PASS target=1 before=%d,%d,%d "
+           "after=%d,%d,%d survivors=0,2\n",
+           before[0], before[1], before[2], before[0], before[1] + 1,
+           before[2]);
 }

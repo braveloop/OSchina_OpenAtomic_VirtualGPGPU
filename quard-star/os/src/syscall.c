@@ -85,7 +85,7 @@ uint64_t __SYSCALL(size_t syscall_id, reg_t arg1, reg_t arg2, reg_t arg3) {
             }
             return 0;
         case __NR_gpu_stats:
-            gpu_dump_stats();
+            gpu_dump_stats(gpu_device_get(0));
             return 0;
         default:
             printk("Unsupported syscall id:%d\n",syscall_id);

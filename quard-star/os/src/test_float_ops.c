@@ -20,7 +20,7 @@ typedef struct {
 static void upload_kernel(GpuKernelId id, u64 offset)
 {
     const GpuKernelBlob *blob = gpu_kernel_blob(id);
-    gpu_upload(offset, blob->start,
+    gpu_upload(gpu_device_get(0), offset, blob->start,
                (size_t)blob->end - (size_t)blob->start);
 }
 
@@ -39,16 +39,16 @@ void test_float_ops(void)
     }
 
     upload_kernel(GPU_KERNEL_FMADD, 0x6000);
-    gpu_upload(0x8000, a, sizeof(a));
-    gpu_upload(0x9000, b, sizeof(b));
-    gpu_upload(0xa000, c, sizeof(c));
+    gpu_upload(gpu_device_get(0), 0x8000, a, sizeof(a));
+    gpu_upload(gpu_device_get(0), 0x9000, b, sizeof(b));
+    gpu_upload(gpu_device_get(0), 0xa000, c, sizeof(c));
     FmaddArgs fmadd_args = { 0x8000, 0x9000, 0xa000 };
-    gpu_upload(0x7000, &fmadd_args, sizeof(fmadd_args));
-    if (gpu_launch(0x6000, 0x7000, grid, block, 0) != 0 ||
-        gpu_wait_done(GPU_TIMEOUT_SPINS) != 0) {
+    gpu_upload(gpu_device_get(0), 0x7000, &fmadd_args, sizeof(fmadd_args));
+    if (gpu_launch(gpu_device_get(0), 0x6000, 0x7000, grid, block, 0) != 0 ||
+        gpu_wait_done(gpu_device_get(0), GPU_TIMEOUT_SPINS) != 0) {
         panic("fmadd launch failed");
     }
-    gpu_download(c, 0xa000, sizeof(c));
+    gpu_download(gpu_device_get(0), c, 0xa000, sizeof(c));
     for (int index = 0; index < FLOAT_COUNT; index++) {
         if (c[index] != 0x40600000) {
             panic("fmadd result mismatch");
@@ -64,16 +64,16 @@ void test_float_ops(void)
     }
 
     upload_kernel(GPU_KERNEL_VMUL, 0xb000);
-    gpu_upload(0xd000, a, sizeof(a));
-    gpu_upload(0xe000, b, sizeof(b));
-    gpu_upload(0xf000, c, sizeof(c));
+    gpu_upload(gpu_device_get(0), 0xd000, a, sizeof(a));
+    gpu_upload(gpu_device_get(0), 0xe000, b, sizeof(b));
+    gpu_upload(gpu_device_get(0), 0xf000, c, sizeof(c));
     VmulArgs vmul_args = { 0xd000, 0xe000, 0xf000, FLOAT_COUNT };
-    gpu_upload(0xc000, &vmul_args, sizeof(vmul_args));
-    if (gpu_launch(0xb000, 0xc000, grid, block, 0) != 0 ||
-        gpu_wait_done(GPU_TIMEOUT_SPINS) != 0) {
+    gpu_upload(gpu_device_get(0), 0xc000, &vmul_args, sizeof(vmul_args));
+    if (gpu_launch(gpu_device_get(0), 0xb000, 0xc000, grid, block, 0) != 0 ||
+        gpu_wait_done(gpu_device_get(0), GPU_TIMEOUT_SPINS) != 0) {
         panic("vmul launch failed");
     }
-    gpu_download(c, 0xf000, sizeof(c));
+    gpu_download(gpu_device_get(0), c, 0xf000, sizeof(c));
     for (int index = 0; index < FLOAT_COUNT; index++) {
         if (c[index] != 0x40c00000) {
             panic("vmul result mismatch");
