@@ -16,7 +16,35 @@ typedef TgpuStream tgpuStream_t;
 typedef TgpuEvent tgpuEvent_t;
 typedef u32 tgpuGraph_t;
 typedef u32 tgpuGraphExec_t;
+typedef TgpuMemPool tgpuMemPool_t;
 typedef TgpuDeviceProperties tgpuDeviceProp;
+
+typedef struct tgpuMemLocation {
+    u32 type;
+    int id;
+} tgpuMemLocation;
+
+typedef struct tgpuMemPoolProps {
+    u32 allocType;
+    u32 handleTypes;
+    tgpuMemLocation location;
+    u64 reserved[4];
+} tgpuMemPoolProps;
+
+typedef enum tgpuMemPoolAttr {
+    tgpuMemPoolReuseFollowEventDependencies =
+        TGPU_MEM_POOL_REUSE_FOLLOW_EVENT_DEPENDENCIES,
+    tgpuMemPoolReuseAllowOpportunistic =
+        TGPU_MEM_POOL_REUSE_ALLOW_OPPORTUNISTIC,
+    tgpuMemPoolReuseAllowInternalDependencies =
+        TGPU_MEM_POOL_REUSE_ALLOW_INTERNAL_DEPENDENCIES,
+    tgpuMemPoolAttrReleaseThreshold = TGPU_MEM_POOL_RELEASE_THRESHOLD,
+    tgpuMemPoolAttrReservedMemCurrent =
+        TGPU_MEM_POOL_RESERVED_MEM_CURRENT,
+    tgpuMemPoolAttrReservedMemHigh = TGPU_MEM_POOL_RESERVED_MEM_HIGH,
+    tgpuMemPoolAttrUsedMemCurrent = TGPU_MEM_POOL_USED_MEM_CURRENT,
+    tgpuMemPoolAttrUsedMemHigh = TGPU_MEM_POOL_USED_MEM_HIGH,
+} tgpuMemPoolAttr;
 
 typedef struct tgpuDim3 {
     u32 x;
@@ -55,6 +83,9 @@ typedef enum tgpuStreamCaptureMode {
 #define tgpuEventDisableTiming         TGPU_EVENT_DISABLE_TIMING
 #define tgpuPreloadedWeights           TGPU_PRELOAD_WEIGHTS
 #define tgpuPreloadedSincos            TGPU_PRELOAD_SINCOS
+#define tgpuMemAllocationTypePinned    TGPU_MEM_ALLOCATION_TYPE_PINNED
+#define tgpuMemHandleTypeNone          TGPU_MEM_HANDLE_TYPE_NONE
+#define tgpuMemLocationTypeDevice      TGPU_MEM_LOCATION_TYPE_DEVICE
 
 #define tgpuMakeDim3(x_value, y_value, z_value) \
     ((tgpuDim3){ (u32)(x_value), (u32)(y_value), (u32)(z_value) })
@@ -76,6 +107,27 @@ tgpuError_t tgpuRuntimeMallocManaged(void **pointer, size_t size);
 tgpuError_t tgpuRuntimeManagedGetInfo(const void *pointer,
                                       TgpuManagedRequest *query);
 tgpuError_t tgpuRuntimeFree(void *device_pointer);
+tgpuError_t tgpuRuntimeMallocAsync(void **device_pointer, size_t size,
+                                   tgpuStream_t stream);
+tgpuError_t tgpuRuntimeMallocFromPoolAsync(void **device_pointer,
+                                           size_t size,
+                                           tgpuMemPool_t pool,
+                                           tgpuStream_t stream);
+tgpuError_t tgpuRuntimeFreeAsync(void *device_pointer,
+                                 tgpuStream_t stream);
+tgpuError_t tgpuRuntimeMemPoolCreate(tgpuMemPool_t *pool,
+                                     const tgpuMemPoolProps *properties);
+tgpuError_t tgpuRuntimeMemPoolDestroy(tgpuMemPool_t pool);
+tgpuError_t tgpuRuntimeMemPoolSetAttribute(tgpuMemPool_t pool,
+                                           tgpuMemPoolAttr attribute,
+                                           const void *value);
+tgpuError_t tgpuRuntimeMemPoolGetAttribute(tgpuMemPool_t pool,
+                                           tgpuMemPoolAttr attribute,
+                                           void *value);
+tgpuError_t tgpuRuntimeDeviceSetMemPool(int device, tgpuMemPool_t pool);
+tgpuError_t tgpuRuntimeDeviceGetMemPool(tgpuMemPool_t *pool, int device);
+tgpuError_t tgpuRuntimeDeviceGetDefaultMemPool(tgpuMemPool_t *pool,
+                                               int device);
 tgpuError_t tgpuImportPreloaded(TgpuPreloadKind kind,
                                 void **device_pointer, size_t *size);
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
@@ -162,6 +214,27 @@ tgpuError_t tgpuPeekAtLastError(void);
     tgpuRuntimeMallocManaged((void **)(pointer), (size))
 #define tgpuFree(device_pointer) \
     tgpuRuntimeFree((void *)(device_pointer))
+#define tgpuMallocAsync(device_pointer, size, stream) \
+    tgpuRuntimeMallocAsync((void **)(device_pointer), (size), (stream))
+#define tgpuMallocFromPoolAsync(device_pointer, size, pool, stream) \
+    tgpuRuntimeMallocFromPoolAsync((void **)(device_pointer), (size), \
+                                   (pool), (stream))
+#define tgpuFreeAsync(device_pointer, stream) \
+    tgpuRuntimeFreeAsync((void *)(device_pointer), (stream))
+#define tgpuMemPoolCreate(pool, properties) \
+    tgpuRuntimeMemPoolCreate((pool), (properties))
+#define tgpuMemPoolDestroy(pool) \
+    tgpuRuntimeMemPoolDestroy((pool))
+#define tgpuMemPoolSetAttribute(pool, attribute, value) \
+    tgpuRuntimeMemPoolSetAttribute((pool), (attribute), (value))
+#define tgpuMemPoolGetAttribute(pool, attribute, value) \
+    tgpuRuntimeMemPoolGetAttribute((pool), (attribute), (value))
+#define tgpuDeviceSetMemPool(device, pool) \
+    tgpuRuntimeDeviceSetMemPool((device), (pool))
+#define tgpuDeviceGetMemPool(pool, device) \
+    tgpuRuntimeDeviceGetMemPool((pool), (device))
+#define tgpuDeviceGetDefaultMemPool(pool, device) \
+    tgpuRuntimeDeviceGetDefaultMemPool((pool), (device))
 #define tgpuMemcpy(destination, source, size, kind) \
     tgpuRuntimeMemcpy((void *)(destination), (const void *)(source), \
                       (size), (kind))

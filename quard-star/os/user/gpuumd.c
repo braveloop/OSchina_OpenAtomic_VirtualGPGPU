@@ -189,13 +189,23 @@ static int run_umd_test(void)
     TgpuMemory b_memory;
     TgpuMemory c_memory;
     TgpuMemory args_memory;
+    TgpuMemory pool_memory;
+    TgpuMemory reused_pool_memory;
+    TgpuMemPool default_pool;
+    TgpuMemPool current_pool;
+    TgpuMemPool custom_pool;
     u64 a_pointer;
     u64 b_pointer;
     u64 c_pointer;
     u64 args_pointer;
+    u64 pool_pointer;
+    u64 reused_pool_pointer;
+    TgpuMemory zero_memory;
+    u64 zero_pointer;
     u32 a[VECTOR_COUNT];
     u32 b[VECTOR_COUNT];
     u32 c[VECTOR_COUNT];
+    u32 pool_boundary_probe[2] = { 0x12345678U, 0x9abcdef0U };
     const u32 grid[3] = { 1, 1, 1 };
     const u32 block[3] = { VECTOR_COUNT, 1, 1 };
     VecAddArgs args;
@@ -218,6 +228,7 @@ static int run_umd_test(void)
         !(properties.capabilities & TGPU_CAP_STREAM_DEFERRED_DESTROY) ||
         !(properties.capabilities & TGPU_CAP_EVENT_MARKER) ||
         !(properties.capabilities & TGPU_CAP_EVENT_TIMING) ||
+        !(properties.capabilities & TGPU_CAP_MEMORY_POOLS) ||
         tgpuContextCreate(&context) != TGPU_SUCCESS) {
         return -1;
     }
@@ -239,6 +250,36 @@ static int run_umd_test(void)
         tgpuEventCreate(context, &event) != TGPU_SUCCESS ||
         tgpuEventCreateWithFlags(context, &timing_start,
                                  TGPU_EVENT_BLOCKING_SYNC) != TGPU_SUCCESS ||
+        tgpuDeviceGetDefaultMemPoolRaw(context, 0, &default_pool) !=
+            TGPU_SUCCESS ||
+        tgpuDeviceGetMemPoolRaw(context, 0, &current_pool) != TGPU_SUCCESS ||
+        current_pool != default_pool ||
+        tgpuMemPoolCreateRaw(context, &custom_pool,
+                             TGPU_MEM_ALLOCATION_TYPE_PINNED,
+                             TGPU_MEM_HANDLE_TYPE_NONE,
+                             TGPU_MEM_LOCATION_TYPE_DEVICE, 0) !=
+            TGPU_SUCCESS ||
+        tgpuDeviceSetMemPoolRaw(context, 0, custom_pool) != TGPU_SUCCESS ||
+        tgpuMemoryAllocAsync(context, &pool_memory, &pool_pointer,
+                             4096, stream, 0) != TGPU_SUCCESS ||
+        tgpuMemcpy(context, pool_memory, 4092, pool_boundary_probe,
+                   sizeof(pool_boundary_probe),
+                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_ERROR_INVALID ||
+        tgpuMemoryFreeAsync(context, pool_memory, pool_pointer, stream) !=
+            TGPU_SUCCESS ||
+        tgpuMemoryAllocAsync(context, &reused_pool_memory,
+                             &reused_pool_pointer, 4096, stream, 0) !=
+            TGPU_SUCCESS ||
+        reused_pool_pointer != pool_pointer ||
+        tgpuMemcpy(context, reused_pool_memory, 4092, pool_boundary_probe,
+                   sizeof(pool_boundary_probe),
+                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_ERROR_INVALID ||
+        tgpuMemoryFreeAsync(context, reused_pool_memory,
+                            reused_pool_pointer, stream) != TGPU_SUCCESS ||
+        tgpuStreamSynchronize(context, stream) != TGPU_SUCCESS ||
+        tgpuMemPoolDestroyRaw(context, custom_pool) != TGPU_SUCCESS ||
+        tgpuDeviceGetMemPoolRaw(context, 0, &current_pool) != TGPU_SUCCESS ||
+        current_pool != default_pool ||
         tgpuMalloc(context, &a_memory, &a_pointer, sizeof(a)) !=
             TGPU_SUCCESS ||
         tgpuMalloc(context, &b_memory, &b_pointer, sizeof(b)) !=
@@ -250,6 +291,28 @@ static int run_umd_test(void)
         a_pointer > 0xffffffffULL || b_pointer > 0xffffffffULL ||
         c_pointer > 0xffffffffULL || args_pointer > 0xffffffffULL) {
         return -1;
+    }
+    zero_memory = 0xfeedU;
+    zero_pointer = 0xfeedfaceULL;
+    if (tgpuMemoryAllocAsync(context, &zero_memory, &zero_pointer, 0,
+                             stream, 0) != TGPU_SUCCESS ||
+        zero_memory || zero_pointer ||
+        tgpuMemoryFreeAsync(context, 0, 0, stream) != TGPU_SUCCESS) {
+        return -21;
+    }
+    zero_memory = 0xfeedU;
+    zero_pointer = 0xfeedfaceULL;
+    if (tgpuMemoryAllocAsync(context, &zero_memory, &zero_pointer, 0,
+                             stream, custom_pool) != TGPU_ERROR_INVALID ||
+        zero_memory != 0xfeedU || zero_pointer != 0xfeedfaceULL ||
+        tgpuMemoryAllocAsync(context, &zero_memory, &zero_pointer, 0,
+                             0xffffffffU, 0) != TGPU_ERROR_INVALID ||
+        zero_memory != 0xfeedU || zero_pointer != 0xfeedfaceULL ||
+        tgpuMemoryFreeAsync(context, 0, 0, 0xffffffffU) !=
+            TGPU_ERROR_INVALID ||
+        tgpuMemoryFreeAsync(context, 1, 0, stream) != TGPU_ERROR_INVALID ||
+        tgpuMemoryFreeAsync(context, 0, 1, stream) != TGPU_ERROR_INVALID) {
+        return -22;
     }
 
     for (u32 index = 0; index < VECTOR_COUNT; index++) {

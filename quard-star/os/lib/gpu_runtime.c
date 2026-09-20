@@ -61,7 +61,7 @@ int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
         .size = size,
     };
     int status;
-    if (!memory || !device_ptr || !size) {
+    if (!memory || !device_ptr) {
         return TGPU_ERROR_INVALID;
     }
     status = call_gpu(TGPU_OP_MEMORY_ALLOC, &request, sizeof(request));
@@ -79,6 +79,137 @@ int tgpuFree(TgpuContext context, TgpuMemory memory)
         .memory = memory,
     };
     return call_gpu(TGPU_OP_MEMORY_FREE, &request, sizeof(request));
+}
+int tgpuMemoryAllocAsync(TgpuContext context, TgpuMemory *memory,
+                         u64 *device_ptr, size_t size, TgpuStream stream,
+                         TgpuMemPool pool)
+{
+    TgpuMemoryAllocAsyncRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .stream = stream,
+        .pool = pool,
+        .size = size,
+    };
+    int status;
+
+    if (!memory || !device_ptr) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(TGPU_OP_MEMORY_ALLOC_ASYNC,
+                      &request, sizeof(request));
+    if (status == TGPU_SUCCESS) {
+        *memory = request.memory;
+        *device_ptr = request.device_ptr;
+    }
+    return status;
+}
+int tgpuMemoryFreeAsync(TgpuContext context, TgpuMemory memory,
+                        u64 device_ptr, TgpuStream stream)
+{
+    TgpuMemoryFreeAsyncRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .stream = stream,
+        .memory = memory,
+        .device_ptr = device_ptr,
+    };
+
+    return call_gpu(TGPU_OP_MEMORY_FREE_ASYNC,
+                    &request, sizeof(request));
+}
+static int mem_pool_control(TgpuOperation operation, TgpuContext context,
+                            TgpuMemPool *pool, int device,
+                            TgpuMemPoolAttribute attribute, u64 *value,
+                            u32 allocation_type, u32 handle_types,
+                            u32 location_type, int location_id)
+{
+    TgpuMemPoolRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .pool = *pool,
+        .device = (u32)device,
+        .attribute = (u32)attribute,
+        .allocation_type = allocation_type,
+        .handle_types = handle_types,
+        .location_type = location_type,
+        .location_id = location_id,
+        .value = value ? *value : 0,
+    };
+    int status = call_gpu(operation, &request, sizeof(request));
+
+    if (status == TGPU_SUCCESS) {
+        *pool = request.pool;
+        if (value) {
+            *value = request.value;
+        }
+    }
+    return status;
+}
+int tgpuMemPoolCreateRaw(TgpuContext context, TgpuMemPool *pool,
+                         u32 allocation_type, u32 handle_types,
+                         u32 location_type, int location_id)
+{
+    if (!pool) {
+        return TGPU_ERROR_INVALID;
+    }
+    *pool = 0;
+    return mem_pool_control(TGPU_OP_MEM_POOL_CREATE, context, pool, 0,
+                            0, NULL, allocation_type, handle_types,
+                            location_type, location_id);
+}
+int tgpuMemPoolDestroyRaw(TgpuContext context, TgpuMemPool pool)
+{
+    return mem_pool_control(TGPU_OP_MEM_POOL_DESTROY, context, &pool, 0,
+                            0, NULL, 0, 0, 0, 0);
+}
+int tgpuMemPoolSetAttributeRaw(TgpuContext context, TgpuMemPool pool,
+                               TgpuMemPoolAttribute attribute, u64 value)
+{
+    return mem_pool_control(TGPU_OP_MEM_POOL_SET_ATTRIBUTE, context, &pool,
+                            0, attribute, &value, 0, 0, 0, 0);
+}
+int tgpuMemPoolGetAttributeRaw(TgpuContext context, TgpuMemPool pool,
+                               TgpuMemPoolAttribute attribute, u64 *value)
+{
+    u64 scalar = 0;
+    int status;
+
+    if (!value) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = mem_pool_control(TGPU_OP_MEM_POOL_GET_ATTRIBUTE, context, &pool,
+                              0, attribute, &scalar, 0, 0, 0, 0);
+    if (status == TGPU_SUCCESS) {
+        *value = scalar;
+    }
+    return status;
+}
+int tgpuDeviceSetMemPoolRaw(TgpuContext context, int device,
+                            TgpuMemPool pool)
+{
+    return mem_pool_control(TGPU_OP_DEVICE_SET_MEM_POOL, context, &pool,
+                            device, 0, NULL, 0, 0, 0, 0);
+}
+int tgpuDeviceGetMemPoolRaw(TgpuContext context, int device,
+                            TgpuMemPool *pool)
+{
+    if (!pool) {
+        return TGPU_ERROR_INVALID;
+    }
+    *pool = 0;
+    return mem_pool_control(TGPU_OP_DEVICE_GET_MEM_POOL, context, pool,
+                            device, 0, NULL, 0, 0, 0, 0);
+}
+int tgpuDeviceGetDefaultMemPoolRaw(TgpuContext context, int device,
+                                   TgpuMemPool *pool)
+{
+    if (!pool) {
+        return TGPU_ERROR_INVALID;
+    }
+    *pool = 0;
+    return mem_pool_control(TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL, context,
+                            pool, device, 0, NULL, 0, 0, 0, 0);
 }
 int tgpuManagedAlloc(TgpuContext context, TgpuMemory *memory,
                      u64 *pointer, size_t size)

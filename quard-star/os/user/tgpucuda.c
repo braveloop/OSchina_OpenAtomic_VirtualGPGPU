@@ -32,6 +32,10 @@ static int run_cuda_facade_test(void)
     tgpuGraphExec_t graph_exec;
     tgpuGraph_t benchmark_graph;
     tgpuGraphExec_t benchmark_exec;
+    tgpuMemPool_t default_pool;
+    tgpuMemPool_t current_pool;
+    tgpuMemPool_t custom_pool;
+    tgpuMemPoolProps pool_properties;
     TgpuContext context;
     TgpuVaReservation reservation;
     TgpuMemory vm_memory;
@@ -86,6 +90,23 @@ static int run_cuda_facade_test(void)
     u64 graph_submit_us = 0;
     TgpuManagedRequest managed_info;
     TgpuManagedRequest managed_lease_info;
+    void *pool_pointer0;
+    void *pool_pointer1;
+    void *pool_pointer2;
+    void *pool_graph_args;
+    void *pool_imported;
+    size_t pool_imported_size;
+    u64 pool_reserved;
+    u64 pool_reserved_high;
+    u64 pool_used;
+    u64 pool_used_high;
+    u64 pool_threshold;
+    u64 pool_attribute64;
+    int pool_attribute;
+    struct {
+        int value;
+        u32 canary;
+    } pool_boolean;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
         device_count != 1) {
@@ -109,7 +130,8 @@ static int run_cuda_facade_test(void)
         !(properties.capabilities & TGPU_CAP_EVENT_TIMING) ||
         !(properties.capabilities & TGPU_CAP_GRAPH) ||
         !(properties.capabilities & TGPU_CAP_PRELOAD_IMPORT) ||
-        !(properties.capabilities & TGPU_CAP_MANAGED_MEMORY)) {
+        !(properties.capabilities & TGPU_CAP_MANAGED_MEMORY) ||
+        !(properties.capabilities & TGPU_CAP_MEMORY_POOLS)) {
         return -104;
     }
     if (tgpuGetCurrentContext(&context) != tgpuSuccess) {
@@ -559,6 +581,248 @@ static int run_cuda_facade_test(void)
         !ordinary_submit_us || !graph_submit_us) {
         return -165;
     }
+    /* CUDA 12.6-style stream-ordered allocator coverage.  One pool block is
+     * one permanently mapped 64 KiB BO; pointer equality therefore proves
+     * reuse without a VM_BIND/PTE rebuild. */
+    memset(&pool_properties, 0, sizeof(pool_properties));
+    pool_properties.allocType = tgpuMemAllocationTypePinned;
+    pool_properties.handleTypes = tgpuMemHandleTypeNone;
+    pool_properties.location.type = tgpuMemLocationTypeDevice;
+    pool_properties.location.id = 0;
+    pool_threshold = ~(u64)0;
+    if (tgpuDeviceGetDefaultMemPool(&default_pool, 0) != tgpuSuccess ||
+        tgpuDeviceGetMemPool(&current_pool, 0) != tgpuSuccess ||
+        current_pool != default_pool ||
+        tgpuMemPoolDestroy(default_pool) != tgpuErrorInvalidValue ||
+        tgpuMemPoolCreate(&custom_pool, &pool_properties) != tgpuSuccess ||
+        tgpuDeviceSetMemPool(0, custom_pool) != tgpuSuccess ||
+        tgpuDeviceGetMemPool(&current_pool, 0) != tgpuSuccess ||
+        current_pool != custom_pool ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold, &pool_threshold) !=
+            tgpuSuccess) {
+        return -180;
+    }
+    pool_attribute = -1;
+    pool_boolean.value = 1;
+    pool_boolean.canary = 0xfeedfaceU;
+    pool_attribute64 = (1ULL << 40) | 0x1234ULL;
+    if (tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolReuseFollowEventDependencies,
+            &pool_boolean.value) != tgpuSuccess ||
+        pool_boolean.canary != 0xfeedfaceU ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold,
+            &pool_attribute64) != tgpuSuccess) {
+        return -190;
+    }
+    pool_boolean.value = -1;
+    if (tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolReuseFollowEventDependencies,
+            &pool_boolean.value) != tgpuSuccess ||
+        pool_boolean.value != 1 ||
+        pool_boolean.canary != 0xfeedfaceU ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold,
+            &pool_threshold) != tgpuSuccess ||
+        pool_threshold != pool_attribute64 ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReservedMemCurrent, (const void *)1) !=
+            tgpuErrorInvalidValue ||
+        tgpuMemPoolSetAttribute(custom_pool, (tgpuMemPoolAttr)0x7fffffff,
+            (const void *)1) != tgpuErrorInvalidValue) {
+        return -191;
+    }
+    pool_attribute64 = 0x1122334455667788ULL;
+    if (tgpuMemPoolGetAttribute(custom_pool,
+            (tgpuMemPoolAttr)0x7fffffff, &pool_attribute64) !=
+            tgpuErrorInvalidValue ||
+        pool_attribute64 != 0x1122334455667788ULL ||
+        tgpuMemPoolGetAttribute((tgpuMemPool_t)0xffffffffU,
+            tgpuMemPoolAttrReleaseThreshold, &pool_attribute64) !=
+            tgpuErrorInvalidValue ||
+        pool_attribute64 != 0x1122334455667788ULL) {
+        return -192;
+    }
+    pool_threshold = ~(u64)0;
+    pool_pointer0 = (void *)1;
+    if (tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold, &pool_threshold) !=
+            tgpuSuccess ||
+        tgpuMallocAsync(&pool_pointer0, 0, stream0) != tgpuSuccess ||
+        pool_pointer0 != NULL ||
+        tgpuFreeAsync(NULL, stream0) != tgpuSuccess) {
+        return -193;
+    }
+    pool_pointer0 = (void *)1;
+    if (tgpuMallocAsync(&pool_pointer0, 0,
+                        (tgpuStream_t)0xffffffffU) !=
+            tgpuErrorInvalidValue || pool_pointer0 != NULL) {
+        return -194;
+    }
+    pool_pointer0 = (void *)1;
+    if (
+        tgpuMallocFromPoolAsync(&pool_pointer0, 0, 0, stream0) !=
+            tgpuErrorInvalidValue || pool_pointer0 != NULL ||
+        tgpuMallocFromPoolAsync(&pool_pointer0, 0, custom_pool,
+                                stream0) != tgpuSuccess ||
+        pool_pointer0 != NULL ||
+        tgpuFreeAsync(NULL, (tgpuStream_t)0xffffffffU) !=
+            tgpuErrorInvalidValue) {
+        return -194;
+    }
+    if (tgpuFreeAsync(managed_a, stream0) != tgpuErrorNotSupported ||
+        tgpuImportPreloaded(tgpuPreloadedSincos, &pool_imported,
+                            &pool_imported_size) != tgpuSuccess ||
+        !pool_imported_size ||
+        tgpuFreeAsync(pool_imported, stream0) != tgpuErrorNotSupported ||
+        tgpuFree(pool_imported) != tgpuSuccess) {
+        return -195;
+    }
+    if (tgpuMallocAsync(&pool_pointer0, 4096, stream0) != tgpuSuccess ||
+        tgpuFreeAsync(pool_pointer0, stream0) != tgpuSuccess ||
+        tgpuMallocAsync(&pool_pointer1, 2048, stream0) != tgpuSuccess ||
+        pool_pointer1 != pool_pointer0 ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrReservedMemCurrent, &pool_reserved) !=
+            tgpuSuccess || pool_reserved != page ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrUsedMemCurrent, &pool_used) != tgpuSuccess ||
+        pool_used != page) {
+        return -181;
+    }
+    if (tgpuFreeAsync(pool_pointer1, stream0) != tgpuSuccess ||
+        tgpuEventRecord(dependency, stream0) != tgpuSuccess ||
+        tgpuStreamWaitEvent(stream1, dependency, 0) != tgpuSuccess ||
+        tgpuMallocFromPoolAsync(&pool_pointer2, 1024, custom_pool,
+                                stream1) != tgpuSuccess ||
+        pool_pointer2 != pool_pointer0 ||
+        tgpuFreeAsync(pool_pointer2, stream1) != tgpuSuccess) {
+        return -182;
+    }
+    pool_threshold = 0;
+    if (tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold, &pool_threshold) !=
+            tgpuSuccess ||
+        tgpuStreamSynchronize(stream1) != tgpuSuccess ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrReservedMemCurrent, &pool_reserved) !=
+            tgpuSuccess || pool_reserved) {
+        return -183;
+    }
+    pool_threshold = ~(u64)0;
+    pool_attribute = 0;
+    if (tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold, &pool_threshold) !=
+            tgpuSuccess ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolReuseFollowEventDependencies,
+            &pool_attribute) != tgpuSuccess ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolReuseAllowOpportunistic,
+            &pool_attribute) != tgpuSuccess ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolReuseAllowInternalDependencies,
+            &pool_attribute) != tgpuSuccess ||
+        tgpuMallocFromPoolAsync(&pool_pointer0, 4096, custom_pool,
+                                stream0) != tgpuSuccess ||
+        tgpuFreeAsync(pool_pointer0, stream0) != tgpuSuccess ||
+        tgpuMallocFromPoolAsync(&pool_pointer1, 4096, custom_pool,
+                                stream1) != tgpuSuccess ||
+        pool_pointer1 == pool_pointer0 ||
+        tgpuFreeAsync(pool_pointer1, stream1) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream0) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream1) != tgpuSuccess ||
+        tgpuMallocFromPoolAsync(&pool_pointer2, 4096, custom_pool,
+                                stream1) != tgpuSuccess ||
+        (pool_pointer2 != pool_pointer0 &&
+         pool_pointer2 != pool_pointer1) ||
+        tgpuFreeAsync(pool_pointer2, stream1) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream1) != tgpuSuccess) {
+        return -184;
+    }
+    if (tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrReservedMemHigh, &pool_reserved_high) !=
+            tgpuSuccess || pool_reserved_high < 2 * page ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrUsedMemHigh, &pool_used_high) != tgpuSuccess ||
+        pool_used_high < page) {
+        return -185;
+    }
+    pool_threshold = 0;
+    if (tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReservedMemHigh, &pool_threshold) !=
+            tgpuSuccess ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrUsedMemHigh, &pool_threshold) != tgpuSuccess ||
+        tgpuMemPoolSetAttribute(custom_pool,
+            tgpuMemPoolAttrReleaseThreshold, &pool_threshold) !=
+            tgpuSuccess || tgpuDeviceSynchronize() != tgpuSuccess ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrReservedMemCurrent, &pool_reserved) !=
+            tgpuSuccess || pool_reserved ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrUsedMemCurrent, &pool_used) != tgpuSuccess ||
+        pool_used) {
+        return -186;
+    }
+    /* Pool memory is ordinary graph input once allocated; the GraphExec owns
+     * a reference and FreeAsync must remain busy until that reference drops. */
+    if (tgpuMallocFromPoolAsync(&pool_graph_args, sizeof(args0),
+                                custom_pool, stream0) != tgpuSuccess ||
+        tgpuMemcpy(pool_graph_args, &args0, sizeof(args0),
+                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuStreamBeginCapture(stream0,
+            tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
+        tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, pool_graph_args,
+            TGPU_GRID(1, 1, 1), TGPU_BLOCK(32, 1, 1), 0,
+            stream0) != tgpuSuccess ||
+        tgpuStreamEndCapture(stream0, &graph) != tgpuSuccess ||
+        tgpuGraphInstantiate(&graph_exec, graph, NULL, NULL, 0) !=
+            tgpuSuccess || tgpuGraphDestroy(graph) != tgpuSuccess ||
+        tgpuFreeAsync(pool_graph_args, stream0) !=
+            tgpuErrorResourceBusy ||
+        tgpuGraphExecDestroy(graph_exec) != tgpuSuccess ||
+        tgpuFreeAsync(pool_graph_args, stream0) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+        return -187;
+    }
+    graph = 0;
+    pool_pointer0 = (void *)1;
+    if (tgpuStreamBeginCapture(stream0,
+            tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
+        tgpuMallocAsync(&pool_pointer0, 0, stream0) !=
+            tgpuErrorNotSupported || pool_pointer0 != NULL ||
+        tgpuStreamEndCapture(stream0, &graph) !=
+            tgpuErrorNotSupported || graph != 0) {
+        return -188;
+    }
+    graph = 0;
+    if (tgpuStreamBeginCapture(stream0,
+            tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
+        tgpuFreeAsync(NULL, stream0) != tgpuErrorNotSupported ||
+        tgpuStreamEndCapture(stream0, &graph) !=
+            tgpuErrorNotSupported || graph != 0) {
+        return -196;
+    }
+    if (tgpuMallocFromPoolAsync(&pool_pointer0, 4096, custom_pool,
+                                stream0) != tgpuSuccess ||
+        tgpuMemPoolDestroy(custom_pool) != tgpuSuccess ||
+        tgpuMemPoolGetAttribute(custom_pool,
+            tgpuMemPoolAttrUsedMemCurrent, &pool_used) !=
+            tgpuErrorInvalidValue ||
+        tgpuDeviceGetMemPool(&current_pool, 0) != tgpuSuccess ||
+        current_pool != default_pool ||
+        tgpuFreeAsync(pool_pointer0, stream0) != tgpuSuccess ||
+        tgpuStreamSynchronize(stream0) != tgpuSuccess) {
+        return -189;
+    }
+    printf("TGPU MEMPOOL PASS default=%x custom=%x same_stream=1 "
+           "event_reuse=1 policy_split=1 reserved_high=%ld "
+           "used_high=%ld capture_reject=1 graph_busy=1 zero_noop=1 "
+           "attr_validation=1 unsupported_free=1\n",
+           default_pool, custom_pool, (long)pool_reserved_high,
+           (long)pool_used_high);
     (void)tgpuGetLastError();
     /* Destroy must invalidate the handle without waiting for c1 D2H. */
     if (tgpuStreamDestroy(stream1) != tgpuSuccess ||

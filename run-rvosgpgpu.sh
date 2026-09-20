@@ -145,7 +145,7 @@ until serial_text |
 done
 cuda_facade_deadline=$((SECONDS + 60))
 until serial_text |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=12 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=13 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
     if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1
@@ -156,6 +156,8 @@ until serial_text |
     fi
     sleep 1
 done
+serial_text |
+    grep -Eq '^TGPU MEMPOOL PASS default=[0-9a-f]+ custom=[0-9a-f]+ same_stream=1 event_reuse=1 policy_split=1 reserved_high=[1-9][0-9]* used_high=[1-9][0-9]* capture_reject=1 graph_busy=1 zero_noop=1 attr_validation=1 unsupported_free=1$'
 serial_text |
     grep -Eq '^TGPU GRAPH PERF rounds=8 nodes=12 ordinary_submit_us=[1-9][0-9]* graph_submit_us=[1-9][0-9]* submit_speedup_milli=[1-9][0-9]*$'
 serial_text | grep '^TGPU GRAPH PERF '

@@ -702,6 +702,217 @@ tgpuError_t tgpuRuntimeFree(void *device_pointer)
     }
     return remember_error(status);
 }
+static tgpuError_t runtime_malloc_async(void **device_pointer, size_t size,
+                                        tgpuMemPool_t pool,
+                                        tgpuStream_t stream)
+{
+    TgpuRuntimeAllocation *slot;
+    TgpuMemory memory = 0;
+    u64 address = 0;
+    tgpuError_t status;
+
+    if (!device_pointer) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    *device_pointer = NULL;
+    status = ensure_context();
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    if (runtime_capture.active) {
+        capture_invalidate(tgpuErrorNotSupported);
+        return remember_error(tgpuErrorNotSupported);
+    }
+    if (!size) {
+        status = tgpuMemoryAllocAsync(runtime_context, &memory, &address,
+                                      size, stream, pool);
+        return remember_error(status);
+    }
+    slot = runtime_free_allocation_slot();
+    if (!slot) {
+        return remember_error(tgpuErrorMemoryAllocation);
+    }
+    status = tgpuMemoryAllocAsync(runtime_context, &memory, &address,
+                                  size, stream, pool);
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    runtime_publish_allocation(slot, memory, address, size, false);
+    *device_pointer = (void *)address;
+    return remember_error(tgpuSuccess);
+}
+tgpuError_t tgpuRuntimeMallocAsync(void **device_pointer, size_t size,
+                                   tgpuStream_t stream)
+{
+    return runtime_malloc_async(device_pointer, size, 0, stream);
+}
+tgpuError_t tgpuRuntimeMallocFromPoolAsync(void **device_pointer,
+                                           size_t size,
+                                           tgpuMemPool_t pool,
+                                           tgpuStream_t stream)
+{
+    if (device_pointer) {
+        *device_pointer = NULL;
+    }
+    if (!pool) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    return runtime_malloc_async(device_pointer, size, pool, stream);
+}
+tgpuError_t tgpuRuntimeFreeAsync(void *device_pointer,
+                                 tgpuStream_t stream)
+{
+    TgpuRuntimeAllocation *allocation;
+    tgpuError_t status;
+
+    status = ensure_context();
+    if (status != tgpuSuccess) {
+        return remember_error(status);
+    }
+    if (runtime_capture.active) {
+        capture_invalidate(tgpuErrorNotSupported);
+        return remember_error(tgpuErrorNotSupported);
+    }
+    if (!device_pointer) {
+        status = tgpuMemoryFreeAsync(runtime_context, 0, 0, stream);
+        return remember_error(status);
+    }
+    allocation = find_allocation(device_pointer, 0, true);
+    if (!allocation) {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    status = tgpuMemoryFreeAsync(runtime_context, allocation->memory,
+                                 allocation->address, stream);
+    if (status == tgpuSuccess) {
+        memset(allocation, 0, sizeof(*allocation));
+    }
+    return remember_error(status);
+}
+tgpuError_t tgpuRuntimeMemPoolCreate(tgpuMemPool_t *pool,
+                                     const tgpuMemPoolProps *properties)
+{
+    tgpuError_t status = ensure_context();
+
+    if (!pool || !properties || properties->reserved[0] ||
+        properties->reserved[1] || properties->reserved[2] ||
+        properties->reserved[3] || status != tgpuSuccess) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    status = tgpuMemPoolCreateRaw(runtime_context, pool,
+                                  properties->allocType,
+                                  properties->handleTypes,
+                                  properties->location.type,
+                                  properties->location.id);
+    return remember_error(status);
+}
+tgpuError_t tgpuRuntimeMemPoolDestroy(tgpuMemPool_t pool)
+{
+    tgpuError_t status = ensure_context();
+
+    if (!pool || status != tgpuSuccess) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    return remember_error(tgpuMemPoolDestroyRaw(runtime_context, pool));
+}
+static bool runtime_pool_boolean_attribute(tgpuMemPoolAttr attribute)
+{
+    return attribute == tgpuMemPoolReuseFollowEventDependencies ||
+           attribute == tgpuMemPoolReuseAllowOpportunistic ||
+           attribute == tgpuMemPoolReuseAllowInternalDependencies;
+}
+static bool runtime_pool_u64_set_attribute(tgpuMemPoolAttr attribute)
+{
+    return attribute == tgpuMemPoolAttrReleaseThreshold ||
+           attribute == tgpuMemPoolAttrReservedMemHigh ||
+           attribute == tgpuMemPoolAttrUsedMemHigh;
+}
+static bool runtime_pool_u64_get_attribute(tgpuMemPoolAttr attribute)
+{
+    return runtime_pool_u64_set_attribute(attribute) ||
+           attribute == tgpuMemPoolAttrReservedMemCurrent ||
+           attribute == tgpuMemPoolAttrUsedMemCurrent;
+}
+tgpuError_t tgpuRuntimeMemPoolSetAttribute(tgpuMemPool_t pool,
+                                           tgpuMemPoolAttr attribute,
+                                           const void *value)
+{
+    u64 scalar;
+    tgpuError_t status = ensure_context();
+
+    if (!pool || !value || status != tgpuSuccess) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    if (runtime_pool_boolean_attribute(attribute)) {
+        scalar = (u64)*(const int *)value;
+    } else if (runtime_pool_u64_set_attribute(attribute)) {
+        scalar = *(const u64 *)value;
+    } else {
+        return remember_error(tgpuErrorInvalidValue);
+    }
+    return remember_error(tgpuMemPoolSetAttributeRaw(
+        runtime_context, pool, (TgpuMemPoolAttribute)attribute, scalar));
+}
+tgpuError_t tgpuRuntimeMemPoolGetAttribute(tgpuMemPool_t pool,
+                                           tgpuMemPoolAttr attribute,
+                                           void *value)
+{
+    u64 scalar = 0;
+    tgpuError_t status = ensure_context();
+
+    if (!pool || !value || status != tgpuSuccess ||
+        (!runtime_pool_boolean_attribute(attribute) &&
+         !runtime_pool_u64_get_attribute(attribute))) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    status = tgpuMemPoolGetAttributeRaw(
+        runtime_context, pool, (TgpuMemPoolAttribute)attribute, &scalar);
+    if (status == tgpuSuccess) {
+        if (runtime_pool_boolean_attribute(attribute)) {
+            *(int *)value = (int)scalar;
+        } else {
+            *(u64 *)value = scalar;
+        }
+    }
+    return remember_error(status);
+}
+tgpuError_t tgpuRuntimeDeviceSetMemPool(int device, tgpuMemPool_t pool)
+{
+    tgpuError_t status = ensure_context();
+
+    if (device != 0 || !pool || status != tgpuSuccess) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    return remember_error(tgpuDeviceSetMemPoolRaw(
+        runtime_context, device, pool));
+}
+tgpuError_t tgpuRuntimeDeviceGetMemPool(tgpuMemPool_t *pool, int device)
+{
+    tgpuError_t status = ensure_context();
+
+    if (!pool || device != 0 || status != tgpuSuccess) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    return remember_error(tgpuDeviceGetMemPoolRaw(
+        runtime_context, device, pool));
+}
+tgpuError_t tgpuRuntimeDeviceGetDefaultMemPool(tgpuMemPool_t *pool,
+                                               int device)
+{
+    tgpuError_t status = ensure_context();
+
+    if (!pool || device != 0 || status != tgpuSuccess) {
+        return remember_error(status != tgpuSuccess
+                            ? status : tgpuErrorInvalidValue);
+    }
+    return remember_error(tgpuDeviceGetDefaultMemPoolRaw(
+        runtime_context, device, pool));
+}
 tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
                               size_t size, tgpuMemcpyKind kind)
 {

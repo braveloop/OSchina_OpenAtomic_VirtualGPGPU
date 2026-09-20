@@ -184,7 +184,7 @@ tgpuFree(x_device);
 | GPUVA 随机状态机 | `100,000` 次 |
 | VM_BIND 整机门禁 | `5/5` 批 |
 | context 销毁 | `VMA=0、BO=0、PT page=0` |
-| CUDA 风格门面 | `UAPI 12`，覆盖 Stream/Event/Graph/Host pin/2D async/Managed v1 |
+| CUDA 风格门面 | `UAPI 13`，覆盖 Stream/Event/Graph/Host pin/2D async/Managed v1/Stream-ordered Memory Pool |
 | Graph 提交微基准 | `31.634x` 历史整机样本 |
 | Worker 配置 | `8 Fast + 8 Warp Worker`；每个 Warp Worker 默认 8 resident slots，load latency 32 model cycles |
 | Token Graph | `221节点 → 4个常驻IB → 1次Doorbell/Fence/IRQ` |

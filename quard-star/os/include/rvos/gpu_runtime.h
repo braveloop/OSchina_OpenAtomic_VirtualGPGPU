@@ -11,6 +11,25 @@ int tgpuContextSynchronize(TgpuContext context);
 int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
                u64 *device_ptr, size_t size);
 int tgpuFree(TgpuContext context, TgpuMemory memory);
+int tgpuMemoryAllocAsync(TgpuContext context, TgpuMemory *memory,
+                         u64 *device_ptr, size_t size, TgpuStream stream,
+                         TgpuMemPool pool);
+int tgpuMemoryFreeAsync(TgpuContext context, TgpuMemory memory,
+                        u64 device_ptr, TgpuStream stream);
+int tgpuMemPoolCreateRaw(TgpuContext context, TgpuMemPool *pool,
+                         u32 allocation_type, u32 handle_types,
+                         u32 location_type, int location_id);
+int tgpuMemPoolDestroyRaw(TgpuContext context, TgpuMemPool pool);
+int tgpuMemPoolSetAttributeRaw(TgpuContext context, TgpuMemPool pool,
+                               TgpuMemPoolAttribute attribute, u64 value);
+int tgpuMemPoolGetAttributeRaw(TgpuContext context, TgpuMemPool pool,
+                               TgpuMemPoolAttribute attribute, u64 *value);
+int tgpuDeviceSetMemPoolRaw(TgpuContext context, int device,
+                            TgpuMemPool pool);
+int tgpuDeviceGetMemPoolRaw(TgpuContext context, int device,
+                            TgpuMemPool *pool);
+int tgpuDeviceGetDefaultMemPoolRaw(TgpuContext context, int device,
+                                   TgpuMemPool *pool);
 int tgpuManagedAlloc(TgpuContext context, TgpuMemory *memory,
                      u64 *pointer, size_t size);
 int tgpuManagedQuery(TgpuContext context, TgpuMemory memory,
