@@ -13,7 +13,7 @@ $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y \
     libslirp-dev libcap-ng-dev libattr1-dev libncurses-dev zlib1g-dev \
     libffi-dev libselinux1-dev gcc-riscv64-unknown-elf \
     binutils-riscv64-unknown-elf
-ROOT=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 python3 -m venv "$ROOT/.venv-tokenizer"
 "$ROOT/.venv-tokenizer/bin/pip" install --upgrade pip
 "$ROOT/.venv-tokenizer/bin/pip" install \

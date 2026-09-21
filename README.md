@@ -125,11 +125,13 @@ ROM Loader → OpenSBI → RVOS ELF Loader → U-mode tgpuqwen
 | `shared/gpgpu_abi.h` | QEMU 设备与 RVOS KMD 共用 wire ABI：寄存器、command、PTE、DMA、Event、Graph/IB |
 | `camp-rvosgpgpu/` | QEMU 10.2.50、quard-star 机器、PCI GPGPU 设备、SIMT/Fast 后端和 QTest |
 | `quard-star/` | ROM Loader、OpenSBI、RVOS、KMD/UMD、Runtime、GPU kernels、用户态 Qwen |
-| `linux-gpgpu-reference/` | Linux 参考协议、RV32 算子和数值 oracle；不属于最终运行路径 |
+| `linux-gpgpu-driver/` | Linux 参考驱动、RV32 算子和数值 oracle；不属于最终运行路径 |
 | `model-assets/` | Qwen2-0.5B FP32 权重、sincos、tokenizer 本地资源 |
-| `rvosgpgpu.sh` | `deps/build/run/all` 统一入口 |
-| `build-rvosgpgpu.sh` | 构建 QEMU/RVOS 并执行 17+11+21 项 QTest |
-| `run-rvosgpgpu.sh` | 启动整机、运行 GPUVA/VM_BIND/tgpu/Qwen 门禁并解析日志 |
+| `rvosgpgpu.sh` | `deps/build/run/all/sync` 统一入口 |
+| `scripts/build-rvosgpgpu.sh` | 构建 QEMU/RVOS 并执行 17+11+21 项 QTest |
+| `scripts/run-rvosgpgpu.sh` | 启动整机、运行 GPUVA/VM_BIND/tgpu/Qwen 门禁并解析日志 |
+| `scripts/sync-rvosgpgpu-server.sh` | 受控同步到私有执行服务器的底层辅助脚本 |
+| `Items_tobe_optimized.md` | Copy/Compute 双引擎、跨 Context 调度和三卡通信的后续路线图 |
 
 ## 🔁 tgpu API
 
@@ -220,6 +222,9 @@ RVOSGPGPU_RUN_PASS qtest=17/17 kmd=11/11 gpuva_random=100000 vm_bind=5/5 qwen_to
 
 # 只启动整机门禁
 ./rvosgpgpu.sh run
+
+# 预览私有执行服务器同步
+./rvosgpgpu.sh sync --dry-run
 ```
 
 ## ⚠️ 工程边界

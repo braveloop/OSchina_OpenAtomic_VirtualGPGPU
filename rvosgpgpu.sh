@@ -3,20 +3,24 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 case "${1:-all}" in
     deps)
-        exec "$ROOT/install-deps-ubuntu24.sh"
+        exec "$ROOT/scripts/install-deps-ubuntu24.sh"
         ;;
     build)
-        exec "$ROOT/build-rvosgpgpu.sh"
+        exec "$ROOT/scripts/build-rvosgpgpu.sh"
         ;;
     run)
-        exec "$ROOT/run-rvosgpgpu.sh"
+        exec "$ROOT/scripts/run-rvosgpgpu.sh"
+        ;;
+    sync)
+        shift
+        exec "$ROOT/scripts/sync-rvosgpgpu-server.sh" "$@"
         ;;
     all)
-        "$ROOT/build-rvosgpgpu.sh"
-        exec "$ROOT/run-rvosgpgpu.sh"
+        "$ROOT/scripts/build-rvosgpgpu.sh"
+        exec "$ROOT/scripts/run-rvosgpgpu.sh"
         ;;
     *)
-        echo "Usage: $0 {deps|build|run|all}" >&2
+        echo "Usage: $0 {deps|build|run|all|sync [--dry-run|--sync|--build|--run|--build-and-run]}" >&2
         exit 2
         ;;
 esac

@@ -306,14 +306,14 @@ static void gpgpu_remove(struct pci_dev *pdev) {
     kfree(gpu_dev);
 }
 
-static struct pci_driver linux-gpgpu-reference = {
+static struct pci_driver gpgpu_pci_driver = {
     .name     = "gpgpu",
     .id_table = gpgpu_pci_ids,
     .probe    = gpgpu_probe,
     .remove   = gpgpu_remove,
 };
 
-module_pci_driver(linux-gpgpu-reference);
+module_pci_driver(gpgpu_pci_driver);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Eclipse");

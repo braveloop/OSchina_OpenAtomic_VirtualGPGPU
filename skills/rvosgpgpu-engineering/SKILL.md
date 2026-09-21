@@ -103,8 +103,8 @@ Before diagnosing any server build, test, or run failure, read [`references/test
 After code changes, verify in proportion to risk. At minimum use syntax/build checks relevant to the touched layer. For framework changes, prefer the project’s normal gates:
 
 - `git diff --check`
-- `./build-rvosgpgpu.sh`
-- `./run-rvosgpgpu.sh` when runtime/QEMU/RVOS/KMD/UMD behavior changed
+- `./rvosgpgpu.sh build`
+- `./rvosgpgpu.sh run` when runtime/QEMU/RVOS/KMD/UMD behavior changed
 
 Report the exact tests run and the exact pass/fail markers. If performance was measured, report the full context: prompt type, prefill/decode distinction, generated-token count, worker configuration, Graph mode, faults, and whether the number is latest or historical.
 

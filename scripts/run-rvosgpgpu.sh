@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
 QEMU="$ROOT/camp-rvosgpgpu/build/qemu-system-riscv64"
 FW="$ROOT/quard-star/output/fw/fw.bin"
 SERIAL="$ROOT/logs/qwen-nihao.serial.log"

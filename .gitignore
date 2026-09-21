@@ -15,7 +15,7 @@
 # Large model assets
 /model-assets/qwen2-0.5b-fp32.bin
 /model-assets/sincos.bin
-/linux-gpgpu-reference/weights/
+/linux-gpgpu-driver/weights/
 
 # Build directories
 /camp-rvosgpgpu/build/
@@ -24,7 +24,7 @@
 /quard-star/opensbi-1.2/build/
 /quard-star/os/gpu-kernel-build/
 /quard-star/os/user/bin/
-/linux-gpgpu-reference/build/
+/linux-gpgpu-driver/build/
 # Offline QEMU8 build.sh materializes these headers when transported
 # subproject symlinks were lost; they are reproducible build inputs.
 /quard-star/qemu-8.0.2/subprojects/libvduse/include/

@@ -310,6 +310,11 @@ else
         if [ -e "\$target/\$path" ] || [ -L "\$target/\$path" ]; then
             mkdir -p "\$quarantine/\$(dirname "\$path")"
             mv "\$target/\$path" "\$quarantine/\$path"
+            parent=\$(dirname "\$path")
+            while [ "\$parent" != . ]; do
+                rmdir -- "\$target/\$parent" 2>/dev/null || break
+                parent=\$(dirname "\$parent")
+            done
         fi
     done < <(LC_ALL=C comm -23 "\$previous_paths" "\$new_paths")
     rsync -ac --no-times --omit-dir-times "\$stage/" "\$target/"
@@ -338,11 +343,11 @@ run_remote_gate() {
     local action=$1 remote_command log_name
     case "$action" in
         build)
-            remote_command="JOBS=$BUILD_JOBS ./build-rvosgpgpu.sh"
+            remote_command="JOBS=$BUILD_JOBS ./rvosgpgpu.sh build"
             log_name="build-$run_id.log"
             ;;
         run)
-            remote_command='./run-rvosgpgpu.sh'
+            remote_command='./rvosgpgpu.sh run'
             log_name="run-$run_id.log"
             ;;
         *) die "unknown remote gate: $action" ;;
