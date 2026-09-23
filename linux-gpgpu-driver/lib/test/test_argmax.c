@@ -49,14 +49,15 @@ typedef struct {
 } TestCase;
 
 static const TestCase test_cases[] = {
-    {"baseline_V32", 32, 17, -1, -1, 17},
+    {"baseline_V32", 32, 7, -1, -1, 7},
+    {"empty_lane_V17", 17, 16, -1, -1, 16},
     {"empty_lane_V15", 15, 14, -1, -1, 14},
     {"empty_lane_V15_low", 15, 0, -1, -1, 0},
     {"tail_remainder_V33", 33, 32, -1, -1, 32},
     {"tail_remainder_V40", 40, 39, -1, -1, 39},
     {"multi_round_V64", 64, 50, -1, -1, 50},
     {"multi_round_tail_V77", 77, 76, -1, -1, 76},
-    {"tie_break_V32", 32, -1, 3, 20, 3},
+    {"tie_break_V32", 32, -1, 7, 31, 7},
     {"tie_break_empty_V15", 15, -1, 2, 11, 2},
     {"large_v_V1000", 1000, 777, -1, -1, 777},
     {"large_v_tail", 1000, 999, -1, -1, 999},

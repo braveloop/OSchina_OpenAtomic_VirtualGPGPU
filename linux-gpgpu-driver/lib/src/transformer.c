@@ -36,6 +36,7 @@
 #include "../include/transformer.h"
 #include "../include/weight_layout.h"
 #include "../libgpgpu.h"
+#include "gpgpu_kernels.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -184,8 +185,7 @@ static inline void calc_dispatch_1warp_per_block(uint32_t total,
 
 /* ─── file-static helpers 前向声明 ────────────────────────── */
 
-static uint64_t load_kernel_bin(gpgpu_ctx *ctx, const char *dir,
-                                const char *name);
+static uint64_t load_kernel_image(gpgpu_ctx *ctx, const char *name);
 
 static float *compute_sincos_table(float rope_theta, int max_pos, int head_dim,
                                    int *out_err);
@@ -293,7 +293,7 @@ static float *compute_sincos_table(float rope_theta, int max_pos, int head_dim,
 /* 块 2 结束, 等 review */
 
 /* =================================================================
- * 块 3 — load_kernel_bin + transformer_init + transformer_destroy
+ * 块 3 — embedded kernel load + transformer_init + transformer_destroy
  *
  * init 路径:
  *   1. 校验 cfg (assert S_max==1, max_seq==128, kv->max_seq 一致)
@@ -312,57 +312,26 @@ static float *compute_sincos_table(float rope_theta, int max_pos, int head_dim,
 
 #define OFF_INVALID ((uint64_t) - 1)
 
-static uint64_t load_kernel_bin(gpgpu_ctx *ctx, const char *dir,
-                                const char *name) {
-    char path[1024];
-    snprintf(path, sizeof(path), "%s/%s.bin", dir, name);
-
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "load_kernel_bin: fopen(%s): ", path);
-        perror("");
-        return OFF_INVALID;
-    }
-    fseek(f, 0, SEEK_END);
-    long file_size = ftell(f);
-    if (file_size <= 0) {
-        fprintf(stderr, "load_kernel_bin: ftell(%s) returned %ld\n", path,
-                file_size);
-        fclose(f);
-        return OFF_INVALID;
-    }
-    size_t size = (size_t)file_size;
-    rewind(f);
-
-    uint8_t *buf = malloc(size);
-    if (!buf) {
-        fprintf(stderr, "load_kernel_bin: malloc %zu failed\n", size);
-        fclose(f);
-        return OFF_INVALID;
-    }
-    size_t nread = fread(buf, 1, size, f);
-    fclose(f);
-    if (nread != size) {
-        fprintf(stderr, "load_kernel_bin: fread short read %zu/%zu for %s\n",
-                nread, size, name);
-        free(buf);
-        return OFF_INVALID;
-    }
-
-    uint64_t off = gpuMalloc(ctx, size);
-    if (off == OFF_INVALID) {
-        fprintf(stderr, "load_kernel_bin: gpuMalloc %zu failed for %s\n", size,
+static uint64_t load_kernel_image(gpgpu_ctx *ctx, const char *name) {
+    const GpgpuKernelImage *image = gpgpuKernelFind(name);
+    const size_t image_size = gpgpuKernelSize(image);
+    if (!image || !image->data || image_size == 0) {
+        fprintf(stderr, "load_kernel_image: embedded image unavailable: %s\n",
                 name);
-        free(buf);
         return OFF_INVALID;
     }
-    if (gpuMemcpy(ctx, off, buf, size, GPU_MEMCPY_H2D) < 0) {
-        fprintf(stderr, "load_kernel_bin: H2D failed for %s\n", name);
+
+    uint64_t off = gpuMalloc(ctx, image_size);
+    if (off == OFF_INVALID) {
+        fprintf(stderr, "load_kernel_image: gpuMalloc %zu failed for %s\n",
+                image_size, name);
+        return OFF_INVALID;
+    }
+    if (gpuMemcpy(ctx, off, image->data, image_size, GPU_MEMCPY_H2D) < 0) {
+        fprintf(stderr, "load_kernel_image: H2D failed for %s\n", name);
         gpuFree(ctx, off);
-        free(buf);
         return OFF_INVALID;
     }
-    free(buf);
     return off;
 }
 
@@ -370,8 +339,7 @@ static uint64_t load_kernel_bin(gpgpu_ctx *ctx, const char *dir,
 
 transformer_workspace_t *transformer_init(gpgpu_ctx *ctx, weight_loader_t *wl,
                                           kv_cache_t                 *kv,
-                                          const transformer_config_t *cfg,
-                                          const char *kernel_bin_dir) {
+                                          const transformer_config_t *cfg) {
     fprintf(stderr, "[transformer_init] step 1: cfg validate\n");
     if (!ctx || !wl || !kv || !cfg) {
         fprintf(stderr, "transformer_init: null arg\n");
@@ -488,20 +456,20 @@ transformer_workspace_t *transformer_init(gpgpu_ctx *ctx, weight_loader_t *wl,
 
     fprintf(stderr, "[transformer_init] step 5: kbin load\n");
     /* ── kernel binaries (11 个) ───────────────────────── */
-    ws->kbin_rmsnorm = load_kernel_bin(ctx, kernel_bin_dir, "rmsnorm");
-    ws->kbin_gemm    = load_kernel_bin(ctx, kernel_bin_dir, "gemm");
+    ws->kbin_rmsnorm = load_kernel_image(ctx, "rmsnorm");
+    ws->kbin_gemm    = load_kernel_image(ctx, "gemm");
     ws->kbin_broadcast_add =
-        load_kernel_bin(ctx, kernel_bin_dir, "broadcast_add");
-    ws->kbin_silu = load_kernel_bin(ctx, kernel_bin_dir, "silu");
-    ws->kbin_vmul = load_kernel_bin(ctx, kernel_bin_dir, "vmul");
-    ws->kbin_rope = load_kernel_bin(ctx, kernel_bin_dir, "rope");
+        load_kernel_image(ctx, "broadcast_add");
+    ws->kbin_silu = load_kernel_image(ctx, "silu");
+    ws->kbin_vmul = load_kernel_image(ctx, "vmul");
+    ws->kbin_rope = load_kernel_image(ctx, "rope");
     ws->kbin_embedding =
-        load_kernel_bin(ctx, kernel_bin_dir, "embedding_lookup");
-    ws->kbin_argmax     = load_kernel_bin(ctx, kernel_bin_dir, "argmax");
-    ws->kbin_qkt_decode = load_kernel_bin(ctx, kernel_bin_dir, "qkt_decode");
+        load_kernel_image(ctx, "embedding_lookup");
+    ws->kbin_argmax     = load_kernel_image(ctx, "argmax");
+    ws->kbin_qkt_decode = load_kernel_image(ctx, "qkt_decode");
     ws->kbin_softmax_decode =
-        load_kernel_bin(ctx, kernel_bin_dir, "softmax_decode");
-    ws->kbin_pv_decode = load_kernel_bin(ctx, kernel_bin_dir, "pv_decode");
+        load_kernel_image(ctx, "softmax_decode");
+    ws->kbin_pv_decode = load_kernel_image(ctx, "pv_decode");
 
     {
         uint64_t *kbins[] = {
@@ -514,8 +482,7 @@ transformer_workspace_t *transformer_init(gpgpu_ctx *ctx, weight_loader_t *wl,
         };
         for (int i = 0; i < (int)(sizeof(kbins) / sizeof(kbins[0])); i++) {
             if (*kbins[i] == OFF_INVALID) {
-                fprintf(stderr, "transformer_init: kernel load failed (%s)\n",
-                        kernel_bin_dir);
+                fprintf(stderr, "transformer_init: embedded kernel load failed\n");
                 goto fail;
             }
         }

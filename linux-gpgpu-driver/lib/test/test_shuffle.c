@@ -52,7 +52,7 @@ int main() {
     float ha[N], hb[N];
 
     for (int i = 0; i < N; i++) {
-        ha[i] = i + 1.0f; /* A[i] = i */
+        ha[i] = (float)i; /* nonuniform lanes 0..31 */
         hb[i] = 0;        /* B[i] = N - i，所以 C[i] 应该全是 N=32 */
     }
 
@@ -82,14 +82,14 @@ int main() {
 
     int ok = 1;
     for (int i = 0; i < N; i++) {
-        if (fabsf(hb[i] - 528.0f) >= 1e-3f) {
-            printf("  FAIL i=%d  expected=528.0  got=%.4f\n", i, hb[i]);
+        if (fabsf(hb[i] - 496.0f) >= 1e-3f) {
+            printf("  FAIL i=%d  expected=496.0  got=%.4f\n", i, hb[i]);
             ok = 0;
         }
     }
 
     if (ok)
-        printf("[8] PASS: all %d elements correct (each = %d)\n", N, N);
+        printf("[8] PASS: all %d elements correct (each = 496)\n", N);
     else
         printf("[8] FAIL\n");
 

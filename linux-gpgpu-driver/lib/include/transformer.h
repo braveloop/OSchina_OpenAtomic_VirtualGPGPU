@@ -143,18 +143,13 @@ typedef struct {
  *   4. gpuMalloc 所有 args buffer
  *   5. 生成 sincos 表 (host 算 + H2D)
  *
- * kernel_bin_dir: 存放 *.bin 的目录路径 (如 "/tmp")
- *                 期望文件: rmsnorm.bin, gemm.bin, broadcast_add.bin,
- *                          silu.bin, vmul.bin, rope.bin,
- *                          embedding_lookup.bin, argmax.bin,
- *                          qkt_decode.bin, softmax_decode.bin, pv_decode.bin
+ * Device images are resolved from the statically linked kernel registry.
  *
  * 返回: workspace 指针, 或 NULL 失败 (stderr 有诊断)
  */
 transformer_workspace_t *transformer_init(
     gpgpu_ctx *ctx, weight_loader_t *wl, kv_cache_t *kv,
-    const transformer_config_t *cfg,
-    const char *kernel_bin_dir);
+    const transformer_config_t *cfg);
 
 void transformer_destroy(transformer_workspace_t *ws);
 

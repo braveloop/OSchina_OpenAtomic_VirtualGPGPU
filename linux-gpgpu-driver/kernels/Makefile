@@ -1,53 +1,87 @@
-# ============================================================
-# GPGPU Kernel Makefile
-# 自动发现 *.S，编译为 *.bin，并产出 *.dump 便于检查
-# ============================================================
+CROSS_DEVICE ?= riscv64-unknown-elf
+CROSS_HOST   ?= $(shell command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && \
+	printf '%s' riscv64-linux-gnu || printf '%s' riscv64-unknown-elf)
 
-CROSS    := riscv64-unknown-elf
-CC       := $(CROSS)-gcc
-OBJCOPY  := $(CROSS)-objcopy
-OBJDUMP  := $(CROSS)-objdump
+CXX      := $(CROSS_DEVICE)-g++
+OBJCOPY  := $(CROSS_DEVICE)-objcopy
+OBJDUMP  := $(CROSS_DEVICE)-objdump
+READELF  := $(CROSS_DEVICE)-readelf
+NM       := $(CROSS_DEVICE)-nm
+HOST_CC  := $(CROSS_HOST)-gcc
+HOST_AR  := $(CROSS_HOST)-ar
 
-# 统一编译选项：RV32 + FP + zicsr/zifencei + M 扩展
-ARCH     := rv32imf_zicsr_zifencei
-ABI      := ilp32f
-CFLAGS   := -march=$(ARCH) -mabi=$(ABI) -nostdlib -Wl,-Ttext=0x0
+KERNELS := \
+	argmax broadcast_add divergence embedding_lookup fmadd gemm pv pv_decode \
+	qkt_decode qkt_scale rmsnorm rope shuffle silu softmax softmax16 \
+	softmax_decode vec_add vexp vmul
 
-# 自动发现所有 .S 源文件
-SRCS     := $(wildcard *.S)
-ELFS     := $(SRCS:.S=.elf)
-BINS     := $(SRCS:.S=.bin)
-DUMPS    := $(SRCS:.S=.dump)
+DEVICE_CXXFLAGS := -std=c++17 -O2 -ffreestanding -nostdlib -fno-builtin \
+	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
+	-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector \
+	-fno-pic -fno-pie -ffp-contract=off \
+	-fno-reorder-blocks -fno-reorder-blocks-and-partition \
+	-msmall-data-limit=0 -mno-relax \
+	-march=rv32imf_zicsr_zifencei -mabi=ilp32f
+HOST_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding \
+	-march=rv64gc -mabi=lp64d -I.
 
-# 默认目标：编译所有 kernel + dump
-.PHONY: all
-all: $(BINS) $(DUMPS)
+RV32_OBJS := $(KERNELS:%=build/%.rv32.o)
+ELFS      := $(KERNELS:%=%.elf)
+BINS      := $(KERNELS:%=%.bin)
+DUMPS     := $(KERNELS:%=%.dump)
+BLOB_OBJS := $(KERNELS:%=build/%_bin.o)
+REGISTRY  := build/gpgpu_kernels.o
+LIB       := libgpgpu_kernels.a
 
-# 单个 kernel 的编译规则
-%.elf: %.S
-	$(CC) $(CFLAGS) -o $@ $<
+.DEFAULT_GOAL := all
+.DELETE_ON_ERROR:
+.SECONDARY: $(ELFS) $(BINS) $(RV32_OBJS)
 
-%.bin: %.elf
+.PHONY: all clean list deploy audit
+all: $(BINS) $(DUMPS) $(LIB)
+audit: $(BINS)
+
+build:
+	mkdir -p $@
+
+build/%.rv32.o: %.cpp device_intrinsics.hpp Makefile | build
+	$(CXX) $(DEVICE_CXXFLAGS) -c -o $@ $<
+
+%.elf: build/%.rv32.o device-kernel.ld
+	$(CXX) $(DEVICE_CXXFLAGS) -nostartfiles -nodefaultlibs \
+		-Wl,--build-id=none -Wl,--no-relax -Wl,-T,device-kernel.ld -o $@ $<
+
+%.bin: %.elf audit-kernel.sh
 	$(OBJCOPY) -O binary $< $@
+	bash ./audit-kernel.sh $< $@ $(READELF) $(NM) $(OBJDUMP)
 
 %.dump: %.elf
 	$(OBJDUMP) -d $< > $@
 
-# 清理
-.PHONY: clean
-clean:
-	rm -f *.elf *.bin *.dump
+build/%_bin.o: %.bin | build
+	cp $< build/$*.bin
+	cd build && $(OBJCOPY) -I binary -O elf64-littleriscv -B riscv \
+		--rename-section .data=.rodata,alloc,load,readonly,data,contents \
+		$*.bin $*_bin.o
+	rm -f build/$*.bin
 
-# 列出当前会编译哪些 kernel
-.PHONY: list
+$(REGISTRY): gpgpu_kernels.c gpgpu_kernels.h Makefile | build
+	$(HOST_CC) $(HOST_CFLAGS) -c -o $@ $<
+
+$(LIB): $(BLOB_OBJS) $(REGISTRY)
+	rm -f $@
+	$(HOST_AR) rcs $@ $^
+	@test "$$($(HOST_AR) t $@ | wc -l)" -eq "$(shell expr $(words $(KERNELS)) + 1)"
+
+registry-smoke.elf: registry_smoke.c gpgpu_kernels.h $(LIB)
+	$(HOST_CC) $(HOST_CFLAGS) -nostdlib -static -fno-pie -no-pie \
+		-Wl,--build-id=none -Wl,-e,_start -o $@ $< $(LIB)
+
 list:
-	@echo "Source files:  $(SRCS)"
-	@echo "Binaries:      $(BINS)"
-	@echo "Dumps:         $(DUMPS)"
+	@printf 'Kernels: %s\n' '$(KERNELS)'
 
-# 单独构建某个 kernel：make NAME.bin 或 make NAME.dump
-# 由 pattern rule 自动支持，无需显式列出
+deploy: $(BINS)
+	scp -P 12055 $(BINS) root@localhost:/tmp/
 
-.PHONY: deploy
-deploy:
-	scp -P 12055 *.bin root@localhost:/tmp/
+clean:
+	rm -rf build $(ELFS) $(BINS) $(DUMPS) $(LIB) registry-smoke.elf

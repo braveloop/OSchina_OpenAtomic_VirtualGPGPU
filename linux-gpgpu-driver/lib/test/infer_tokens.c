@@ -6,7 +6,7 @@
  * token ids to a text file.
  *
  * Usage:
- *   ./infer_tokens <weights_dir> <kernel_bin_dir> <input_tokens.txt> \
+ *   ./infer_tokens <weights_dir> <input_tokens.txt> \
  *                  <max_new_tokens> <output_tokens.txt> [eos_token_id]
  */
 
@@ -110,20 +110,19 @@ static long parse_long_arg(const char *s, const char *name) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
 
-    if (argc != 6 && argc != 7) {
+    if (argc != 5 && argc != 6) {
         fprintf(stderr,
-                "Usage: %s <weights_dir> <kernel_bin_dir> <input_tokens.txt> "
+                "Usage: %s <weights_dir> <input_tokens.txt> "
                 "<max_new_tokens> <output_tokens.txt> [eos_token_id]\n",
                 argv[0]);
         return 2;
     }
 
-    const char *weights_dir    = argv[1];
-    const char *kernel_bin_dir = argv[2];
-    const char *input_path     = argv[3];
-    const char *output_path    = argv[5];
+    const char *weights_dir = argv[1];
+    const char *input_path  = argv[2];
+    const char *output_path = argv[4];
 
-    long max_new_long = parse_long_arg(argv[4], "max_new_tokens");
+    long max_new_long = parse_long_arg(argv[3], "max_new_tokens");
     if (max_new_long <= 0) {
         fprintf(stderr, "infer_tokens: max_new_tokens must be > 0\n");
         return 2;
@@ -131,8 +130,8 @@ int main(int argc, char **argv) {
     size_t max_new = (size_t)max_new_long;
 
     int32_t eos_token = -1;
-    if (argc == 7) {
-        long eos_long = parse_long_arg(argv[6], "eos_token_id");
+    if (argc == 6) {
+        long eos_long = parse_long_arg(argv[5], "eos_token_id");
         if (eos_long < 0 || eos_long > INT32_MAX)
             return 2;
         eos_token = (int32_t)eos_long;
@@ -205,8 +204,7 @@ int main(int argc, char **argv) {
     }
     printf("[init] kv_cache_create OK\n");
 
-    transformer_workspace_t *ws =
-        transformer_init(ctx, wl, kv, &cfg, kernel_bin_dir);
+    transformer_workspace_t *ws = transformer_init(ctx, wl, kv, &cfg);
     if (!ws) {
         fprintf(stderr, "infer_tokens: transformer_init failed\n");
         kv_cache_destroy(ctx, kv);
