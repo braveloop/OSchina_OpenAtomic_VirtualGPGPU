@@ -164,7 +164,7 @@ static void fast_run_jobs(GPGPUState *s, GPGPUFastJob *jobs,
     batch.fn = fn;
     batch.opaque = opaque;
     batch.pending = job_count;
-    wait_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    wait_started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     for (uint32_t index = 0; index < job_count; index++) {
         g_autoptr(GError) error = NULL;
         jobs[index].batch = &batch;
@@ -188,7 +188,7 @@ static void fast_run_jobs(GPGPUState *s, GPGPUFastJob *jobs,
     GPGPUFastOpPerf *perf = fast_active_perf(s);
     if (perf) {
         perf->pool_wait_ns +=
-            qemu_clock_get_ns(QEMU_CLOCK_HOST) - wait_started_ns;
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - wait_started_ns;
     }
     g_cond_clear(&batch.done);
     g_mutex_clear(&batch.lock);
@@ -289,12 +289,12 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
         }
     }
     s->perf.fast_mapping_misses++;
-    check_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    check_started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     host_pointer = gpgpu_vm_span(s, offset, bytes, access);
     GPGPUFastOpPerf *perf = fast_active_perf(s);
     if (perf) {
         int64_t elapsed_ns =
-            qemu_clock_get_ns(QEMU_CLOCK_HOST) - check_started_ns;
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - check_started_ns;
         /* A qtest translation can complete inside one host-clock tick.  The
          * operation still happened, so retain it as the smallest observable
          * duration instead of making an executed check indistinguishable
@@ -302,7 +302,7 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
         perf->vm_check_ns += MAX(elapsed_ns, 1);
     } else {
         int64_t elapsed_ns =
-            qemu_clock_get_ns(QEMU_CLOCK_HOST) - check_started_ns;
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - check_started_ns;
         s->fast_pending_vm_check_ns += MAX(elapsed_ns, 1);
     }
     if (!host_pointer) {
@@ -1964,7 +1964,7 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
     op = fast_op_from_id(id);
     s->fast_active_op = op;
     s->fast_pending_vm_check_ns = 0;
-    started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     uint32_t arg_words = metadata ? metadata->arg_words : 8;
     const uint32_t *mapped_args = fast_map(
         s, s->kernel.kernel_args, arg_words * sizeof(uint32_t),
@@ -1973,7 +1973,7 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
         if (op < GPGPU_FAST_OP_COUNT) {
             s->perf.fast_ops[op].calls++;
             s->perf.fast_ops[op].exec_ns +=
-                qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
+                qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started_ns;
         }
         s->fast_active_op = GPGPU_FAST_OP_NONE;
         return fast_error(s, id);
@@ -2058,7 +2058,7 @@ int gpgpu_fast_exec_kernel(GPGPUState *s)
     }
     if (op < GPGPU_FAST_OP_COUNT) {
         s->perf.fast_ops[op].exec_ns +=
-            qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
+            qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started_ns;
     }
     s->fast_active_op = GPGPU_FAST_OP_NONE;
     s->fast_pending_vm_check_ns = 0;

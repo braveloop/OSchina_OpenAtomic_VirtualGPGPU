@@ -40,7 +40,7 @@ static const MemMapEntry memmap[] = {
     [QUARD_STAR_PCIE_MMIO] = { 0x40000000, 0x40000000 },
     [QUARD_STAR_DRAM]  = { 0x80000000,   0x40000000 },
     [QUARD_STAR_PCIE_MMIO_HIGH] = {
-        0x400000000ULL, 0x400000000ULL
+        0x400000000ULL, 0x800000000ULL
     },
 };
 

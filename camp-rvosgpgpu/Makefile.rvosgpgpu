@@ -52,6 +52,7 @@ help:
 	@echo "  test-cpu           Run CPU experiment tests (TCG testcase)"
 	@echo "  test-soc           Run SoC experiment tests (QTest)"
 	@echo "  test-gpgpu         Run GPGPU experiment tests (QTest)"
+	@echo "  test-gpgpu-trace   Run trace mailbox and bounded-overflow tests"
 	@echo ""
 	@echo "Clean targets:"
 	@echo "  clean              Clean build artifacts"
@@ -218,6 +219,23 @@ test-gpgpu-managed: build
 	done; \
 	test $$passed -eq $$total || exit 1; \
 	echo "--- GPGPU managed replay: $$passed/$$total tests passed ---"
+
+.PHONY: test-gpgpu-trace
+test-gpgpu-trace: build
+	@tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	export QTEST_QEMU_BINARY=$(BUILD_DIR)/qemu-system-riscv64; \
+	export RVOSGPGPU_TRACE=1 RVOSGPGPU_TRACE_DIR=$$tmp; \
+	$(BUILD_DIR)/tests/qtest/qos-test \
+	    -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/trace-malformed-mailbox \
+	    --tap -k >/dev/null; \
+	grep -Eq '"errors":[1-9][0-9]*' $$tmp/gpgpu-trace-device-3.ndjson; \
+	rm $$tmp/gpgpu-trace-device-3.ndjson; \
+	export RVOSGPGPU_TRACE_CAPACITY=1; \
+	$(BUILD_DIR)/tests/qtest/qos-test \
+	    -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/kmd-command-ring \
+	    --tap -k >/dev/null; \
+	grep -Eq '"dropped":[1-9][0-9]*' $$tmp/gpgpu-trace-device-3.ndjson; \
+	echo "--- GPGPU trace: malformed=1 overflow=reported work=unaffected ---"
 
 # ─── Run the complete RVOS GPGPU device suite ────────────────────────
 

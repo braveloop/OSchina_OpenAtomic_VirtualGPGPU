@@ -17,6 +17,20 @@ typedef struct GpuFence {
 
 typedef struct GpuDevice GpuDevice;
 
+typedef struct GpuTraceIdentity {
+    u64 dispatch_id;
+    u64 task_id;
+    u64 work_id;
+    u32 context_id;
+    u32 stream_id;
+    u32 node_index;
+} GpuTraceIdentity;
+
+typedef struct GpuTraceNodeList {
+    const GpuTraceIdentity *identities;
+    u32 count;
+} GpuTraceNodeList;
+
 GpuDevice *gpu_device_get(u32 ordinal);
 u32 gpu_device_count(void);
 u32 gpu_device_ordinal(const GpuDevice *device);
@@ -42,8 +56,21 @@ int gpu_launch(GpuDevice *device, u64 kernel_offset, u64 args_offset,
 int gpu_wait_done(GpuDevice *device, u64 timeout_spins);
 int gpu_submit_batch(GpuDevice *device, const GPGPUCommand *commands, u32 count,
                      GpuFence *fence);
+int gpu_submit_batch_traced(GpuDevice *device,
+                            const GPGPUCommand *commands,
+                            const GpuTraceIdentity *identities, u32 count,
+                            GpuFence *fence);
+int gpu_submit_batch_nodes_traced(GpuDevice *device,
+                                  const GPGPUCommand *commands,
+                                  const GpuTraceIdentity *identities,
+                                  const GpuTraceNodeList *nodes, u32 count,
+                                  GpuFence *fence);
 int gpu_submit_indirect(GpuDevice *device, u64 ib_guest_pa, u32 command_count,
                         u32 context_id, GpuFence *fence);
+int gpu_submit_indirect_traced(GpuDevice *device, u64 ib_guest_pa,
+                               u32 command_count, u32 context_id,
+                               const GpuTraceIdentity *identity,
+                               GpuFence *fence);
 int gpu_wait_fence(GpuDevice *device, GpuFence *fence, u64 timeout_spins);
 int gpu_query_fence(GpuDevice *device, GpuFence *fence);
 u32 gpu_reset_generation(GpuDevice *device);
@@ -51,9 +78,31 @@ int gpu_dma_copy(GpuDevice *device, u64 guest_pa, u64 vram_offset, u32 length,
                  bool to_vram, u64 timeout_spins);
 void gpu_handle_irq(GpuDevice *device);
 void gpu_handle_irq_ordinal(u32 ordinal);
+bool gpu_irq_pending(GpuDevice *device);
+void gpu_trace_migration(GpuDevice *device, bool begin, bool to_device,
+                         const GpuTraceIdentity *identity, u64 bytes,
+                         int status);
+bool gpu_trace_resolve_dispatch(GpuDevice *device, u64 dispatch_id,
+                                GpuTraceIdentity *identity);
+void gpu_trace_syscall_begin(GpuDevice *device, u32 context_id,
+                             u32 stream_id, u32 operation,
+                             u64 user_request, u64 request_size);
+void gpu_trace_syscall_end(int status);
+bool gpu_trace_marker_begin(GpuDevice *device, u32 context_id,
+                            u32 stream_id, u32 operation,
+                            u64 user_request, u64 request_size,
+                            u64 user_tick);
+bool gpu_trace_enabled(GpuDevice *device);
+void gpu_trace_work_identity(GpuDevice *device, u32 context_id,
+                             u32 stream_id, u64 work_id, u32 node_index,
+                             GpuTraceIdentity *identity);
+void gpu_trace_stream_enqueue(GpuDevice *device,
+                              const GpuTraceIdentity *identity,
+                              const GPGPUCommand *command);
 void gpu_handle_timer_tick(void);
 void gpu_irq_selftest(GpuDevice *device);
 void gpu_multidevice_reset_selftest(void);
+void gpu_shared_irq_selftest(void);
 void gpu_inject_hang_next(GpuDevice *device);
 void test_gpu_ras(void);
 void gpu_dump_stats(GpuDevice *device);

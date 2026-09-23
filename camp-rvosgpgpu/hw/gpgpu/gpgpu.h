@@ -14,7 +14,9 @@
 #include "hw/pci/pci_ids.h"
 #include "qom/object.h"
 #include "../../../shared/gpgpu_abi.h"
+#include "../../../shared/gpgpu_trace.h"
 #include "gpgpu_core.h"
+#include "gpgpu_trace.h"
 
 /*
  * ============================================================================
@@ -438,6 +440,8 @@ typedef struct GPGPURingContinuation {
     uint32_t ib_cursor;
     bool rv32_started;
     GPGPUCommand outer;
+    bool trace_outer_valid;
+    GPGPUTraceRecord trace_outer;
 } GPGPURingContinuation;
 
 /*
@@ -544,6 +548,9 @@ struct GPGPUState {
     uint32_t reset_generation;
     uint32_t fault_inject;
     uint32_t async_delay_once_ns;
+
+    /* Opt-in bounded capture.  Reset preserves collected records. */
+    GPGPUTraceState trace;
 
     /* Explicitly reset performance/traffic attribution counters. */
     GPGPUPerfState perf;

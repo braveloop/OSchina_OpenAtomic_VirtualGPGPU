@@ -86,6 +86,7 @@ void os_main()
          panic("gpu async ring enable failed");
       }
    }
+   gpu_shared_irq_selftest();
    gpu_multidevice_reset_selftest();
 
    // while (1)

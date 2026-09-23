@@ -94,6 +94,7 @@ TaskControlBlock* task_create_pt(size_t app_id)
     proc_trap(&tasks[app_id]);
     //为用户程序创建页表，映射跳板页和trap上下文页
     proc_pagetable(&tasks[app_id]); 
+    tasks[app_id].slot_id = (u32)app_id + 1U;
     _top++;
   }
   
@@ -281,6 +282,11 @@ void task_wake(TaskControlBlock *task)
 TaskControlBlock *task_current(void)
 {
     return _started && _top > 0 ? &tasks[_current] : NULL;
+}
+
+u64 task_slot_id(const TaskControlBlock *task)
+{
+    return task ? task->slot_id : 0;
 }
 
 bool task_scheduler_started(void)

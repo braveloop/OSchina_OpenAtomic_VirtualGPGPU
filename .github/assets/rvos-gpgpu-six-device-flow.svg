@@ -1,0 +1,396 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1512" role="img" aria-labelledby="title desc">
+  <title id="title">RVOS GPGPU complete animated control and data flow</title>
+  <desc id="desc">A forty-eight-second illustrative walkthrough activates one target GPGPU at a time. Each eight-second segment follows UMD to KMD, BAR2 ring publication, BAR0 tail, BAR4 doorbell, command fetch, one example opcode path, retirement, INTx through GPEX and PLIC, BAR0 status and IRQ acknowledge, and wakeup. The six examples are not fixed card roles and the animation is not performance timing. Six isolated devices are verified; the runner defaults to six and accepts one through six. All routes for the selected GPU are shown together; moving pulses indicate sequence, not concurrent execution.</desc>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse"><path d="M32 0H0V32" fill="none" stroke="#17334f" stroke-width="1" opacity=".42"/></pattern>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#050d18"/><stop offset=".55" stop-color="#0a1b30"/><stop offset="1" stop-color="#06111f"/></linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#102b47"/><stop offset="1" stop-color="#081a2d"/></linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#123654"/><stop offset="1" stop-color="#091d31"/></linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#42e8f5"/></marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#b68cff"/></marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#ffc857"/></marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#66e09a"/></marker>
+    <style>
+      .h1{fill:#f4f9ff;font:700 39px system-ui,-apple-system,"Segoe UI",sans-serif;letter-spacing:2px}.sub{fill:#9bb1c7;font:600 23px system-ui,-apple-system,"Segoe UI",sans-serif}.panel{fill:url(#panel);stroke:#315b7d;stroke-width:2}.box{fill:#0b2138;stroke:#3b6989;stroke-width:2}.title{fill:#edf8ff;font:700 27px system-ui,-apple-system,"Segoe UI",sans-serif}.text{fill:#b5cadd;font:600 21px system-ui,-apple-system,"Segoe UI",sans-serif}.small{fill:#8ea7bf;font:500 19px system-ui,-apple-system,"Segoe UI",sans-serif}.edge{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round;stroke-opacity:1}.cyan{stroke:#42e8f5}.purple{stroke:#b68cff}.amber{stroke:#ffc857}.green{stroke:#66e09a}.dash{stroke-dasharray:8 8}.topology{fill:none;stroke:#7592aa;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}.static-topology{opacity:.24}.card-local-edges{opacity:.42}.active-edge{stroke-width:4.5}.card{fill:url(#card);stroke:#4b82a5;stroke-width:2.5}.cardname{fill:#f1f8ff;font:700 23px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.example{fill:#9eb6cc;font:600 16px system-ui,-apple-system,"Segoe UI",sans-serif}.vramlabel{fill:#d4c5ff;font:700 10px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}.die{fill:#0b2035;stroke:#47d4e4;stroke-width:2}.vram{fill:#172e49;stroke:#a77cf2;stroke-width:1.5}.focus{fill:none;stroke:#ffffff;stroke-width:5;filter:url(#glow);opacity:0}.pulse{filter:url(#glow)}.footer{fill:#91a9c0;font:600 20px system-ui,-apple-system,"Segoe UI",sans-serif}@media(prefers-reduced-motion:reduce){.motion{display:none}.static-topology{opacity:.48}.card-local-edges{opacity:.72}}
+    </style>
+    <g id="gpu-card">
+      <path class="card" d="M16 0H378L396 18V152L378 170H16L0 154V16Z"/>
+      <rect class="die" x="22" y="55" width="102" height="72" rx="8"/><text class="small" x="73" y="86" text-anchor="middle">Command</text><text class="small" x="73" y="111" text-anchor="middle">Processor</text>
+      <rect class="die" x="150" y="55" width="108" height="72" rx="8"/><text class="small" x="204" y="87" text-anchor="middle">Selected</text><text class="small" x="204" y="112" text-anchor="middle">opcode</text>
+      <circle cx="310" cy="92" r="16" fill="#102b46" stroke="#66e09a" stroke-width="2"/><text class="small" x="310" y="128" text-anchor="middle">retire</text>
+      <rect class="vram" x="282" y="132" width="106" height="12" rx="3"/><text class="vramlabel" x="335" y="142" text-anchor="middle">VRAM</text>
+    </g>
+    <g id="card-focus"><path d="M16 0H378L396 18V152L378 170H16L0 154V16Z"/></g>
+    <!-- Stable semantic geometry: animation mpaths and highlighted routes reference these IDs. -->
+    <path id="edge-umd-kmd" d="M410 238H500"/>
+    <path id="edge-kmd-umd-0" d="M500 258H410"/>
+    <path id="edge-kmd-umd-1" d="M500 258H410"/>
+    <path id="edge-kmd-umd-2" d="M500 258H410"/>
+    <path id="edge-kmd-umd-3" d="M500 258H410"/>
+    <path id="edge-kmd-umd-4" d="M500 258H410"/>
+    <path id="edge-kmd-umd-5" d="M500 258H410"/>
+    <path id="edge-ring-0" d="M665 288V382H720V564H458V748"/>
+    <path id="edge-tail-0" d="M665 288V400H270V572H448V626"/>
+    <path id="edge-doorbell-0" d="M665 288V400H245V580H65V700H102"/>
+    <path id="edge-fetch-0" d="M362 746V653H216V700H204"/>
+    <path id="edge-branch-0" d="M204 700H230"/>
+    <path id="edge-retire-0" d="M338 700H374"/>
+    <path id="edge-intx-0" d="M390 700H476V604H1400V324H790V288"/>
+    <path id="edge-ack-0" d="M665 288V400H220V588H448V626"/>
+    <path id="edge-status-return-0" d="M442 626V596H208V400H810V288"/>
+    <path id="edge-ring-1" d="M665 288V382H720V564H900V748"/>
+    <path id="edge-tail-1" d="M665 288V400H270V572H890V626"/>
+    <path id="edge-doorbell-1" d="M665 288V400H245V580H507V700H544"/>
+    <path id="edge-fetch-1" d="M804 746V653H658V700H646"/>
+    <path id="edge-branch-1" d="M646 700H672"/>
+    <path id="edge-retire-1" d="M780 700H816"/>
+    <path id="edge-intx-1" d="M832 700H918V604H1400V324H790V288"/>
+    <path id="edge-ack-1" d="M665 288V400H220V588H890V626"/>
+    <path id="edge-status-return-1" d="M884 626V596H208V400H810V288"/>
+    <path id="edge-ring-2" d="M665 288V382H720V564H1342V748"/>
+    <path id="edge-tail-2" d="M665 288V400H270V572H1332V626"/>
+    <path id="edge-doorbell-2" d="M665 288V400H245V580H949V700H986"/>
+    <path id="edge-fetch-2" d="M1246 746V653H1100V700H1088"/>
+    <path id="edge-branch-2" d="M1088 700H1114"/>
+    <path id="edge-retire-2" d="M1222 700H1258"/>
+    <path id="edge-intx-2" d="M1274 700H1360V604H1400V324H790V288"/>
+    <path id="edge-ack-2" d="M665 288V400H220V588H1332V626"/>
+    <path id="edge-status-return-2" d="M1326 626V596H208V400H810V288"/>
+    <path id="edge-ring-3" d="M665 288V382H720V564H72V786H458V948"/>
+    <path id="edge-tail-3" d="M665 288V400H270V572H60V790H448V826"/>
+    <path id="edge-doorbell-3" d="M665 288V400H245V580H68V798H65V900H102"/>
+    <path id="edge-fetch-3" d="M362 946V853H216V900H204"/>
+    <path id="edge-branch-3" d="M204 900H230"/>
+    <path id="edge-retire-3" d="M338 900H374"/>
+    <path id="edge-intx-3" d="M390 900H476V990H1400V324H790V288"/>
+    <path id="edge-ack-3" d="M665 288V400H220V588H64V794H448V826"/>
+    <path id="edge-status-return-3" d="M442 826V802H56V596H208V400H810V288"/>
+    <path id="edge-ring-4" d="M665 288V382H720V564H510V786H900V948"/>
+    <path id="edge-tail-4" d="M665 288V400H270V572H490V790H890V826"/>
+    <path id="edge-doorbell-4" d="M665 288V400H245V580H500V798H507V900H544"/>
+    <path id="edge-fetch-4" d="M804 946V853H658V900H646"/>
+    <path id="edge-branch-4" d="M646 900H672"/>
+    <path id="edge-retire-4" d="M780 900H816"/>
+    <path id="edge-intx-4" d="M832 900H918V990H1400V324H790V288"/>
+    <path id="edge-ack-4" d="M665 288V400H220V588H496V794H890V826"/>
+    <path id="edge-status-return-4" d="M884 826V802H484V596H208V400H810V288"/>
+    <path id="edge-ring-5" d="M665 288V382H720V564H952V786H1342V948"/>
+    <path id="edge-tail-5" d="M665 288V400H270V572H932V790H1332V826"/>
+    <path id="edge-doorbell-5" d="M665 288V400H245V580H942V798H949V900H986"/>
+    <path id="edge-fetch-5" d="M1246 946V853H1100V900H1088"/>
+    <path id="edge-branch-5" d="M1088 900H1114"/>
+    <path id="edge-retire-5" d="M1222 900H1258"/>
+    <path id="edge-intx-5" d="M1274 900H1360V990H1400V324H790V288"/>
+    <path id="edge-ack-5" d="M665 288V400H220V588H938V794H1332V826"/>
+    <path id="edge-status-return-5" d="M1326 826V802H926V596H208V400H810V288"/>
+    <path id="edge-data-h2d-2" d="M1115 288V324H1380V472H1360V534H1380V560H1342V748"/>
+    <path id="edge-data-d2h-3" d="M468 946H476V994H60V560H1380V534H1360V472H1380V324H1115V288"/>
+    <path id="edge-event-write-4" d="M780 900V794H940V560H1380V534H1360V472H1380V324H1115V288"/>
+    <path id="edge-ib-fetch-5" d="M1115 288V324H1380V472H1360V534H1380V782H942V900H986"/>
+    <path id="detail-publish-decode" d="M265 1193H315"/>
+    <path id="detail-decode-simt" d="M505 1179H535V1118H565"/>
+    <path id="detail-decode-fast" d="M505 1187H565"/>
+    <path id="detail-decode-dma" d="M505 1199H535V1262H565"/>
+    <path id="detail-decode-event" d="M505 1207H525V1334H565"/>
+    <path id="detail-simt-retire" d="M795 1118H850V1169H900"/>
+    <path id="detail-fast-retire" d="M795 1190H900"/>
+    <path id="detail-dma-retire" d="M795 1262H850V1214H900"/>
+    <path id="detail-event-retire" d="M795 1334H870V1227H900"/>
+    <path id="detail-retire-complete" d="M1090 1193H1150"/>
+  </defs>
+  <rect width="1440" height="1512" fill="url(#bg)"/><rect width="1440" height="1512" fill="url(#grid)"/>
+  <text class="h1" x="720" y="54" text-anchor="middle">RVOS GPGPU · COMPLETE DATA / CONTROL WALKTHROUGH</text>
+  <text class="sub" x="720" y="92" text-anchor="middle">48 s illustration, not timing · six devices verified · one card at a time · example roles</text>
+
+  <g id="host">
+    <rect class="panel" x="50" y="120" width="1340" height="190" rx="18"/><text class="title" x="78" y="160">RVOS HOST</text>
+    <rect class="box" x="80" y="188" width="330" height="100" rx="12"/><text class="text" x="245" y="226" text-anchor="middle">U-mode application</text><text class="small" x="245" y="258" text-anchor="middle">TGPU Runtime · UMD</text>
+    <rect class="box" x="500" y="188" width="330" height="100" rx="12"/><text class="text" x="665" y="226" text-anchor="middle">RVOS KMD</text><text class="small" x="665" y="258" text-anchor="middle">UAPI · ownership · IRQ service</text>
+    <rect class="box" x="920" y="188" width="390" height="100" rx="12"/><text class="text" x="1115" y="226" text-anchor="middle">Guest RAM / CPU Sv39</text><text class="small" x="1115" y="258" text-anchor="middle">Host buffers · resident Graph IB</text>
+  </g>
+
+  <g id="pcie">
+    <rect class="panel" x="50" y="338" width="1340" height="222" rx="18"/><text class="title" x="78" y="378">QEMU GPEX PCIe ROOT</text><text class="small" x="1360" y="378" text-anchor="end">ECAM · MMIO routing · INTx → PLIC</text>
+    <rect class="box" x="80" y="410" width="380" height="124" rx="12"/><text class="text" x="270" y="448" text-anchor="middle">BAR0 control / status</text><text class="small" x="270" y="480" text-anchor="middle">tail · completed seqno · IRQ ACK</text><text class="small" x="270" y="510" text-anchor="middle">BAR4 Doorbell wakes Command Processor</text>
+    <rect class="box" x="530" y="410" width="380" height="124" rx="12"/><text class="text" x="720" y="448" text-anchor="middle">BAR2 CPU MMIO aperture</text><text class="small" x="720" y="480" text-anchor="middle">KMD uploads Ring / GPU page tables</text><text class="small" x="720" y="510" text-anchor="middle">not the device DMA path</text>
+    <rect class="box" x="980" y="410" width="380" height="124" rx="12"/><text class="text" x="1170" y="448" text-anchor="middle">Device-initiated DMA</text><text class="small" x="1170" y="480" text-anchor="middle">pci_dma_read/write + memcpy</text><text class="small" x="1170" y="510" text-anchor="middle">Guest RAM ⇄ Device VRAM · IB fetch</text>
+  </g>
+
+  <g id="device-detail">
+    <rect class="panel" x="50" y="1024" width="1340" height="390" rx="18"/><text class="title" x="78" y="1064">COMMAND PROCESSOR BRANCHES ONE OPCODE, THEN MERGES AT RETIRE</text>
+    <rect class="box" x="75" y="1144" width="190" height="98" rx="12"/><text class="text" x="170" y="1184" text-anchor="middle">Publish</text><text class="small" x="170" y="1216" text-anchor="middle">BAR2 / BAR0 / BAR4</text>
+    <rect class="box" x="315" y="1144" width="190" height="98" rx="12"/><text class="text" x="410" y="1184" text-anchor="middle">Fetch / decode</text><text class="small" x="410" y="1216" text-anchor="middle">Ring or INDIRECT IB</text>
+    <rect class="box" x="565" y="1087" width="230" height="62" rx="10"/><text class="text" x="680" y="1126" text-anchor="middle">RV32 SIMT</text>
+    <rect class="box" x="565" y="1159" width="230" height="62" rx="10"/><text class="text" x="680" y="1198" text-anchor="middle">Host Fast</text>
+    <rect class="box" x="565" y="1231" width="230" height="62" rx="10"/><text class="text" x="680" y="1270" text-anchor="middle">DMA / DMA2D</text>
+    <rect class="box" x="565" y="1303" width="230" height="62" rx="10"/><text class="text" x="680" y="1342" text-anchor="middle">Event + timestamp</text>
+    <rect class="box" x="900" y="1144" width="190" height="98" rx="12"/><text class="text" x="995" y="1184" text-anchor="middle">Retire</text><text class="small" x="995" y="1216" text-anchor="middle">completed seqno</text>
+    <rect class="box" x="1150" y="1144" width="190" height="98" rx="12"/><text class="text" x="1245" y="1184" text-anchor="middle">Complete</text><text class="small" x="1245" y="1216" text-anchor="middle">INTx · PLIC · wake</text>
+    <g id="detail-static-edges" class="card-local-edges">
+      <use class="edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="edge amber" href="#detail-decode-simt" marker-end="url(#arrow-amber)"/><use class="edge amber" href="#detail-decode-fast" marker-end="url(#arrow-amber)"/><use class="edge amber" href="#detail-decode-dma" marker-end="url(#arrow-amber)"/><use class="edge amber" href="#detail-decode-event" marker-end="url(#arrow-amber)"/>
+      <use class="edge green" href="#detail-simt-retire" marker-end="url(#arrow-green)"/><use class="edge green" href="#detail-fast-retire" marker-end="url(#arrow-green)"/><use class="edge green" href="#detail-dma-retire" marker-end="url(#arrow-green)"/><use class="edge green" href="#detail-event-retire" marker-end="url(#arrow-green)"/>
+      <use class="edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+    </g>
+    <text class="small" x="720" y="1389" text-anchor="middle">No independent Copy Engine: all selected opcodes return to the same continuation / retirement boundary</text>
+  </g>
+
+  <g id="six-device-panel">
+    <rect id="six-device-topology-frame" class="panel" x="50" y="584" width="1340" height="416" rx="18"/>
+  </g>
+
+  <!-- One neutral PCIe topology is always visible; direction appears only on arrows and pulses. -->
+  <g id="host-static-edges" class="card-local-edges">
+    <use class="edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+    <use class="edge green" href="#edge-kmd-umd-0" marker-end="url(#arrow-green)"/>
+  </g>
+  <g id="shared-pcie-topology" class="static-topology" aria-hidden="true">
+    <path class="topology" d="M720 560V592M66 592H950"/>
+    <path class="topology" d="M66 592V900M508 592V900M950 592V900"/>
+    <path class="topology" d="M66 700H80M66 900H80M508 700H522M508 900H522M950 700H964M950 900H964"/>
+  </g>
+  <g id="target-cards">
+    <g id="gpgpu-0" transform="translate(80 608)"><use href="#gpu-card"/><text class="cardname" x="18" y="33">GPGPU 0</text><text class="example" x="198" y="165" text-anchor="middle">example: RV32 SIMT</text>      <use class="motion focus" href="#card-focus"><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="1;1;0;0" keyTimes="0;.1647;.1667;1"/></use></g>
+    <g id="gpgpu-1" transform="translate(522 608)"><use href="#gpu-card"/><text class="cardname" x="18" y="33">GPGPU 1</text><text class="example" x="198" y="165" text-anchor="middle">example: Host Fast</text>      <use class="motion focus" href="#card-focus"><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1667;.1687;.3313;.3333;1"/></use></g>
+    <g id="gpgpu-2" transform="translate(964 608)"><use href="#gpu-card"/><text class="cardname" x="18" y="33">GPGPU 2</text><text class="example" x="198" y="165" text-anchor="middle">example: H2D DMA</text>      <use class="motion focus" href="#card-focus"><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3333;.3353;.498;.5;1"/></use></g>
+    <g id="gpgpu-3" transform="translate(80 808)"><use href="#gpu-card"/><text class="cardname" x="18" y="33">GPGPU 3</text><text class="example" x="198" y="165" text-anchor="middle">example: D2H DMA</text>      <use class="motion focus" href="#card-focus"><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5;.502;.6647;.6667;1"/></use></g>
+    <g id="gpgpu-4" transform="translate(522 808)"><use href="#gpu-card"/><text class="cardname" x="18" y="33">GPGPU 4</text><text class="example" x="198" y="165" text-anchor="middle">example: Event → pci_dma_write</text>      <use class="motion focus" href="#card-focus"><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6667;.6687;.8313;.8333;1"/></use></g>
+    <g id="gpgpu-5" transform="translate(964 808)"><use href="#gpu-card"/><text class="cardname" x="18" y="33">GPGPU 5</text><text class="example" x="198" y="165" text-anchor="middle">example: INDIRECT + SIMT</text>      <use class="motion focus" href="#card-focus"><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1" keyTimes="0;.8333;.8353;1"/></use></g>
+  </g>
+  <g id="card-local-static-edges" class="card-local-edges">
+    <use class="edge purple" href="#edge-fetch-0" marker-end="url(#arrow-purple)"/><use class="edge amber" href="#edge-branch-0" marker-end="url(#arrow-amber)"/><use class="edge green" href="#edge-retire-0" marker-end="url(#arrow-green)"/>
+    <use class="edge purple" href="#edge-fetch-1" marker-end="url(#arrow-purple)"/><use class="edge amber" href="#edge-branch-1" marker-end="url(#arrow-amber)"/><use class="edge green" href="#edge-retire-1" marker-end="url(#arrow-green)"/>
+    <use class="edge purple" href="#edge-fetch-2" marker-end="url(#arrow-purple)"/><use class="edge amber" href="#edge-branch-2" marker-end="url(#arrow-amber)"/><use class="edge green" href="#edge-retire-2" marker-end="url(#arrow-green)"/>
+    <use class="edge purple" href="#edge-fetch-3" marker-end="url(#arrow-purple)"/><use class="edge amber" href="#edge-branch-3" marker-end="url(#arrow-amber)"/><use class="edge green" href="#edge-retire-3" marker-end="url(#arrow-green)"/>
+    <use class="edge purple" href="#edge-fetch-4" marker-end="url(#arrow-purple)"/><use class="edge amber" href="#edge-branch-4" marker-end="url(#arrow-amber)"/><use class="edge green" href="#edge-retire-4" marker-end="url(#arrow-green)"/>
+    <use class="edge purple" href="#edge-fetch-5" marker-end="url(#arrow-purple)"/><use class="edge amber" href="#edge-branch-5" marker-end="url(#arrow-amber)"/><use class="edge green" href="#edge-retire-5" marker-end="url(#arrow-green)"/>
+  </g>
+
+  <g id="active-route-highlights">
+    <g id="route-card-0" class="motion selected-route" opacity="0">
+      <use class="motion edge active-edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-ring-0" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge cyan" href="#edge-tail-0" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan dash" href="#edge-doorbell-0" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-fetch-0" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge amber" href="#edge-branch-0" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#edge-retire-0" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#edge-intx-0" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#edge-ack-0" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan" href="#edge-status-return-0" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge green" href="#edge-kmd-umd-0" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge amber" href="#detail-decode-simt" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#detail-simt-retire" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+      <animate attributeName="opacity" dur="48s" repeatCount="indefinite" calcMode="discrete" values=".64;0;0" keyTimes="0;.166666667;1"/>
+    </g>
+    <g id="route-card-1" class="motion selected-route" opacity="0">
+      <use class="motion edge active-edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-ring-1" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge cyan" href="#edge-tail-1" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan dash" href="#edge-doorbell-1" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-fetch-1" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge amber" href="#edge-branch-1" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#edge-retire-1" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#edge-intx-1" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#edge-ack-1" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan" href="#edge-status-return-1" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge green" href="#edge-kmd-umd-1" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge amber" href="#detail-decode-fast" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#detail-fast-retire" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+      <animate attributeName="opacity" dur="48s" repeatCount="indefinite" calcMode="discrete" values="0;.64;0;0" keyTimes="0;.166666667;.333333333;1"/>
+    </g>
+    <g id="route-card-2" class="motion selected-route" opacity="0">
+      <use class="motion edge active-edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-ring-2" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge cyan" href="#edge-tail-2" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan dash" href="#edge-doorbell-2" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-fetch-2" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge amber" href="#edge-branch-2" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge amber" href="#edge-data-h2d-2" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#edge-retire-2" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#edge-intx-2" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#edge-ack-2" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan" href="#edge-status-return-2" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge green" href="#edge-kmd-umd-2" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge amber" href="#detail-decode-dma" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#detail-dma-retire" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+      <animate attributeName="opacity" dur="48s" repeatCount="indefinite" calcMode="discrete" values="0;.64;0;0" keyTimes="0;.333333333;.5;1"/>
+    </g>
+    <g id="route-card-3" class="motion selected-route" opacity="0">
+      <use class="motion edge active-edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-ring-3" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge cyan" href="#edge-tail-3" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan dash" href="#edge-doorbell-3" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-fetch-3" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge amber" href="#edge-branch-3" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge amber" href="#edge-data-d2h-3" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#edge-retire-3" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#edge-intx-3" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#edge-ack-3" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan" href="#edge-status-return-3" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge green" href="#edge-kmd-umd-3" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge amber" href="#detail-decode-dma" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#detail-dma-retire" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+      <animate attributeName="opacity" dur="48s" repeatCount="indefinite" calcMode="discrete" values="0;.64;0;0" keyTimes="0;.5;.666666667;1"/>
+    </g>
+    <g id="route-card-4" class="motion selected-route" opacity="0">
+      <use class="motion edge active-edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-ring-4" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge cyan" href="#edge-tail-4" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan dash" href="#edge-doorbell-4" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-fetch-4" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge amber" href="#edge-branch-4" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge amber" href="#edge-event-write-4" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#edge-retire-4" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#edge-intx-4" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#edge-ack-4" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan" href="#edge-status-return-4" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge green" href="#edge-kmd-umd-4" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge amber" href="#detail-decode-event" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#detail-event-retire" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+      <animate attributeName="opacity" dur="48s" repeatCount="indefinite" calcMode="discrete" values="0;.64;0;0" keyTimes="0;.666666667;.833333333;1"/>
+    </g>
+    <g id="route-card-5" class="motion selected-route" opacity="0">
+      <use class="motion edge active-edge cyan" href="#edge-umd-kmd" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-ring-5" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge cyan" href="#edge-tail-5" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan dash" href="#edge-doorbell-5" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge purple" href="#edge-fetch-5" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge purple" href="#edge-ib-fetch-5" marker-end="url(#arrow-purple)"/>
+      <use class="motion edge active-edge amber" href="#edge-branch-5" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#edge-retire-5" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#edge-intx-5" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#edge-ack-5" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge cyan" href="#edge-status-return-5" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge green" href="#edge-kmd-umd-5" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge cyan" href="#detail-publish-decode" marker-end="url(#arrow-cyan)"/>
+      <use class="motion edge active-edge amber" href="#detail-decode-simt" marker-end="url(#arrow-amber)"/>
+      <use class="motion edge active-edge green" href="#detail-simt-retire" marker-end="url(#arrow-green)"/>
+      <use class="motion edge active-edge green" href="#detail-retire-complete" marker-end="url(#arrow-green)"/>
+      <animate attributeName="opacity" dur="48s" repeatCount="indefinite" calcMode="discrete" values="0;.64;.64" keyTimes="0;.833333333;1"/>
+    </g>
+  </g>
+
+  <g id="animated-walkthrough">
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;1;1" keyTimes="0;.0094;1"><mpath href="#edge-umd-kmd"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="1;1;0;0" keyTimes="0;.0094;.0114;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0115;.026;1"><mpath href="#edge-ring-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0115;.0135;.026;.028;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0281;.0375;1"><mpath href="#edge-tail-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0281;.0301;.0375;.0395;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0396;.049;1"><mpath href="#edge-doorbell-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0396;.0416;.049;.051;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.051;.0604;1"><mpath href="#edge-fetch-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.051;.053;.0604;.0624;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0625;.0719;1"><mpath href="#edge-branch-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0625;.0645;.0719;.0739;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0833;.0927;1"><mpath href="#edge-retire-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0833;.0853;.0927;.0947;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1;.1167;1"><mpath href="#edge-intx-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1;.102;.1167;.1187;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1188;.124;1"><mpath href="#edge-ack-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1188;.1208;.124;.126;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.125;.1302;1"><mpath href="#edge-status-return-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.125;.127;.1302;.1322;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1313;.1354;1"><mpath href="#edge-ack-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1313;.1333;.1354;.1374;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1354;.1479;1"><mpath href="#edge-kmd-umd-0"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1354;.1374;.1479;.1499;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0354;.0458;1"><mpath href="#detail-publish-decode"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0354;.0374;.0458;.0478;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0625;.0729;1"><mpath href="#detail-decode-simt"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0625;.0645;.0729;.0749;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.0833;.0938;1"><mpath href="#detail-simt-retire"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.0833;.0853;.0938;.0958;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1;.1146;1"><mpath href="#detail-retire-complete"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1;.102;.1146;.1166;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1667;.176;1"><mpath href="#edge-umd-kmd"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1667;.1687;.176;.178;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1781;.1927;1"><mpath href="#edge-ring-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1781;.1801;.1927;.1947;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.1948;.2042;1"><mpath href="#edge-tail-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.1948;.1968;.2042;.2062;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2063;.2156;1"><mpath href="#edge-doorbell-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2063;.2083;.2156;.2176;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2177;.2271;1"><mpath href="#edge-fetch-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2177;.2197;.2271;.2291;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2292;.2385;1"><mpath href="#edge-branch-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2292;.2312;.2385;.2405;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.25;.2594;1"><mpath href="#edge-retire-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.25;.252;.2594;.2614;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2667;.2833;1"><mpath href="#edge-intx-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2667;.2687;.2833;.2853;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2854;.2906;1"><mpath href="#edge-ack-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2854;.2874;.2906;.2926;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2917;.2969;1"><mpath href="#edge-status-return-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2917;.2937;.2969;.2989;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2979;.3021;1"><mpath href="#edge-ack-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2979;.2999;.3021;.3041;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3021;.3146;1"><mpath href="#edge-kmd-umd-1"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3021;.3041;.3146;.3166;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2021;.2125;1"><mpath href="#detail-publish-decode"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2021;.2041;.2125;.2145;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2292;.2396;1"><mpath href="#detail-decode-fast"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2292;.2312;.2396;.2416;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.25;.2604;1"><mpath href="#detail-fast-retire"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.25;.252;.2604;.2624;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.2667;.2813;1"><mpath href="#detail-retire-complete"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.2667;.2687;.2813;.2833;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3333;.3427;1"><mpath href="#edge-umd-kmd"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3333;.3353;.3427;.3447;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3448;.3594;1"><mpath href="#edge-ring-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3448;.3468;.3594;.3614;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3615;.3708;1"><mpath href="#edge-tail-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3615;.3635;.3708;.3728;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3729;.3823;1"><mpath href="#edge-doorbell-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3729;.3749;.3823;.3843;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3844;.3937;1"><mpath href="#edge-fetch-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3844;.3864;.3937;.3957;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3958;.4052;1"><mpath href="#edge-branch-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3958;.3978;.4052;.4072;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4073;.4208;1"><mpath href="#edge-data-h2d-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4073;.4093;.4208;.4228;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4229;.4312;1"><mpath href="#edge-retire-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4229;.4249;.4312;.4332;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4333;.45;1"><mpath href="#edge-intx-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4333;.4353;.45;.452;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4521;.4573;1"><mpath href="#edge-ack-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4521;.4541;.4573;.4593;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4583;.4635;1"><mpath href="#edge-status-return-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4583;.4603;.4635;.4655;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4646;.4688;1"><mpath href="#edge-ack-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4646;.4666;.4688;.4708;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4688;.4813;1"><mpath href="#edge-kmd-umd-2"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4688;.4708;.4813;.4833;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3687;.3792;1"><mpath href="#detail-publish-decode"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3687;.3707;.3792;.3812;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.3958;.4063;1"><mpath href="#detail-decode-dma"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.3958;.3978;.4063;.4083;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4167;.4271;1"><mpath href="#detail-dma-retire"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4167;.4187;.4271;.4291;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.4333;.4479;1"><mpath href="#detail-retire-complete"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.4333;.4353;.4479;.4499;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5;.5094;1"><mpath href="#edge-umd-kmd"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5;.502;.5094;.5114;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5115;.526;1"><mpath href="#edge-ring-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5115;.5135;.526;.528;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5281;.5375;1"><mpath href="#edge-tail-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5281;.5301;.5375;.5395;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5396;.549;1"><mpath href="#edge-doorbell-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5396;.5416;.549;.551;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.551;.5604;1"><mpath href="#edge-fetch-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.551;.553;.5604;.5624;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5625;.5719;1"><mpath href="#edge-branch-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5625;.5645;.5719;.5739;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.574;.5875;1"><mpath href="#edge-data-d2h-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.574;.576;.5875;.5895;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5896;.5979;1"><mpath href="#edge-retire-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5896;.5916;.5979;.5999;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6;.6167;1"><mpath href="#edge-intx-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6;.602;.6167;.6187;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6188;.624;1"><mpath href="#edge-ack-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6188;.6208;.624;.626;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.625;.6302;1"><mpath href="#edge-status-return-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.625;.627;.6302;.6322;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6312;.6354;1"><mpath href="#edge-ack-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6312;.6332;.6354;.6374;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6354;.6479;1"><mpath href="#edge-kmd-umd-3"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6354;.6374;.6479;.6499;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5354;.5458;1"><mpath href="#detail-publish-decode"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5354;.5374;.5458;.5478;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5625;.5729;1"><mpath href="#detail-decode-dma"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5625;.5645;.5729;.5749;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.5833;.5938;1"><mpath href="#detail-dma-retire"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5833;.5853;.5938;.5958;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6;.6146;1"><mpath href="#detail-retire-complete"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6;.602;.6146;.6166;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6667;.676;1"><mpath href="#edge-umd-kmd"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6667;.6687;.676;.678;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6781;.6927;1"><mpath href="#edge-ring-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6781;.6801;.6927;.6947;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.6948;.7042;1"><mpath href="#edge-tail-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.6948;.6968;.7042;.7062;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7062;.7156;1"><mpath href="#edge-doorbell-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7062;.7082;.7156;.7176;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7177;.7271;1"><mpath href="#edge-fetch-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7177;.7197;.7271;.7291;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7292;.7385;1"><mpath href="#edge-branch-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7292;.7312;.7385;.7405;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7406;.7542;1"><mpath href="#edge-event-write-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7406;.7426;.7542;.7562;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7562;.7646;1"><mpath href="#edge-retire-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7562;.7582;.7646;.7666;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7667;.7833;1"><mpath href="#edge-intx-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7667;.7687;.7833;.7853;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7854;.7906;1"><mpath href="#edge-ack-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7854;.7874;.7906;.7926;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7917;.7969;1"><mpath href="#edge-status-return-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7917;.7937;.7969;.7989;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7979;.8021;1"><mpath href="#edge-ack-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7979;.7999;.8021;.8041;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8021;.8146;1"><mpath href="#edge-kmd-umd-4"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8021;.8041;.8146;.8166;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7021;.7125;1"><mpath href="#detail-publish-decode"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7021;.7041;.7125;.7145;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7292;.7396;1"><mpath href="#detail-decode-event"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7292;.7312;.7396;.7416;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.75;.7604;1"><mpath href="#detail-event-retire"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.75;.752;.7604;.7624;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.7667;.7813;1"><mpath href="#detail-retire-complete"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.7667;.7687;.7813;.7833;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8333;.8427;1"><mpath href="#edge-umd-kmd"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8333;.8353;.8427;.8447;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8448;.8594;1"><mpath href="#edge-ring-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8448;.8468;.8594;.8614;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8615;.8708;1"><mpath href="#edge-tail-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8615;.8635;.8708;.8728;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8729;.8823;1"><mpath href="#edge-doorbell-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8729;.8749;.8823;.8843;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8844;.8937;1"><mpath href="#edge-fetch-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8844;.8864;.8937;.8957;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#b68cff"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8958;.9073;1"><mpath href="#edge-ib-fetch-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8958;.8978;.9073;.9093;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9094;.9177;1"><mpath href="#edge-branch-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9094;.9114;.9177;.9197;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9229;.9313;1"><mpath href="#edge-retire-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9229;.9249;.9313;.9333;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9333;.95;1"><mpath href="#edge-intx-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9333;.9353;.95;.952;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9521;.9573;1"><mpath href="#edge-ack-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9521;.9541;.9573;.9593;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9583;.9635;1"><mpath href="#edge-status-return-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9583;.9603;.9635;.9655;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9646;.9688;1"><mpath href="#edge-ack-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9646;.9666;.9688;.9708;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9688;.9813;1"><mpath href="#edge-kmd-umd-5"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9688;.9708;.9813;.9833;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#42e8f5"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8688;.8792;1"><mpath href="#detail-publish-decode"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8688;.8708;.8792;.8812;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#ffc857"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.8958;.9063;1"><mpath href="#detail-decode-simt"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.8958;.8978;.9063;.9083;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9167;.9271;1"><mpath href="#detail-simt-retire"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9167;.9187;.9271;.9291;1"/></circle>
+    <circle class="motion pulse" r="6" fill="#66e09a"><animateMotion dur="48s" repeatCount="indefinite" calcMode="linear" keyPoints="0;0;1;1" keyTimes="0;.9333;.9479;1"><mpath href="#detail-retire-complete"/></animateMotion><animate attributeName="opacity" dur="48s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.9333;.9353;.9479;.9499;1"/></circle>
+  </g>
+  <!-- These final opaque node faces and header strip keep routes and pulses below text. -->
+  <g id="foreground-label-protection" aria-hidden="true">
+    <rect class="box" x="80" y="410" width="380" height="124" rx="12"/><text class="text" x="270" y="448" text-anchor="middle">BAR0 control / status</text><text class="small" x="270" y="480" text-anchor="middle">tail · completed seqno · IRQ ACK</text><text class="small" x="270" y="510" text-anchor="middle">BAR4 Doorbell wakes Command Processor</text>
+    <rect class="box" x="530" y="410" width="380" height="124" rx="12"/><text class="text" x="720" y="448" text-anchor="middle">BAR2 CPU MMIO aperture</text><text class="small" x="720" y="480" text-anchor="middle">KMD uploads Ring / GPU page tables</text><text class="small" x="720" y="510" text-anchor="middle">not the device DMA path</text>
+    <rect class="box" x="980" y="410" width="380" height="124" rx="12"/><text class="text" x="1170" y="448" text-anchor="middle">Device-initiated DMA</text><text class="small" x="1170" y="480" text-anchor="middle">pci_dma_read/write + memcpy</text><text class="small" x="1170" y="510" text-anchor="middle">Guest RAM ⇄ Device VRAM · IB fetch</text>
+    <rect x="940" y="348" width="430" height="46" rx="8" fill="url(#panel)"/><text class="small" x="1360" y="378" text-anchor="end">ECAM · MMIO routing · INTx → PLIC</text>
+  </g>
+  <text class="footer" x="720" y="1471" text-anchor="middle">Selected GPU routes shown together · moving pulses trace sequence · illustrative timing</text>
+</svg>

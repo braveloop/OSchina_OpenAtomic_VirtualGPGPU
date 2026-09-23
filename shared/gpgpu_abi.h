@@ -202,6 +202,8 @@
 #define GPGPU_REG_MANAGED_ACTION_TOKEN_HI             0x0930
 #define GPGPU_REG_MANAGED_FAULT_ACTION                0x0934
 
+/* Optional fixed-record trace mailbox lives in shared/gpgpu_trace.h. */
+
 #define GPGPU_REG_THREAD_ID_X       0x1000
 #define GPGPU_REG_THREAD_ID_Y       0x1004
 #define GPGPU_REG_THREAD_ID_Z       0x1008

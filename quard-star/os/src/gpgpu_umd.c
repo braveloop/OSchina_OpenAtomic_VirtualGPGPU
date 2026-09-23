@@ -114,6 +114,7 @@ typedef struct {
     u32 kind;
     u64 ticket;
     u64 enqueue_order;
+    GpuTraceIdentity trace;
     u64 batch_id;
     GPGPUCommand command;
     GpuFence fence;
@@ -291,6 +292,7 @@ typedef struct {
     TgpuGraphIbSlot graph_ib_slots[TGPU_GRAPH_IB_SLOTS];
     u32 graph_ib_cursor;
     TgpuStreamWork *graph_submit_works[TGPU_GRAPH_RING_CHUNK];
+    GpuTraceIdentity graph_trace_nodes[TGPU_GRAPH_MAX_NODES];
     bool kernel_mapped[GPU_KERNEL_COUNT];
 } TgpuKmdContext;
 typedef struct {
@@ -329,6 +331,7 @@ typedef union {
     TgpuVmBindRequest vm_bind;
     TgpuVmFenceRequest vm_fence;
     TgpuVmStats vm_stats;
+    TgpuTraceBeginRequest trace_begin;
 } TgpuRequest;
 static TgpuKmdContext contexts[TGPU_MAX_CONTEXTS];
 static u64 kernel_offsets[GPU_MAX_DEVICES][GPU_KERNEL_COUNT];
@@ -1070,6 +1073,11 @@ static int stream_submit_graph_batch_locked(TgpuKmdContext *context,
     TgpuStreamWork **works = context->graph_submit_works;
     TgpuGraphIbSlot *ib_slot = NULL;
     GPGPUCommand *ib_commands = NULL;
+    GPGPUCommand outer;
+    GpuTraceNodeList nodes = {
+        .identities = context->graph_trace_nodes,
+    };
+    GpuTraceNodeList *trace_nodes = NULL;
     u64 ib_phys = 0;
     GpuFence fence;
     u32 first_offset = 0;
@@ -1122,10 +1130,26 @@ static int stream_submit_graph_batch_locked(TgpuKmdContext *context,
     for (u32 index = 0; index < count; index++) {
         ib_commands[index] = works[index]->command;
         ib_commands[index].seqno = 0;
+        if (gpu_trace_enabled(context->device)) {
+            context->graph_trace_nodes[index] = works[index]->trace;
+        }
+    }
+    if (gpu_trace_enabled(context->device)) {
+        nodes.count = count;
+        trace_nodes = &nodes;
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    status = gpu_submit_indirect(context->device, ib_phys, count, context->context_id,
-                                 &fence);
+    GpuTraceIdentity outer_identity = works[0]->trace;
+    outer_identity.work_id = 0;
+    outer_identity.node_index = 0;
+    memset(&outer, 0, sizeof(outer));
+    outer.version = GPGPU_CMD_VERSION;
+    outer.opcode = GPGPU_CMD_INDIRECT;
+    outer.kernel_addr = ib_phys;
+    outer.grid_dim[0] = count;
+    outer.flags = GPGPU_CMD_FLAG_VM | context->context_id;
+    status = gpu_submit_batch_nodes_traced(
+        context->device, &outer, &outer_identity, trace_nodes, 1, &fence);
     if (status == -3) {
         return status;
     }
@@ -1161,7 +1185,11 @@ static int stream_submit_resident_graph_locked(
     TgpuKmdContext *context, TgpuStreamQueue *queue, TgpuStreamWork *work)
 {
     GPGPUCommand descriptors[TGPU_GRAPH_IB_CHUNKS];
+    GpuTraceIdentity identities[TGPU_GRAPH_IB_CHUNKS];
+    GpuTraceNodeList nodes[TGPU_GRAPH_IB_CHUNKS];
     GpuFence fence;
+    u32 node_base = 0;
+    bool trace_enabled;
     int status;
     if (!context || !queue || !work ||
         work->kind != TGPU_STREAM_WORK_GRAPH ||
@@ -1169,7 +1197,9 @@ static int stream_submit_resident_graph_locked(
         work->graph_chunk_count > TGPU_GRAPH_IB_CHUNKS) {
         return -1;
     }
+    trace_enabled = gpu_trace_enabled(context->device);
     memset(descriptors, 0, sizeof(descriptors));
+    memset(nodes, 0, sizeof(nodes));
     for (u32 chunk = 0; chunk < work->graph_chunk_count; chunk++) {
         descriptors[chunk].version = GPGPU_CMD_VERSION;
         descriptors[chunk].opcode = GPGPU_CMD_INDIRECT;
@@ -1180,8 +1210,23 @@ static int stream_submit_resident_graph_locked(
         if (chunk + 1U < work->graph_chunk_count) {
             descriptors[chunk].flags |= GPGPU_CMD_FLAG_NO_IRQ;
         }
+        identities[chunk] = work->trace;
+        identities[chunk].node_index = node_base;
+        if (trace_enabled) {
+            nodes[chunk].identities = &context->graph_trace_nodes[node_base];
+            nodes[chunk].count = work->graph_ib_count[chunk];
+            for (u32 node = 0; node < nodes[chunk].count; node++) {
+                context->graph_trace_nodes[node_base + node] = work->trace;
+                context->graph_trace_nodes[node_base + node].node_index =
+                    node_base + node;
+            }
+        }
+        node_base += work->graph_ib_count[chunk];
     }
-    status = gpu_submit_batch(context->device, descriptors, work->graph_chunk_count, &fence);
+    status = gpu_submit_batch_nodes_traced(
+        context->device, descriptors, identities,
+        trace_enabled ? nodes : NULL,
+        work->graph_chunk_count, &fence);
     if (status == -3) {
         return status;
     }
@@ -1287,7 +1332,9 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
             continue;
         }
         GpuFence fence;
-        int status = gpu_submit_batch(context->device, &selected_work->command, 1, &fence);
+        int status = gpu_submit_batch_traced(
+            context->device, &selected_work->command,
+            &selected_work->trace, 1, &fence);
         if (status == -3) {
             break;
         }
@@ -1332,7 +1379,7 @@ static int stream_enqueue_command_locked(TgpuKmdContext *context,
                                          TgpuStream stream,
                                          const GPGPUCommand *command,
                                          int async_copy_index,
-                                         u64 *ticket)
+                                         u64 *ticket, u32 node_index)
 {
     TgpuStreamQueue *queue = get_stream_queue(context, stream);
     TgpuStreamWork *work;
@@ -1349,6 +1396,10 @@ static int stream_enqueue_command_locked(TgpuKmdContext *context,
     work->enqueue_order = ++context->stream_enqueue_order;
     work->batch_id = context->enqueue_batch_id;
     work->command = *command;
+    gpu_trace_work_identity(context->device, context->context_id,
+                            (u32)stream, work->ticket, node_index,
+                            &work->trace);
+    gpu_trace_stream_enqueue(context->device, &work->trace, command);
     work->async_copy_index = async_copy_index;
     work->dependency_count = queue->pending_dependency_count;
     for (u32 dependency = 0;
@@ -1391,6 +1442,16 @@ static int stream_enqueue_resident_graph_locked(
            sizeof(work->graph_ib_phys));
     memcpy(work->graph_ib_count, executable->ib_count,
            sizeof(work->graph_ib_count));
+    gpu_trace_work_identity(context->device, context->context_id,
+                            (u32)stream, work->ticket, 0,
+                            &work->trace);
+    GPGPUCommand trace_command = {
+        .version = GPGPU_CMD_VERSION,
+        .opcode = GPGPU_CMD_INDIRECT,
+        .flags = GPGPU_CMD_FLAG_VM | context->context_id,
+    };
+    gpu_trace_stream_enqueue(context->device, &work->trace,
+                             &trace_command);
     work->dependency_count = queue->pending_dependency_count;
     for (u32 dependency = 0;
          dependency < work->dependency_count; dependency++) {
@@ -1404,7 +1465,8 @@ static int stream_enqueue_resident_graph_locked(
 static int stream_enqueue_event_locked(TgpuKmdContext *context,
                                        TgpuStream stream,
                                        TgpuEvent event_handle,
-                                       TgpuKmdEvent *event)
+                                       TgpuKmdEvent *event,
+                                       u32 node_index)
 {
     TgpuStreamQueue *queue = get_stream_queue(context, stream);
     TgpuStreamWork *work;
@@ -1445,6 +1507,11 @@ static int stream_enqueue_event_locked(TgpuKmdContext *context,
     work->command.kernel_addr = context->event_timestamps.phys_addr +
         (u64)work->timestamp_index * sizeof(u64);
     work->command.flags = GPGPU_CMD_FLAG_VM | context->context_id;
+    gpu_trace_work_identity(context->device, context->context_id,
+                            (u32)stream, work->ticket, node_index,
+                            &work->trace);
+    gpu_trace_stream_enqueue(context->device, &work->trace,
+                             &work->command);
     work->dependency_count = queue->pending_dependency_count;
     for (u32 dependency = 0;
          dependency < work->dependency_count; dependency++) {
@@ -1519,6 +1586,11 @@ static int stream_enqueue_mem_pool_marker_locked(
     work->command.kernel_addr = context->event_timestamps.phys_addr +
         (u64)work->timestamp_index * sizeof(u64);
     work->command.flags = GPGPU_CMD_FLAG_VM | context->context_id;
+    gpu_trace_work_identity(context->device, context->context_id,
+                            (u32)stream, work->ticket, 0,
+                            &work->trace);
+    gpu_trace_stream_enqueue(context->device, &work->trace,
+                             &work->command);
     work->dependency_count = queue->pending_dependency_count;
     for (u32 dependency = 0;
          dependency < work->dependency_count; dependency++) {
@@ -2702,8 +2774,8 @@ int gpu_umd_managed_fault_service(GpuDevice *device, u32 context_id,
     u64 ram;
     reg_t flags;
     int status;
+    GpuTraceIdentity trace_identity = { 0 };
 
-    (void)dispatch_id;
     if (!device || !context_id ||
         context_id > TGPU_CONTEXTS_PER_DEVICE ||
         reset_generation != gpu_reset_generation(device) ||
@@ -2721,6 +2793,12 @@ int gpu_umd_managed_fault_service(GpuDevice *device, u32 context_id,
     }
     if (!context) {
         return TGPU_ERROR_INVALID;
+    }
+    if (!gpu_trace_resolve_dispatch(device, dispatch_id,
+                                    &trace_identity)) {
+        trace_identity.dispatch_id = dispatch_id;
+        trace_identity.task_id = task_slot_id(context->owner);
+        trace_identity.context_id = context_id;
     }
     flags = spin_lock_irqsave(&context->vm_lock);
     if (!context->active || context->context_id != context_id ||
@@ -2760,8 +2838,12 @@ int gpu_umd_managed_fault_service(GpuDevice *device, u32 context_id,
     /* Linux HMM-style ownership transfer: the CPU mapping was revoked when
      * the GPU lease began; copy into reserved device-private storage before
      * publishing the valid GPU leaf. */
+    gpu_trace_migration(context->device, true, true, &trace_identity,
+                        TGPU_MANAGED_BLOCK_SIZE, 0);
     status = gpu_dma_copy(context->device, ram, vram, TGPU_MANAGED_BLOCK_SIZE, true,
                           TGPU_TIMEOUT_DEFAULT);
+    gpu_trace_migration(context->device, false, true, &trace_identity,
+                        TGPU_MANAGED_BLOCK_SIZE, status);
     flags = spin_lock_irqsave(&context->vm_lock);
     memory = get_memory(context, memory_handle);
     block = managed_block_for_va(context, memory, va, &block_index);
@@ -2813,6 +2895,7 @@ int gpu_umd_managed_cpu_fault(u64 va, bool write)
     u64 ram = 0;
     reg_t flags = 0;
     int status;
+    GpuTraceIdentity trace_identity;
 
     for (u32 index = 0; index < TGPU_MAX_CONTEXTS; index++) {
         const TgpuVma *vma;
@@ -2875,8 +2958,14 @@ int gpu_umd_managed_cpu_fault(u64 va, bool write)
     block->residency = TGPU_MANAGED_MIGRATING_TO_CPU;
     spin_unlock_irqrestore(&context->vm_lock, flags);
 
+    gpu_trace_work_identity(context->device, context->context_id, 0,
+                            block_va, 0, &trace_identity);
+    gpu_trace_migration(context->device, true, false, &trace_identity,
+                        TGPU_MANAGED_BLOCK_SIZE, 0);
     status = gpu_dma_copy(context->device, ram, vram, TGPU_MANAGED_BLOCK_SIZE, false,
                           TGPU_TIMEOUT_DEFAULT);
+    gpu_trace_migration(context->device, false, false, &trace_identity,
+                        TGPU_MANAGED_BLOCK_SIZE, status);
     flags = spin_lock_irqsave(&context->vm_lock);
     memory = get_memory(context, memory_handle);
     block = managed_block_for_va(context, memory, va, &block_index);
@@ -4431,7 +4520,7 @@ static int memory_copy_enqueue(TgpuAsyncCopyRequest *request,
                             request->memory_pitch, context->context_id);
     status = stream_enqueue_command_locked(
         context, request->stream, &command,
-        (int)(copy - context->async_copies), &ticket);
+        (int)(copy - context->async_copies), &ticket, 0);
     if (status != TGPU_SUCCESS) {
         async_copy_drop_unsubmitted_locked(context, copy);
         spin_unlock_irqrestore(&context->vm_lock, flags);
@@ -4857,7 +4946,7 @@ static int kernel_launch(TgpuLaunchRequest *request)
         command.block_dim[index] = request->block[index];
     }
     status = stream_enqueue_command_locked(
-        context, request->stream, &command, -1, NULL);
+        context, request->stream, &command, -1, NULL, 0);
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return status;
 }
@@ -5012,7 +5101,7 @@ static int event_record(TgpuEventRequest *request)
     }
     (void)queue;
     int status = stream_enqueue_event_locked(
-        context, request->stream, request->event, event);
+        context, request->stream, request->event, event, 0);
     spin_unlock_irqrestore(&context->vm_lock, flags);
     return status;
 }
@@ -5499,7 +5588,7 @@ static int graph_node_live_locked(TgpuKmdContext *context,
     return TGPU_SUCCESS;
 }
 static void graph_enqueue_node_locked(TgpuKmdContext *context,
-                                      TgpuStream stream,
+                                      TgpuStream stream, u32 node_index,
                                       const TgpuGraphNode *node,
                                       const GPGPUCommand *command)
 {
@@ -5507,14 +5596,16 @@ static void graph_enqueue_node_locked(TgpuKmdContext *context,
         TgpuKmdEvent *event = get_event(
             context, node->payload.event.event);
         if (stream_enqueue_event_locked(context, stream,
-                node->payload.event.event, event) != TGPU_SUCCESS) {
+                node->payload.event.event, event, node_index) !=
+            TGPU_SUCCESS) {
             panic("validated graph event enqueue failed");
         }
         return;
     }
     if (node->type == TGPU_GRAPH_NODE_KERNEL) {
         if (stream_enqueue_command_locked(context, stream, command,
-                                          -1, NULL) != TGPU_SUCCESS) {
+                                          -1, NULL, node_index) !=
+            TGPU_SUCCESS) {
             panic("validated graph kernel enqueue failed");
         }
         return;
@@ -5549,7 +5640,8 @@ static void graph_enqueue_node_locked(TgpuKmdContext *context,
     host->inflight++;
     if (stream_enqueue_command_locked(
             context, stream, command,
-            (int)(copy - context->async_copies), NULL) != TGPU_SUCCESS) {
+            (int)(copy - context->async_copies), NULL, node_index) !=
+        TGPU_SUCCESS) {
         panic("validated graph copy enqueue failed");
     }
 }
@@ -5647,7 +5739,7 @@ static int graph_launch(TgpuGraphLaunchRequest *request)
         context->enqueue_batch_id = ++context->next_graph_batch_id;
     }
     for (u32 index = 0; index < executable->node_count; index++) {
-        graph_enqueue_node_locked(context, request->stream,
+        graph_enqueue_node_locked(context, request->stream, index,
                                   &executable->nodes[index],
                                   &executable->commands[index]);
     }
@@ -5733,6 +5825,9 @@ static int handle_device_get(TgpuRequest *request)
         TGPU_CAP_EVENT_MARKER | TGPU_CAP_EVENT_TIMING |
         TGPU_CAP_GRAPH | TGPU_CAP_PRELOAD_IMPORT |
         TGPU_CAP_MANAGED_MEMORY | TGPU_CAP_MEMORY_POOLS;
+    if (gpu_trace_enabled(gpu_device_get(ordinal))) {
+        request->properties.capabilities |= TGPU_CAP_TRACE_MARKER;
+    }
     request->properties.pci_bdf = (u32)pci->bus << 16 |
                                   (u32)pci->dev << 8 | pci->func;
     request->properties.plic_irq = pci->plic_irq;
@@ -5770,10 +5865,11 @@ typedef struct {
     u16 size;
     TgpuOperationHandler handler;
 } TgpuOperationMetadata;
+static int handle_trace_begin(TgpuRequest *request);
 #define OPERATION(op, type, handler) \
     [op] = { sizeof(type), handler }
 static const TgpuOperationMetadata operations[
-    TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL + 1] = {
+    TGPU_OP_TRACE_BEGIN + 1] = {
     OPERATION(TGPU_OP_DEVICE_GET, TgpuDeviceProperties, handle_device_get),
     OPERATION(TGPU_OP_CONTEXT_CREATE, TgpuContextRequest, handle_context_create),
     OPERATION(TGPU_OP_CONTEXT_DESTROY, TgpuContextRequest, handle_context_destroy),
@@ -5827,23 +5923,125 @@ static const TgpuOperationMetadata operations[
     OPERATION(TGPU_OP_DEVICE_SET_MEM_POOL, TgpuMemPoolRequest, handle_device_set_mem_pool),
     OPERATION(TGPU_OP_DEVICE_GET_MEM_POOL, TgpuMemPoolRequest, handle_device_get_mem_pool),
     OPERATION(TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL, TgpuMemPoolRequest, handle_device_get_default_mem_pool),
+    OPERATION(TGPU_OP_TRACE_BEGIN, TgpuTraceBeginRequest,
+              handle_trace_begin),
 };
 #undef OPERATION
+
+static TgpuKmdContext *trace_work_target(u32 operation,
+                                         TgpuRequest *request,
+                                         TgpuStream *stream)
+{
+    TgpuContext handle;
+
+    switch (operation) {
+    case TGPU_OP_MEMCPY_ASYNC:
+        handle = request->memcpy_async.context;
+        *stream = request->memcpy_async.stream;
+        break;
+    case TGPU_OP_MEMCPY_2D_ASYNC:
+        handle = request->memcpy_2d_async.context;
+        *stream = request->memcpy_2d_async.stream;
+        break;
+    case TGPU_OP_KERNEL_LAUNCH:
+        handle = request->launch.context;
+        *stream = request->launch.stream;
+        break;
+    case TGPU_OP_EVENT_RECORD:
+        handle = request->event.context;
+        *stream = request->event.stream;
+        break;
+    case TGPU_OP_GRAPH_LAUNCH:
+        handle = request->graph_launch.context;
+        *stream = request->graph_launch.stream;
+        break;
+    case TGPU_OP_MEMORY_ALLOC_ASYNC:
+        handle = request->memory_alloc_async.context;
+        *stream = request->memory_alloc_async.stream;
+        break;
+    case TGPU_OP_MEMORY_FREE_ASYNC:
+        handle = request->memory_free_async.context;
+        *stream = request->memory_free_async.stream;
+        break;
+    default:
+        return NULL;
+    }
+    TgpuKmdContext *context = get_context(handle);
+
+    return context && get_stream_queue(context, *stream) ? context : NULL;
+}
+
+static int handle_trace_begin(TgpuRequest *request)
+{
+    TgpuTraceBeginRequest *marker = &request->trace_begin;
+    TgpuRequest target;
+    TgpuStream stream = 0;
+    TgpuKmdContext *context;
+    TaskControlBlock *task = task_current();
+    size_t expected;
+
+    if (task) {
+        task->gpu_trace_pending = false;
+    }
+    if (!task || marker->operation >= TGPU_OP_TRACE_BEGIN ||
+        !marker->request || !marker->request_size || !marker->user_tick) {
+        return TGPU_ERROR_INVALID;
+    }
+    expected = operations[marker->operation].size;
+    if (!expected || marker->request_size != expected ||
+        copy_from_user(&target, marker->request, expected) != 0 ||
+        target.properties.version != TGPU_UAPI_VERSION) {
+        return TGPU_ERROR_INVALID;
+    }
+    context = trace_work_target(marker->operation, &target, &stream);
+    if (!context || !gpu_trace_enabled(context->device) ||
+        !gpu_trace_marker_begin(context->device, context->context_id,
+                                stream, marker->operation,
+                                marker->request, marker->request_size,
+                                marker->user_tick)) {
+        return TGPU_ERROR_INVALID;
+    }
+    return TGPU_SUCCESS;
+}
+
 int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
 {
     TgpuRequest request;
-    size_t expected = operation <= TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL
+    TgpuKmdContext *trace_context;
+    TgpuStream trace_stream = 0;
+    size_t expected = operation <= TGPU_OP_TRACE_BEGIN
                     ? operations[operation].size : 0;
     int status;
+    gpu_trace_syscall_end(TGPU_ERROR_INVALID);
     if (!expected || request_size != expected ||
         copy_from_user(&request, user_request, expected) != 0 ||
         request.properties.version != TGPU_UAPI_VERSION) {
+        TaskControlBlock *task = task_current();
+
+        if (task) {
+            task->gpu_trace_pending = false;
+        }
         return TGPU_ERROR_INVALID;
+    }
+    trace_context = trace_work_target(operation, &request, &trace_stream);
+    if (trace_context) {
+        gpu_trace_syscall_begin(trace_context->device,
+                                trace_context->context_id,
+                                trace_stream, operation,
+                                user_request, request_size);
+    } else if (operation != TGPU_OP_TRACE_BEGIN) {
+        TaskControlBlock *task = task_current();
+
+        if (task) {
+            task->gpu_trace_pending = false;
+        }
     }
     status = operations[operation].handler(&request);
     if (status >= TGPU_SUCCESS &&
         copy_to_user(user_request, &request, expected) != 0) {
+        gpu_trace_syscall_end(TGPU_ERROR_INVALID);
         return TGPU_ERROR_INVALID;
     }
+    gpu_trace_syscall_end(status);
     return status;
 }

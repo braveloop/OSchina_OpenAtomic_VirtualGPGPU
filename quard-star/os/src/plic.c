@@ -58,15 +58,18 @@ void plic_handle_external(void)
     }
 
     external_events++;
-    bool handled = false;
+    bool gpu_line = false;
     for (u32 ordinal = 0; ordinal < gpu_pci_device_count; ordinal++) {
+        GpuDevice *gpu = gpu_device_get(ordinal);
+
         if (irq == gpu_pci_devices[ordinal].plic_irq) {
-            gpu_handle_irq_ordinal(ordinal);
-            handled = true;
-            break;
+            gpu_line = true;
+            if (gpu_irq_pending(gpu)) {
+                gpu_handle_irq(gpu);
+            }
         }
     }
-    if (!handled) {
+    if (!gpu_line) {
         spurious_events++;
     }
 

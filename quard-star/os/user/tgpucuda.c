@@ -12,6 +12,7 @@
 #define CUDA_FACADE_DEVICE_PITCH 23U
 #define TGPU_GRAPH_BENCH_ROUNDS 8U
 #define TGPU_GRAPH_BENCH_NODES 12U
+#define TGPU_TEST_MAX_DEVICES 6
 
 typedef struct {
     u32 a;
@@ -21,11 +22,11 @@ typedef struct {
 
 static int run_multigpu_test(int device_count)
 {
-    void *pointers[3] = { 0 };
+    void *pointers[TGPU_TEST_MAX_DEVICES] = { 0 };
     void *managed[2] = { 0 };
     u32 *pinned[2] = { 0 };
-    u32 inputs[3] = { 101, 202, 303 };
-    u32 outputs[3] = { 0 };
+    u32 inputs[TGPU_TEST_MAX_DEVICES] = { 0 };
+    u32 outputs[TGPU_TEST_MAX_DEVICES] = { 0 };
     tgpuDeviceProp properties;
     tgpuMemPoolProps pool_properties = { 0 };
     tgpuMemPool_t pools[2] = { 0 };
@@ -43,20 +44,24 @@ static int run_multigpu_test(int device_count)
         }
         return 0;
     }
-    if (device_count != 3) {
+    if (device_count < 2 || device_count > TGPU_TEST_MAX_DEVICES) {
         return -2;
     }
-    for (int device = 0; device < 3; device++) {
+    for (int device = 0; device < device_count; device++) {
         tgpuError_t status = tgpuGetDeviceProperties(&properties, device);
         u32 expected_bdf = ((u32)device + 1U) << 8;
         u64 expected_bar2 = ((u64)device + 4ULL) << 32;
+        u32 expected_irq = 14U + (((u32)device + 1U) % 4U);
 
-        if (status != tgpuSuccess || properties.device_count != 3 ||
+        inputs[device] = 101U * ((u32)device + 1U);
+
+        if (status != tgpuSuccess ||
+            properties.device_count != (u32)device_count ||
             properties.device != (u32)device ||
             properties.vram_size != 0x100000000ULL ||
             properties.pci_bdf != expected_bdf ||
             properties.bar2 != expected_bar2 ||
-            properties.plic_irq != (u32)(device + 15)) {
+            properties.plic_irq != expected_irq) {
             printf("TGPU MULTIGPU PROPERTIES FAIL device=%d status=%d "
                    "count=%d ordinal=%d vram=%lx bdf=%x bar2=%lx irq=%d\n",
                    device, status, properties.device_count,
@@ -87,10 +92,12 @@ static int run_multigpu_test(int device_count)
             return -3 - device;
         }
     }
-    if (pointers[0] != pointers[1] || pointers[1] != pointers[2]) {
-        return -6;
+    for (int device = 1; device < device_count; device++) {
+        if (pointers[device] != pointers[0]) {
+            return -6;
+        }
     }
-    for (int device = 2; device >= 0; device--) {
+    for (int device = device_count - 1; device >= 0; device--) {
         if (tgpuSetDevice(device) != tgpuSuccess ||
             tgpuDeviceSynchronize() != tgpuSuccess ||
             tgpuMemcpy(&outputs[device], pointers[device],
@@ -176,7 +183,7 @@ static int run_multigpu_test(int device_count)
         tgpuFree(managed[0]) != tgpuSuccess) {
         return -18;
     }
-    for (int device = 0; device < 3; device++) {
+    for (int device = 0; device < device_count; device++) {
         if (tgpuSetDevice(device) != tgpuSuccess ||
             tgpuFree(pointers[device]) != tgpuSuccess) {
             return -11 - device;
@@ -185,10 +192,10 @@ static int run_multigpu_test(int device_count)
     if (tgpuSetDevice(0) != tgpuSuccess) {
         return -14;
     }
-    printf("TGPU MULTIGPU PASS count=3 switch=0-1-2-0 gpuva=%lx "
-           "values=%d,%d,%d inflight=3 "
+    printf("TGPU MULTIGPU PASS count=%d switch=all-reverse-0 gpuva=%lx "
+           "values=verified inflight=%d "
            "isolation=memory-fence-irq-managed-pool-graph\n",
-           (u64)pointers[0], outputs[0], outputs[1], outputs[2]);
+           device_count, (u64)pointers[0], device_count);
     return 0;
 }
 
@@ -282,7 +289,7 @@ static int run_cuda_facade_test(void)
     } pool_boolean;
 
     if (tgpuGetDeviceCount(&device_count) != tgpuSuccess ||
-        (device_count != 1 && device_count != 3)) {
+        device_count < 1 || device_count > TGPU_TEST_MAX_DEVICES) {
         return -101;
     }
     if (tgpuSetDevice(0) != tgpuSuccess) {

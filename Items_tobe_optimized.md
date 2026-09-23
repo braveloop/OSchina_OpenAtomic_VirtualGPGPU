@@ -23,7 +23,7 @@
 - 两级 GPU 页表、TLB、GPUVA、Managed Memory；
 - Stream、Event、GraphExec、异步内存池；
 - RV32 SIMT、驻留 Warp、Scoreboard；
-- 三张独立虚拟 GPGPU；
+- 六张独立虚拟 GPGPU，runner 默认 6 卡并接受 1～6；
 - Qwen 用户态推理和 Host Fast 算子。
 
 现在最大的短板不再是“还缺哪个 CUDA API”，而是底层执行仍没有形成真正的并发 GPU 系统：
@@ -37,20 +37,20 @@
 
 ## 最合理的优化顺序
 
-### 1. 先建立统一 GPU 时间线
+### 1. 已完成统一 GPU 时间线基础
 
-把现有计数器贯通成一条完整链路：
+现有计数器已经贯通为一条可选的完整链路：
 
 ```
 Runtime提交
 → KMD接收
 → Stream软件队列等待
 → Ring发布
-→ Copy/Compute Engine开始
-→ Engine结束
+→ Command Processor开始Copy/Compute工作
+→ Command Processor结束工作
 → Fence发布
 → IRQ进入
-→ RVOS任务唤醒
+→ RVOS任务Blocked→Ready
 ```
 
 每条任务携带：
@@ -64,16 +64,16 @@ seqno
 engine_id
 ```
 
-最终导出类似 Chrome Trace 的时间线，同时区分：
+设置 `RVOSGPGPU_TRACE=1` 后，runner 会打印 `GPU_TRACE_PATH`，逐设备 NDJSON 可导出为 Chrome/Perfetto JSON。当前实现同时区分：
 
-- 宿主墙钟时间；
-- 模拟 GPU cycle；
+- 宿主单调时间、QEMU 虚拟时间与 RVOS tick；
+- 仅 RV32 软件模型有效的 GPU cycle；
 - 队列等待时间；
 - Copy/Compute执行时间；
 - Fence到IRQ唤醒时间；
 - GPUVA fault和迁移时间。
 
-这一步不是为了直接提升 tokens/s，而是防止再次出现“算子只执行8秒，整机却运行150秒”却无法立即定位的问题。可参考 [Nsight Compute Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/) 和 [ROCProfiler SDK](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/quick-reference/quick_guide.html)。
+当前设备仍只有一个串行 Command Processor，因此所有记录固定为 `engine_id=0`，时间线不会伪造 Copy/Compute overlap；`Task Ready` 只表示任务进入 Ready，不表示已经 Running。导出器按设备、reset generation、dispatch/work、seqno/node 精确配对，并报告 dropped、errors 与 incomplete；这套基础用于定位端到端停顿，不代表直接提升 tokens/s。方法上仍可参考 [Nsight Compute Profiling Guide](https://docs.nvidia.com/nsight-compute/ProfilingGuide/) 和 [ROCProfiler SDK](https://rocm.docs.amd.com/projects/rocprofiler-sdk/en/latest/quick-reference/quick_guide.html)。
 
 ### 2. 实现独立 Copy Engine 与 Compute Engine
 
@@ -115,7 +115,7 @@ completed_seqno >= target_seqno
 - 有 Event 依赖时严格串行；
 - 后完成的高 seqno 不会让早期 Fence 被误判完成；
 - Reset 后不会产生晚到写回；
-- 三张卡之间状态互不污染。
+- 六张卡之间状态互不污染。
 
 ### 3. 增加跨 Context 调度，而不是重复做 Stream 调度
 
@@ -194,7 +194,7 @@ Tiny MLP/Transformer
 
 执行顺序是：
 
-1. 用约3～5天补统一 Trace；
+1. 以已完成的统一 Trace 作为正确性与性能基线；
 2. 用约2～3周实现 Copy/Compute 双引擎和正确 Fence retirement；
 3. 再做跨 Context 公平调度；
 4. 最后接三卡 D2D 和 `tgpuComm` Collective。

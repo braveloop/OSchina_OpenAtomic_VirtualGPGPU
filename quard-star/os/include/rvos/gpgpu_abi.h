@@ -3,5 +3,6 @@
 
 #include <rvos/types.h>
 #include "../../../../shared/gpgpu_abi.h"
+#include "../../../../shared/gpgpu_trace.h"
 
 #endif

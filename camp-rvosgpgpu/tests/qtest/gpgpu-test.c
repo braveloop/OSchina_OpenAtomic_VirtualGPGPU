@@ -13,6 +13,7 @@
 #include "libqos/qgraph.h"
 #include "libqos/pci.h"
 #include "../../../shared/gpgpu_abi.h"
+#include "../../../shared/gpgpu_trace.h"
 
 /*
  * GPGPU 设备寄存器定义 (从 hw/gpgpu/gpgpu.h 复制)
@@ -425,6 +426,36 @@ static void gpgpu_test_irq_regs(void *obj, void *data, QGuestAllocator *alloc)
     val = qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS);
     g_assert_cmphex(val, ==, 0x0);
 
+    qpci_iounmap(pdev, bar0);
+}
+
+static void gpgpu_test_trace_malformed_mailbox(void *obj, void *data,
+                                               QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0 = qpci_iomap(pdev, 0, NULL);
+    uint32_t errors;
+
+    (void)data;
+    (void)alloc;
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_TRACE_STATUS) &
+                     GPGPU_TRACE_STATUS_ENABLED, !=, 0);
+    errors = qpci_io_readl(pdev, bar0, GPGPU_REG_TRACE_ERRORS_LO);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_TRACE_GPA_LO, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_TRACE_GPA_HI, 0);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_TRACE_COMMIT,
+                   GPGPU_TRACE_MAGIC);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_TRACE_ERRORS_LO),
+                     ==, errors + 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_TRACE_STATUS) &
+                     GPGPU_TRACE_STATUS_ERROR, !=, 0);
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS) &
+                     GPGPU_STATUS_READY, !=, 0);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_DEV_ID), ==,
+                    GPGPU_DEV_ID_VALUE);
     qpci_iounmap(pdev, bar0);
 }
 
@@ -3656,6 +3687,8 @@ static void gpgpu_register_nodes(void)
     qos_add_test("vram-access", "gpgpu", gpgpu_test_vram_access, NULL);
     qos_add_test("dma-regs", "gpgpu", gpgpu_test_dma_regs, NULL);
     qos_add_test("irq-regs", "gpgpu", gpgpu_test_irq_regs, NULL);
+    qos_add_test("trace-malformed-mailbox", "gpgpu",
+                 gpgpu_test_trace_malformed_mailbox, NULL);
 
     /* CTRL 设备测试 (SIMT 上下文) */
     qos_add_test("simt-thread-id", "gpgpu", gpgpu_test_thread_id_regs, NULL);

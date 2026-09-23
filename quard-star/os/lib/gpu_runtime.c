@@ -2,8 +2,40 @@
 #include <rvos/gpu_kernels.h>
 #include <rvos/syscall.h>
 #include <rvos/string.h>
+static bool trace_marker_enabled;
+
+static bool trace_work_operation(TgpuOperation operation)
+{
+    return operation == TGPU_OP_MEMCPY_ASYNC ||
+           operation == TGPU_OP_MEMCPY_2D_ASYNC ||
+           operation == TGPU_OP_KERNEL_LAUNCH ||
+           operation == TGPU_OP_EVENT_RECORD ||
+           operation == TGPU_OP_GRAPH_LAUNCH ||
+           operation == TGPU_OP_MEMORY_ALLOC_ASYNC ||
+           operation == TGPU_OP_MEMORY_FREE_ASYNC;
+}
+
+static u64 trace_user_tick(void)
+{
+    u64 tick;
+
+    asm volatile("rdtime %0" : "=r"(tick));
+    return tick;
+}
+
 static int call_gpu(TgpuOperation operation, void *request, size_t size)
 {
+    if (trace_marker_enabled && trace_work_operation(operation)) {
+        TgpuTraceBeginRequest marker = {
+            .version = TGPU_UAPI_VERSION,
+            .operation = operation,
+            .request = (u64)request,
+            .request_size = size,
+            .user_tick = trace_user_tick(),
+        };
+
+        (void)sys_gpu(TGPU_OP_TRACE_BEGIN, &marker, sizeof(marker));
+    }
     return sys_gpu(operation, request, size);
 }
 int tgpuInit(void)
@@ -23,7 +55,14 @@ int tgpuGetDevicePropertiesRaw(TgpuDeviceProperties *properties, int device)
     memset(properties, 0, sizeof(*properties));
     properties->version = TGPU_UAPI_VERSION;
     properties->device = (u32)device;
-    return call_gpu(TGPU_OP_DEVICE_GET, properties, sizeof(*properties));
+    int status = call_gpu(TGPU_OP_DEVICE_GET, properties,
+                          sizeof(*properties));
+
+    if (status == TGPU_SUCCESS &&
+        (properties->capabilities & TGPU_CAP_TRACE_MARKER)) {
+        trace_marker_enabled = true;
+    }
+    return status;
 }
 int tgpuContextCreate(TgpuContext *context)
 {

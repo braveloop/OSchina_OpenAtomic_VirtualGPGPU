@@ -22,6 +22,18 @@ typedef struct TaskControlBlock
     u64  entry;                 //应用程序入口地址
     PageTable pagetable;        //应用页表所在物理页
     volatile int wait_result;   //异步内核事件的任务私有完成状态
+    u32 slot_id;                //稳定的调度任务标识（0 保留给内核）
+    bool gpu_trace_active;
+    u32 gpu_trace_device;
+    u32 gpu_trace_context;
+    u32 gpu_trace_stream;
+    u32 gpu_trace_operation;
+    u64 gpu_trace_dispatch;
+    bool gpu_trace_pending;
+    u32 gpu_trace_generation;
+    u64 gpu_trace_request;
+    u64 gpu_trace_request_size;
+    u64 gpu_trace_user_tick;
 }TaskControlBlock;
 
 /* 映射用户程序内核栈 */
@@ -45,6 +57,7 @@ void task_boot_gate_wait(void);
 /* IRQ/定时器上下文只负责把 Blocked 任务重新放回 Ready。 */
 void task_wake(TaskControlBlock *task);
 TaskControlBlock *task_current(void);
+u64 task_slot_id(const TaskControlBlock *task);
 bool task_scheduler_started(void);
 u64 task_switch_count(void);
 u64 task_block_count(void);

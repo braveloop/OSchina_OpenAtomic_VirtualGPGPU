@@ -13,7 +13,14 @@ typedef struct GpuWaiter {
     TaskControlBlock *task;
     u64 seqno;
     u64 deadline;
+    GpuTraceIdentity identity;
 } GpuWaiter;
+
+typedef struct GpuTraceBinding {
+    u64 seqno;
+    u32 generation;
+    GpuTraceIdentity identity;
+} GpuTraceBinding;
 
 struct GpuDevice {
     u32 ordinal;
@@ -49,6 +56,11 @@ struct GpuDevice {
     u64 system_l2[GPGPU_VM_TABLE_ENTRIES] __attribute__((aligned(16)));
     RvosSpinLock vm_mmio_lock;
     RvosSpinLock ring_submit_lock;
+    RvosSpinLock trace_lock;
+    bool trace_enabled;
+    u64 next_dispatch_id;
+    GpuTraceBinding trace_bindings[64];
+    GPGPUTraceRecord trace_record __attribute__((aligned(64)));
 };
 
 static GpuDevice devices[GPU_MAX_DEVICES];
@@ -90,6 +102,259 @@ static void mmio_write_pair(GpuDevice *gpu, u64 low_register, u64 value)
 {
     mmio_write32(control_base + low_register, (u32)value);
     mmio_write32(control_base + low_register + 4, (u32)(value >> 32));
+}
+
+static u16 gpu_trace_work_kind(const GPGPUCommand *command)
+{
+    if (command->opcode == GPGPU_CMD_DMA ||
+        command->opcode == GPGPU_CMD_DMA_2D) {
+        return GPGPU_TRACE_WORK_COPY;
+    }
+    if (command->opcode == GPGPU_CMD_EVENT_RECORD) {
+        return GPGPU_TRACE_WORK_EVENT;
+    }
+    return (command->shared_mem_size & GPGPU_FAST_KERNEL_MASK) ==
+           GPGPU_FAST_KERNEL_MAGIC
+         ? GPGPU_TRACE_WORK_COMPUTE_HOST_FAST
+         : GPGPU_TRACE_WORK_COMPUTE_RV32;
+}
+
+static u64 gpu_trace_alloc_dispatch(GpuDevice *gpu)
+{
+    reg_t flags;
+    u64 dispatch_id;
+
+    if (!gpu_state.trace_enabled) {
+        return 0;
+    }
+    flags = spin_lock_irqsave(&gpu_state.trace_lock);
+    dispatch_id = gpu_state.next_dispatch_id++;
+    spin_unlock_irqrestore(&gpu_state.trace_lock, flags);
+    return dispatch_id;
+}
+
+static void gpu_trace_emit(GpuDevice *gpu, u16 stage, u16 work_kind,
+                           const GpuTraceIdentity *identity, u64 seqno,
+                           u32 opcode, u32 migration,
+                           u64 payload, int status, u64 guest_tick)
+{
+    GPGPUTraceRecord *record;
+    reg_t flags;
+
+    if (!gpu_state.trace_enabled) {
+        return;
+    }
+    flags = spin_lock_irqsave(&gpu_state.trace_lock);
+    record = &gpu_state.trace_record;
+    memset(record, 0, sizeof(*record));
+    record->magic = GPGPU_TRACE_MAGIC;
+    record->version = GPGPU_TRACE_VERSION;
+    record->size = sizeof(*record);
+    record->stage = stage;
+    record->work_kind = work_kind;
+    record->status = status;
+    record->device_id = gpu_state.ordinal;
+    record->context_id = identity ? identity->context_id : 0;
+    record->stream_id = identity ? identity->stream_id : 0;
+    record->engine_id = 0;
+    record->reset_generation = gpu_state.generation;
+    record->opcode = opcode;
+    record->migration = migration;
+    record->node_index = identity ? identity->node_index : 0;
+    record->dispatch_id = identity ? identity->dispatch_id : 0;
+    record->seqno = seqno;
+    record->task_id = identity ? identity->task_id : 0;
+    record->work_id = identity ? identity->work_id : 0;
+    record->guest_tick = guest_tick ? guest_tick : r_mtime();
+    record->payload = payload;
+    mmio_write_pair(gpu, GPGPU_REG_TRACE_GPA_LO, (u64)record);
+    mmio_release();
+    mmio_write32(control_base + GPGPU_REG_TRACE_COMMIT,
+                 GPGPU_TRACE_MAGIC);
+    spin_unlock_irqrestore(&gpu_state.trace_lock, flags);
+}
+
+void gpu_trace_migration(GpuDevice *gpu, bool begin, bool to_device,
+                         const GpuTraceIdentity *identity, u64 bytes,
+                         int status)
+{
+    gpu_trace_emit(gpu,
+                   begin ? GPGPU_TRACE_MIGRATION_BEGIN
+                         : GPGPU_TRACE_MIGRATION_END,
+                   GPGPU_TRACE_WORK_MIGRATION, identity, 0,
+                   GPGPU_CMD_DMA, to_device ? 1U : 2U, bytes, status, 0);
+}
+
+bool gpu_trace_resolve_dispatch(GpuDevice *gpu, u64 dispatch_id,
+                                GpuTraceIdentity *identity)
+{
+    if (!gpu || !dispatch_id || !identity) {
+        return false;
+    }
+    for (u32 index = 0; index < GPU_RING_ENTRIES; index++) {
+        GpuTraceBinding *binding = &gpu_state.trace_bindings[index];
+
+        if (binding->generation == gpu_state.generation &&
+            binding->identity.dispatch_id == dispatch_id) {
+            *identity = binding->identity;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool gpu_trace_enabled(GpuDevice *gpu)
+{
+    return gpu && gpu_state.trace_enabled;
+}
+
+bool gpu_trace_marker_begin(GpuDevice *gpu, u32 context_id,
+                            u32 stream_id, u32 operation,
+                            u64 user_request, u64 request_size,
+                            u64 user_tick)
+{
+    TaskControlBlock *task = task_current();
+    GpuTraceIdentity identity;
+
+    if (!task || !gpu_trace_enabled(gpu)) {
+        return false;
+    }
+    task->gpu_trace_active = false;
+    task->gpu_trace_pending = false;
+    task->gpu_trace_device = gpu_state.ordinal;
+    task->gpu_trace_context = context_id;
+    task->gpu_trace_stream = stream_id;
+    task->gpu_trace_operation = operation;
+    task->gpu_trace_generation = gpu_state.generation;
+    task->gpu_trace_request = user_request;
+    task->gpu_trace_request_size = request_size;
+    task->gpu_trace_user_tick = user_tick;
+    task->gpu_trace_dispatch = gpu_trace_alloc_dispatch(gpu);
+    task->gpu_trace_pending = true;
+    identity = (GpuTraceIdentity) {
+        .dispatch_id = task->gpu_trace_dispatch,
+        .task_id = task_slot_id(task),
+        .context_id = context_id,
+        .stream_id = stream_id,
+    };
+    gpu_trace_emit(gpu, GPGPU_TRACE_RUNTIME_SUBMIT,
+                   GPGPU_TRACE_WORK_NONE, &identity, 0,
+                   operation, 0, user_request, 0, user_tick);
+    return true;
+}
+
+void gpu_trace_syscall_begin(GpuDevice *gpu, u32 context_id,
+                             u32 stream_id, u32 operation,
+                             u64 user_request, u64 request_size)
+{
+    TaskControlBlock *task = task_current();
+    GpuTraceIdentity identity;
+
+    if (!task) {
+        return;
+    }
+    task->gpu_trace_active = false;
+    if (!gpu || !gpu_state.trace_enabled) {
+        return;
+    }
+    bool marker_matches = task->gpu_trace_pending &&
+        task->gpu_trace_device == gpu_state.ordinal &&
+        task->gpu_trace_context == context_id &&
+        task->gpu_trace_stream == stream_id &&
+        task->gpu_trace_operation == operation &&
+        task->gpu_trace_generation == gpu_state.generation &&
+        task->gpu_trace_request == user_request &&
+        task->gpu_trace_request_size == request_size;
+
+    task->gpu_trace_pending = false;
+    task->gpu_trace_device = gpu_state.ordinal;
+    task->gpu_trace_context = context_id;
+    task->gpu_trace_stream = stream_id;
+    task->gpu_trace_operation = operation;
+    if (!marker_matches) {
+        task->gpu_trace_dispatch = gpu_trace_alloc_dispatch(gpu);
+    }
+    task->gpu_trace_active = true;
+    identity = (GpuTraceIdentity) {
+        .dispatch_id = task->gpu_trace_dispatch,
+        .task_id = task_slot_id(task),
+        .context_id = context_id,
+        .stream_id = stream_id,
+    };
+    gpu_trace_emit(gpu, GPGPU_TRACE_KMD_RECEIVE,
+                   GPGPU_TRACE_WORK_NONE, &identity, 0,
+                   operation, 0, 0, 0, 0);
+}
+
+void gpu_trace_syscall_end(int status)
+{
+    TaskControlBlock *task = task_current();
+
+    if (task && task->gpu_trace_active) {
+        GpuDevice *gpu = gpu_device_get(task->gpu_trace_device);
+        GpuTraceIdentity identity = {
+            .dispatch_id = task->gpu_trace_dispatch,
+            .task_id = task_slot_id(task),
+            .context_id = task->gpu_trace_context,
+            .stream_id = task->gpu_trace_stream,
+        };
+
+        gpu_trace_emit(gpu, GPGPU_TRACE_API_RETURN,
+                       GPGPU_TRACE_WORK_NONE, &identity, 0,
+                       task->gpu_trace_operation, 0, 0, status, 0);
+        task->gpu_trace_active = false;
+    }
+}
+
+void gpu_trace_work_identity(GpuDevice *gpu, u32 context_id,
+                             u32 stream_id, u64 work_id, u32 node_index,
+                             GpuTraceIdentity *identity)
+{
+    TaskControlBlock *task = task_current();
+
+    memset(identity, 0, sizeof(*identity));
+    if (!gpu_state.trace_enabled) {
+        return;
+    }
+    identity->task_id = task_slot_id(task);
+    identity->context_id = context_id;
+    identity->stream_id = stream_id;
+    identity->work_id = work_id;
+    identity->node_index = node_index;
+    if (task && task->gpu_trace_active &&
+        task->gpu_trace_device == gpu_state.ordinal &&
+        task->gpu_trace_context == context_id &&
+        task->gpu_trace_stream == stream_id) {
+        identity->dispatch_id = task->gpu_trace_dispatch;
+    } else {
+        identity->dispatch_id = gpu_trace_alloc_dispatch(gpu);
+        gpu_trace_emit(gpu, GPGPU_TRACE_KMD_RECEIVE,
+                       GPGPU_TRACE_WORK_NONE, identity, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+void gpu_trace_stream_enqueue(GpuDevice *gpu,
+                              const GpuTraceIdentity *identity,
+                              const GPGPUCommand *command)
+{
+    if (!identity || !identity->dispatch_id || !command) {
+        return;
+    }
+    gpu_trace_emit(gpu, GPGPU_TRACE_STREAM_ENQUEUE,
+                   gpu_trace_work_kind(command), identity, 0,
+                   command->opcode, 0, 0, 0, 0);
+}
+
+static void gpu_trace_ring_binding(GpuDevice *gpu,
+                                   const GpuTraceIdentity *identity,
+                                   u64 seqno)
+{
+    if (!identity || !identity->dispatch_id || !seqno) {
+        return;
+    }
+    gpu_trace_emit(gpu, GPGPU_TRACE_RING_PUBLISH,
+                   GPGPU_TRACE_WORK_NONE, identity, seqno, 0,
+                   0, 1, 0, 0);
 }
 
 int gpu_vm_context_program(GpuDevice *gpu, u32 context_id, u64 root, u32 generation,
@@ -280,6 +545,8 @@ static int gpu_engine_recover(GpuDevice *gpu)
     gpu_state.last_error = GPGPU_ERR_ENGINE_HANG;
     gpu_state.irq_completed_seqno = 0;
     gpu_state.irq_error_latched = 0;
+    memset(gpu_state.trace_bindings, 0,
+           sizeof(gpu_state.trace_bindings));
     for (u32 index = 0; index < GPU_MAX_WAITERS; index++) {
         if (gpu_state.waiters[index].task) {
             gpu_state.waiters[index].task->wait_result = -4;
@@ -322,6 +589,7 @@ int gpu_init(GpuDevice *gpu, const PciDevice *pci)
     vram_base = pci->bar[2].addr;
     doorbell_base = pci->bar[4].addr;
     vram_size = pci->bar[2].size;
+    gpu_state.next_dispatch_id = 1;
 
     if (mmio_read32(control_base + GPGPU_REG_DEV_ID) !=
         GPGPU_DEV_ID_VALUE) {
@@ -336,6 +604,9 @@ int gpu_init(GpuDevice *gpu, const PciDevice *pci)
                  GPGPU_IRQ_ERROR | GPGPU_IRQ_MANAGED_FAULT);
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, 0xffffffffu);
     mmio_mb();
+    gpu_state.trace_enabled =
+        (mmio_read32(control_base + GPGPU_REG_TRACE_STATUS) &
+         GPGPU_TRACE_STATUS_ENABLED) != 0;
     return 0;
 }
 
@@ -373,7 +644,14 @@ int gpu_enable_async_ring(GpuDevice *gpu)
 void gpu_handle_irq(GpuDevice *gpu)
 {
     u32 status = mmio_read32(control_base + GPGPU_REG_IRQ_STATUS);
+    u64 completed = read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO);
     int wait_result = 1;
+
+    if (status) {
+        gpu_trace_emit(gpu, GPGPU_TRACE_IRQ_ENTRY,
+                       GPGPU_TRACE_WORK_NONE, NULL, completed,
+                       0, 0, completed, (int)status, 0);
+    }
 
     if (status & GPGPU_IRQ_MANAGED_FAULT) {
         u64 token = read_seqno(gpu, GPGPU_REG_MANAGED_FAULT_TOKEN_LO);
@@ -398,7 +676,6 @@ void gpu_handle_irq(GpuDevice *gpu)
     }
 
     if (status & GPGPU_IRQ_KERNEL_DONE) {
-        u64 completed = read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO);
         if (completed > gpu_state.irq_completed_seqno) {
             gpu_state.irq_completed_seqno = completed;
         }
@@ -430,8 +707,22 @@ void gpu_handle_irq(GpuDevice *gpu)
             waiter->task = NULL;
             task->wait_result = wait_result < 0 ? wait_result : 0;
             task_wake(task);
+            waiter->identity.task_id = task_slot_id(task);
+            gpu_trace_emit(gpu, GPGPU_TRACE_TASK_READY,
+                           GPGPU_TRACE_WORK_NONE, &waiter->identity,
+                           waiter->seqno, 0, 0,
+                           gpu_state.irq_completed_seqno,
+                           task->wait_result, 0);
         }
     }
+}
+
+bool gpu_irq_pending(GpuDevice *gpu)
+{
+    u32 enabled = mmio_read32(control_base + GPGPU_REG_IRQ_ENABLE);
+    u32 pending = mmio_read32(control_base + GPGPU_REG_IRQ_STATUS);
+
+    return (enabled & pending) != 0;
 }
 
 void gpu_handle_irq_ordinal(u32 ordinal)
@@ -596,7 +887,10 @@ static int validate_command(const GPGPUCommand *command)
 }
 
 static int gpu_submit_batch_locked(GpuDevice *gpu,
-                                   const GPGPUCommand *commands, u32 count,
+                                   const GPGPUCommand *commands,
+                                   const GpuTraceIdentity *identities,
+                                   const GpuTraceNodeList *nodes,
+                                   u32 count,
                                    GpuFence *fence)
 {
     u32 head;
@@ -625,9 +919,36 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
     }
     for (u32 index = 0; index < count; index++) {
         GPGPUCommand command = commands[index];
+        GpuTraceIdentity identity = identities
+                                  ? identities[index]
+                                  : (GpuTraceIdentity) { 0 };
+
+        if (!identity.dispatch_id && gpu_state.trace_enabled) {
+            identity.dispatch_id = gpu_trace_alloc_dispatch(gpu);
+            identity.task_id = task_slot_id(task_current());
+            identity.context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
+            gpu_trace_emit(gpu, GPGPU_TRACE_KMD_RECEIVE,
+                           gpu_trace_work_kind(&command), &identity, 0,
+                           command.opcode, 0, 0, 0, 0);
+        }
 
         command.flags |= GPGPU_CMD_FLAG_VM;
         command.seqno = next_seqno++;
+        gpu_trace_emit(gpu, GPGPU_TRACE_RING_PUBLISH,
+                       gpu_trace_work_kind(&command), &identity,
+                       command.seqno, command.opcode, 0, 0, 0, 0);
+        gpu_state.trace_bindings[command.seqno % GPU_RING_ENTRIES] =
+            (GpuTraceBinding) {
+                .seqno = command.seqno,
+                .generation = gpu_state.generation,
+                .identity = identity,
+            };
+        if (nodes && nodes[index].identities) {
+            for (u32 node = 0; node < nodes[index].count; node++) {
+                gpu_trace_ring_binding(gpu, &nodes[index].identities[node],
+                                       command.seqno);
+            }
+        }
         gpu_upload(gpu, ring_offset +
                    (ring_tail & (GPU_RING_ENTRIES - 1)) * GPGPU_CMD_SIZE,
                    &command, sizeof(command));
@@ -650,8 +971,27 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
 int gpu_submit_batch(GpuDevice *gpu, const GPGPUCommand *commands, u32 count,
                      GpuFence *fence)
 {
+    return gpu_submit_batch_traced(gpu, commands, NULL, count, fence);
+}
+
+int gpu_submit_batch_traced(GpuDevice *gpu,
+                            const GPGPUCommand *commands,
+                            const GpuTraceIdentity *identities, u32 count,
+                            GpuFence *fence)
+{
+    return gpu_submit_batch_nodes_traced(gpu, commands, identities, NULL,
+                                         count, fence);
+}
+
+int gpu_submit_batch_nodes_traced(GpuDevice *gpu,
+                                  const GPGPUCommand *commands,
+                                  const GpuTraceIdentity *identities,
+                                  const GpuTraceNodeList *nodes, u32 count,
+                                  GpuFence *fence)
+{
     reg_t flags = spin_lock_irqsave(&ring_submit_lock);
-    int status = gpu_submit_batch_locked(gpu, commands, count, fence);
+    int status = gpu_submit_batch_locked(gpu, commands, identities, nodes,
+                                         count, fence);
 
     spin_unlock_irqrestore(&ring_submit_lock, flags);
     return status;
@@ -659,6 +999,15 @@ int gpu_submit_batch(GpuDevice *gpu, const GPGPUCommand *commands, u32 count,
 
 int gpu_submit_indirect(GpuDevice *gpu, u64 ib_guest_pa, u32 command_count,
                         u32 context_id, GpuFence *fence)
+{
+    return gpu_submit_indirect_traced(gpu, ib_guest_pa, command_count,
+                                      context_id, NULL, fence);
+}
+
+int gpu_submit_indirect_traced(GpuDevice *gpu, u64 ib_guest_pa,
+                               u32 command_count, u32 context_id,
+                               const GpuTraceIdentity *identity,
+                               GpuFence *fence)
 {
     GPGPUCommand command;
 
@@ -673,7 +1022,7 @@ int gpu_submit_indirect(GpuDevice *gpu, u64 ib_guest_pa, u32 command_count,
     command.kernel_addr = ib_guest_pa;
     command.grid_dim[0] = command_count;
     command.flags = GPGPU_CMD_FLAG_VM | context_id;
-    return gpu_submit_batch(gpu, &command, 1, fence);
+    return gpu_submit_batch_traced(gpu, &command, identity, 1, fence);
 }
 
 int gpu_launch(GpuDevice *gpu, u64 kernel_offset, u64 args_offset,
@@ -872,10 +1221,19 @@ static int gpu_wait_seqno_impl(GpuDevice *gpu, u64 seqno, u64 timeout_ticks)
         }
     }
     if (slot) {
+        GpuTraceBinding *binding =
+            &gpu_state.trace_bindings[seqno % GPU_RING_ENTRIES];
+
         current->wait_result = 1;
         slot->task = current;
         slot->seqno = seqno;
         slot->deadline = r_mtime() + timeout_ticks;
+        memset(&slot->identity, 0, sizeof(slot->identity));
+        if (binding->seqno == seqno &&
+            binding->generation == gpu_state.generation) {
+            slot->identity = binding->identity;
+        }
+        slot->identity.task_id = task_slot_id(current);
         if (task_block_current()) {
             gpu_state.wait_block_calls++;
             result = current->wait_result;
@@ -1097,20 +1455,76 @@ void gpu_multidevice_reset_selftest(void)
     for (u32 ordinal = 0; ordinal < GPU_MAX_DEVICES; ordinal++) {
         before[ordinal] = gpu_reset_generation(&devices[ordinal]);
     }
-    if (gpu_engine_recover(&devices[1]) != 0 ||
-        gpu_reset_generation(&devices[0]) != before[0] ||
-        gpu_reset_generation(&devices[1]) != before[1] + 1 ||
-        gpu_reset_generation(&devices[2]) != before[2] ||
-        !(mmio_read32(gpu_pci_devices[0].bar[0].addr +
-                      GPGPU_REG_GLOBAL_CTRL) &
-          GPGPU_CTRL_ENABLE) ||
-        !(mmio_read32(gpu_pci_devices[2].bar[0].addr +
-                      GPGPU_REG_GLOBAL_CTRL) &
-          GPGPU_CTRL_ENABLE)) {
+    if (gpu_engine_recover(&devices[1]) != 0) {
         panic("GPU multi-device reset isolation failed");
     }
-    printk("GPU MULTI RESET PASS target=1 before=%d,%d,%d "
-           "after=%d,%d,%d survivors=0,2\n",
-           before[0], before[1], before[2], before[0], before[1] + 1,
-           before[2]);
+    for (u32 ordinal = 0; ordinal < GPU_MAX_DEVICES; ordinal++) {
+        u32 expected = before[ordinal] + (ordinal == 1U ? 1U : 0U);
+
+        if (gpu_reset_generation(&devices[ordinal]) != expected ||
+            !(mmio_read32(gpu_pci_devices[ordinal].bar[0].addr +
+                          GPGPU_REG_GLOBAL_CTRL) & GPGPU_CTRL_ENABLE)) {
+            panic("GPU multi-device reset isolation failed");
+        }
+    }
+    printk("GPU MULTI RESET PASS target=1 devices=%d survivors=5\n",
+           GPU_MAX_DEVICES);
+}
+
+void gpu_shared_irq_selftest(void)
+{
+    static u64 timestamps[GPU_MAX_DEVICES] __attribute__((aligned(8)));
+    const u32 pairs[2][2] = { { 0, 4 }, { 1, 5 } };
+
+    if (gpu_pci_device_count != GPU_MAX_DEVICES) {
+        return;
+    }
+    for (u32 pair = 0; pair < 2; pair++) {
+        GpuFence fences[2];
+        u64 before[2];
+        reg_t old_sstatus;
+        u64 spins;
+
+        if (gpu_pci_devices[pairs[pair][0]].plic_irq !=
+            gpu_pci_devices[pairs[pair][1]].plic_irq) {
+            panic("GPU shared IRQ route mismatch");
+        }
+        old_sstatus = r_sstatus();
+        w_sstatus(old_sstatus & ~SSTATUS_SIE);
+        for (u32 member = 0; member < 2; member++) {
+            u32 ordinal = pairs[pair][member];
+            GpuDevice *gpu = &devices[ordinal];
+            GPGPUCommand command = { 0 };
+
+            before[member] = gpu_state.irq_kernel_events;
+            command.version = GPGPU_CMD_VERSION;
+            command.opcode = GPGPU_CMD_EVENT_RECORD;
+            command.kernel_addr = (u64)&timestamps[ordinal];
+            command.flags = GPGPU_CMD_FLAG_VM;
+            if (gpu_submit_batch(gpu, &command, 1, &fences[member]) != 0) {
+                w_sstatus(old_sstatus);
+                panic("GPU shared IRQ submit failed");
+            }
+        }
+        for (spins = 0; spins < GPU_TIMEOUT_SPINS; spins++) {
+            if (gpu_irq_pending(&devices[pairs[pair][0]]) &&
+                gpu_irq_pending(&devices[pairs[pair][1]])) {
+                break;
+            }
+        }
+        w_sstatus(old_sstatus);
+        if (spins == GPU_TIMEOUT_SPINS) {
+            panic("GPU shared IRQ simultaneous pending failed");
+        }
+        for (u32 member = 0; member < 2; member++) {
+            u32 ordinal = pairs[pair][member];
+            GpuDevice *gpu = &devices[ordinal];
+
+            if (gpu_wait_fence(gpu, &fences[member], GPU_TIMEOUT_SPINS) != 0 ||
+                gpu_state.irq_kernel_events <= before[member]) {
+                panic("GPU shared IRQ fanout failed");
+            }
+        }
+    }
+    printk("GPU SHARED IRQ PASS pairs=0/4,1/5 lines=15,16 ack=all\n");
 }

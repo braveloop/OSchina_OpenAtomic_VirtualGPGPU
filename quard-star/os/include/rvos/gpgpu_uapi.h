@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          14U
+#define TGPU_UAPI_VERSION          15U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -87,6 +87,7 @@ typedef enum {
     TGPU_OP_DEVICE_SET_MEM_POOL,
     TGPU_OP_DEVICE_GET_MEM_POOL,
     TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL,
+    TGPU_OP_TRACE_BEGIN,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -106,6 +107,7 @@ typedef enum {
 #define TGPU_CAP_PRELOAD_IMPORT    (1U << 14)
 #define TGPU_CAP_MANAGED_MEMORY    (1U << 15)
 #define TGPU_CAP_MEMORY_POOLS      (1U << 16)
+#define TGPU_CAP_TRACE_MARKER      (1U << 17)
 #define TGPU_MANAGED_VA_START      0xc0000000ULL
 #define TGPU_MANAGED_VA_END        0xd0000000ULL
 #define TGPU_MANAGED_BLOCK_SIZE    (64U * 1024U)
@@ -452,6 +454,14 @@ typedef struct {
     TgpuGraphExecutable graph_exec;
 } TgpuGraphLaunchRequest;
 
+typedef struct {
+    u32 version;
+    u32 operation;
+    u64 request;
+    u64 request_size;
+    u64 user_tick;
+} TgpuTraceBeginRequest;
+
 /* Import one immutable resource that the virtual device preloaded into
  * VRAM.  The KMD selects the physical range from kind; user mode never gets
  * to choose a BAR2 offset.  The returned BO is mapped read-only into the
@@ -571,6 +581,8 @@ _Static_assert(sizeof(TgpuGraphExecRequest) == 16,
                "TgpuGraphExecRequest UAPI size changed");
 _Static_assert(sizeof(TgpuGraphLaunchRequest) == 16,
                "TgpuGraphLaunchRequest UAPI size changed");
+_Static_assert(sizeof(TgpuTraceBeginRequest) == 32,
+               "TgpuTraceBeginRequest UAPI size changed");
 _Static_assert(sizeof(TgpuPreloadImportRequest) == 40,
                "TgpuPreloadImportRequest UAPI size changed");
 _Static_assert(sizeof(TgpuVaRequest) == 40,

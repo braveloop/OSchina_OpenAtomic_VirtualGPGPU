@@ -1453,12 +1453,12 @@ static gpointer gpgpu_warp_worker_thread(gpointer opaque)
         gpgpu_vm_worker_enter(worker);
         for (;;) {
             int running = qatomic_fetch_inc(&scheduler->running_workers) + 1;
-            int64_t started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+            int64_t started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
             int result;
 
             scheduler_update_parallelism(scheduler, running);
             result = worker_run_scheduler(worker);
-            worker->busy_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
+            worker->busy_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started_ns;
             qatomic_fetch_dec(&scheduler->running_workers);
             if (result == GPGPU_EXEC_WAITING) {
                 g_mutex_lock(&scheduler->lock);
@@ -1639,7 +1639,7 @@ int gpgpu_core_start_kernel(GPGPUState *s)
         worker->dispatch_reset_generation = s->reset_generation;
     }
     scheduler->active = true;
-    scheduler->dispatch_started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+    scheduler->dispatch_started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     g_cond_broadcast(&scheduler->start_cond);
     g_mutex_unlock(&scheduler->lock);
     return GPGPU_EXEC_RUNNING;

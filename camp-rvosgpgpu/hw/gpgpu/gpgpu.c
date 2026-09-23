@@ -68,12 +68,12 @@ static int gpgpu_execute_current(GPGPUState *s, bool started)
         if (started) {
             return GPGPU_EXEC_FAILED;
         }
-        started_ns = qemu_clock_get_ns(QEMU_CLOCK_HOST);
+        started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         result = gpgpu_fast_exec_kernel(s);
         result = result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
         s->perf.commands++;
         s->perf.fast_commands++;
-        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) - started_ns;
+        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started_ns;
         return result;
     }
     result = started ? gpgpu_core_poll_kernel(s)
@@ -81,7 +81,7 @@ static int gpgpu_execute_current(GPGPUState *s, bool started)
     if (result == GPGPU_EXEC_DONE || result == GPGPU_EXEC_FAILED) {
         s->perf.commands++;
         s->perf.rv32_commands++;
-        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_HOST) -
+        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
                            s->warp_scheduler.dispatch_started_ns;
         s->warp_scheduler.dispatch_started_ns = 0;
     }
@@ -265,8 +265,12 @@ static bool gpgpu_publish_managed_fault(GPGPUState *s)
     fault->va = va;
     fault->access = access;
     fault->reset_generation = s->reset_generation;
-    fault->dispatch_id = s->continuation.outer.seqno;
+    fault->dispatch_id = s->continuation.trace_outer_valid
+                       ? s->continuation.trace_outer.dispatch_id : 0;
     fault->group = group;
+    gpgpu_trace_emit_command(s, GPGPU_TRACE_GPUVA_FAULT,
+                             &s->continuation.outer, 0,
+                             s->continuation.ib_cursor);
     s->irq_status |= GPGPU_IRQ_MANAGED_FAULT;
     gpgpu_update_intx(s);
     return true;
@@ -304,6 +308,13 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
             return false;
         }
         s->ring.last_seq = command.seqno;
+        *continuation = (GPGPURingContinuation) {
+            .active = true,
+            .indirect = indirect,
+            .outer = command,
+        };
+        continuation->trace_outer_valid = gpgpu_trace_snapshot_outer(
+            s, command.seqno, &continuation->trace_outer);
         if (s->fault_inject & GPGPU_FAULT_HANG_NEXT) {
             s->fault_inject &= ~GPGPU_FAULT_HANG_NEXT;
             s->global_status &= ~GPGPU_STATUS_READY;
@@ -311,11 +322,10 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
             s->ring.fault_seq = command.seqno;
             return false;
         }
-        *continuation = (GPGPURingContinuation) {
-            .active = true,
-            .indirect = indirect,
-            .outer = command,
-        };
+        if (!indirect) {
+            gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_BEGIN,
+                                     &command, 0, 0);
+        }
         if (indirect) {
             uint32_t context_id = command.flags & GPGPU_CMD_CONTEXT_MASK;
             MemTxResult tx_result = pci_dma_read(
@@ -356,10 +366,21 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
         while (continuation->ib_cursor < continuation->ib_count) {
             GPGPUCommand *embedded =
                 &s->ib_commands[continuation->ib_cursor];
+            GPGPUCommand traced = *embedded;
+
+            traced.seqno = continuation->outer.seqno;
+            if (!continuation->rv32_started) {
+                gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_BEGIN,
+                                         &traced, 0,
+                                         continuation->ib_cursor);
+            }
 
             result = gpgpu_execute_command(s, embedded, &used_dma,
                                            continuation->rv32_started);
             if (result == GPGPU_EXEC_DONE) {
+                gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_END,
+                                         &traced, 0,
+                                         continuation->ib_cursor);
                 continuation->rv32_started = false;
                 continuation->ib_cursor++;
                 continue;
@@ -389,6 +410,9 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     }
     s->ring.head++;
     if (result < 0) {
+        gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_END,
+                                 &continuation->outer, result,
+                                 continuation->ib_cursor);
         s->ring.fault_seq = command.seqno;
         s->managed_fault.valid = false;
         s->managed_fault.action_token = 0;
@@ -401,6 +425,12 @@ static bool gpgpu_ring_process_one(GPGPUState *s)
     }
 
     s->ring.completed_seq = command.seqno;
+    if (!indirect) {
+        gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_END,
+                                 &command, 0, 0);
+    }
+    gpgpu_trace_emit_command(s, GPGPU_TRACE_FENCE_PUBLISH,
+                             &command, 0, continuation->ib_cursor);
     if (!(command.flags & GPGPU_CMD_FLAG_NO_IRQ)) {
         s->irq_status |= GPGPU_IRQ_KERNEL_DONE;
         if (used_dma) {
@@ -689,6 +719,17 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->fault_inject;
         case GPGPU_REG_ASYNC_DELAY_ONCE:
             return s->async_delay_once_ns;
+        case GPGPU_REG_TRACE_GPA_LO:
+            return (uint32_t)s->trace.mailbox_gpa;
+        case GPGPU_REG_TRACE_GPA_HI:
+            return (uint32_t)(s->trace.mailbox_gpa >> 32);
+        case GPGPU_REG_TRACE_STATUS:
+            return (s->trace.enabled ? GPGPU_TRACE_STATUS_ENABLED : 0) |
+                   (s->trace.error ? GPGPU_TRACE_STATUS_ERROR : 0);
+        READ64(GPGPU_REG_TRACE_DROPPED_LO, GPGPU_REG_TRACE_DROPPED_HI,
+               s->trace.dropped);
+        READ64(GPGPU_REG_TRACE_ERRORS_LO, GPGPU_REG_TRACE_ERRORS_HI,
+               s->trace.errors);
         case GPGPU_REG_PERF_CTRL:
             return 0;
         READ64(GPGPU_REG_PERF_COMMANDS_LO, GPGPU_REG_PERF_COMMANDS_HI,
@@ -1058,6 +1099,9 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
                     break;
                 }
                 s->managed_fault.valid = false;
+                gpgpu_trace_emit_command(s, GPGPU_TRACE_GPUVA_RESUME,
+                                         &s->continuation.outer, 0,
+                                         s->continuation.ib_cursor);
                 s->managed_fault.action_token = 0;
                 s->irq_status &= ~GPGPU_IRQ_MANAGED_FAULT;
                 gpgpu_update_intx(s);
@@ -1065,6 +1109,9 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             } else if (val == GPGPU_MANAGED_ACTION_ABORT) {
                 gpgpu_core_cancel_kernel(s);
                 s->continuation.abort = true;
+                gpgpu_trace_emit_command(s, GPGPU_TRACE_GPUVA_ABORT,
+                                         &s->continuation.outer, -1,
+                                         s->continuation.ib_cursor);
                 s->managed_fault.valid = false;
                 s->managed_fault.action_token = 0;
                 s->irq_status &= ~GPGPU_IRQ_MANAGED_FAULT;
@@ -1081,6 +1128,15 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
         case GPGPU_REG_IRQ_ACK:
             s->irq_status &= ~(val & 0xffffffff);
             gpgpu_update_intx(s);
+            break;
+        case GPGPU_REG_TRACE_GPA_LO:
+            gpgpu_reg64_write_lo(&s->trace.mailbox_gpa, val);
+            break;
+        case GPGPU_REG_TRACE_GPA_HI:
+            gpgpu_reg64_write_hi(&s->trace.mailbox_gpa, val);
+            break;
+        case GPGPU_REG_TRACE_COMMIT:
+            gpgpu_trace_mailbox_commit(s, val);
             break;
         case GPGPU_REG_THREAD_ID_X:
             s->simt.thread_id[0] = val&0xffffffff;
@@ -1478,6 +1534,7 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
         return;
     }
 
+    gpgpu_trace_init(s);
     s->global_status = GPGPU_STATUS_READY;
 }
 
@@ -1485,6 +1542,7 @@ static void gpgpu_exit(PCIDevice *pdev)
 {
     GPGPUState *s = GPGPU(pdev);
 
+    gpgpu_trace_cleanup(s);
     gpgpu_core_pool_cleanup(s);
     timer_free(s->ring_timer);
     qemu_bh_delete(s->ring_bh);
@@ -1498,6 +1556,7 @@ static void gpgpu_reset(DeviceState *dev)
 {
     GPGPUState *s = GPGPU(dev);
 
+    gpgpu_trace_reset(s);
     gpgpu_core_pool_reset(s);
     gpgpu_fast_mapping_reset(s);
     s->fast_perf_select = 0;
