@@ -4,7 +4,7 @@ set -euo pipefail
 # One-way source synchronization. Git and commits exist only in LOCAL_ROOT;
 # the remote tree is deliberately metadata-free and is only for build/run work.
 LOCAL_ROOT=/home/brave/QemuCamp_RV64OS_GPGPU
-REMOTE_HOST=rdpuser@192.168.1.5
+REMOTE_HOST=gpgpu-server
 REMOTE_ROOT=/home/rdpuser/QemuCamp_RV64OS_GPGPU
 REMOTE_STATE=/home/rdpuser/.local/state/rvosgpgpu
 REMOTE_LOCK="$REMOTE_STATE/operation.lock"
