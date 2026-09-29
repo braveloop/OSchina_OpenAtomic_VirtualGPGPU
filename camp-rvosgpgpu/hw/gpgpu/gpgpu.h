@@ -223,6 +223,7 @@ typedef struct GPGPUKernelParams {
 #define GPGPU_TLB_ENTRIES 16U
 #define GPGPU_WARP_POOL_SIZE GPGPU_WARP_WORKERS_MAX
 #define GPGPU_FAST_MAPPING_ENTRIES 1024U
+#define GPGPU_FAST_ASYNC_RANGES 32U
 
 typedef struct GPGPUVMContext {
     uint64_t root;
@@ -260,6 +261,30 @@ typedef struct GPGPUFastMapping {
     uint8_t *host_pointer;
     uint64_t age;
 } GPGPUFastMapping;
+
+typedef struct GPGPUFastRange {
+    uint64_t offset;
+    uint64_t length;
+} GPGPUFastRange;
+
+typedef struct GPGPUFastAsync {
+    GMutex lock;
+    GCond work_cond;
+    GCond idle_cond;
+    GThread *thread;
+    GPGPUState *device;
+    GPGPUState *shadow;
+    bool initialized;
+    bool stopping;
+    bool pending;
+    bool running;
+    bool done;
+    uint32_t reset_generation;
+    int result;
+    int64_t started_ns;
+    GPGPUFastRange ranges[GPGPU_FAST_ASYNC_RANGES];
+    uint32_t range_count;
+} GPGPUFastAsync;
 
 /*
  * ============================================================================
@@ -444,6 +469,14 @@ typedef struct GPGPURingContinuation {
     GPGPUTraceRecord trace_outer;
 } GPGPURingContinuation;
 
+typedef struct GPGPUCopyContinuation {
+    bool active;
+    uint32_t reset_generation;
+    uint32_t row;
+    uint32_t row_offset;
+    GPGPUCommand command;
+} GPGPUCopyContinuation;
+
 /*
  * ============================================================================
  * SIMT 执行上下文 (CTRL 设备核心)
@@ -517,6 +550,9 @@ struct GPGPUState {
     uint32_t fast_perf_select;
     uint32_t fast_active_op;
     uint64_t fast_pending_vm_check_ns;
+    bool fast_prepare_active;
+    bool fast_worker_only;
+    GPGPUFastAsync fast_async;
 
     /*-- 全局控制寄存器状态 --*/
     uint32_t global_ctrl;           /* GLOBAL_CTRL 寄存器值 */
@@ -539,12 +575,16 @@ struct GPGPUState {
 
     /*-- RVOS command ring (VRAM descriptors + BAR4 doorbell) --*/
     GPGPURingState ring;
+    GPGPURingState copy_ring;
+    GPGPUCopyContinuation copy_continuation;
+    uint8_t *copy_buffer;
     GPGPUCommand ib_commands[GPGPU_IB_MAX_COMMANDS];
     GPGPURingContinuation continuation;
     GPGPUManagedFault managed_fault;
     uint64_t next_fault_token;
     QEMUTimer *ring_timer;
     QEMUBH *ring_bh;
+    QEMUBH *copy_ring_bh;
     uint32_t reset_generation;
     uint32_t fault_inject;
     uint32_t async_delay_once_ns;
@@ -574,6 +614,11 @@ struct GPGPUState {
 };
 
 int gpgpu_fast_exec_kernel(GPGPUState *s);
+int gpgpu_fast_start_kernel(GPGPUState *s);
+int gpgpu_fast_poll_kernel(GPGPUState *s);
+void gpgpu_fast_async_reset(GPGPUState *s);
+bool gpgpu_fast_copy_conflict(GPGPUState *s, uint64_t offset,
+                              uint64_t length);
 bool gpgpu_fast_init(GPGPUState *s);
 void gpgpu_fast_cleanup(GPGPUState *s);
 void gpgpu_fast_mapping_reset(GPGPUState *s);

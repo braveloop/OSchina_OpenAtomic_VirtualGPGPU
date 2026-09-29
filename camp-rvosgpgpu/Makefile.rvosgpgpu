@@ -152,7 +152,7 @@ test-gpgpu: build
 	for t in $(GPGPU_SUBTESTS); do \
 	    if $(BUILD_DIR)/tests/qtest/qos-test \
 	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/$$t \
-	        --tap -k 2>/dev/null | grep -q "^ok "; then \
+	        --tap -k 2>/dev/null | grep "^ok " >/dev/null; then \
 	        passed=$$((passed + 1)); \
 	    fi; \
 	done; \
@@ -168,7 +168,7 @@ test-gpgpu-kmd: build
 	    total=$$((total + 1)); \
 	    if $(BUILD_DIR)/tests/qtest/qos-test \
 	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/$$t \
-	        --tap -k 2>/dev/null | grep -q "^ok "; then \
+	        --tap -k 2>/dev/null | grep "^ok " >/dev/null; then \
 	        passed=$$((passed + 1)); \
 	    fi; \
 	done; \
@@ -183,7 +183,7 @@ test-gpgpu-simt: build
 	    total=$$((total + 1)); \
 	    if $(BUILD_DIR)/tests/qtest/qos-test \
 	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/simt-scheduler-$$t \
-	        --tap -k 2>/dev/null | grep -q "^ok "; then \
+	        --tap -k 2>/dev/null | grep "^ok " >/dev/null; then \
 	        passed=$$((passed + 1)); \
 	    else \
 	        echo "FAILED: simt-scheduler-$$t"; \
@@ -213,7 +213,7 @@ test-gpgpu-managed: build
 	    total=$$((total + 1)); \
 	    if $(BUILD_DIR)/tests/qtest/qos-test \
 	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/$$t \
-	        --tap -k 2>/dev/null | grep -q "^ok "; then \
+	        --tap -k 2>/dev/null | grep "^ok " >/dev/null; then \
 	        passed=$$((passed + 1)); \
 	    fi; \
 	done; \

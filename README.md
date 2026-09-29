@@ -13,7 +13,7 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![Platform: RISC-V RV64](https://img.shields.io/badge/Platform-RISC--V%20RV64-orange.svg)](https://riscv.org/)
 [![Device: QEMU 10.2.50](https://img.shields.io/badge/Device-QEMU%2010.2.50-ffcc00.svg)](https://www.qemu.org/)
-[![ABI: UAPI 15 / Wire 12](https://img.shields.io/badge/ABI-UAPI%2015%20%7C%20Wire%2012-6f42c1.svg)](#接口与版本)
+[![ABI: UAPI 16 / Wire 13](https://img.shields.io/badge/ABI-UAPI%2016%20%7C%20Wire%2013-6f42c1.svg)](#接口与版本)
 
 </div>
 
@@ -42,7 +42,7 @@ RVOS 用户程序
   → fence → INTx → PLIC → RVOS 唤醒等待任务
 ```
 
-一次普通提交先由 Runtime/UMD 检查参数并进入 `sys_gpu`，KMD 随后解析对象句柄、访问权限和所属 context。KMD 把固定 64 字节的 wire command 放入单一物理 command ring，更新 tail 后通过 BAR4 doorbell 通知设备；图中箭头表示控制权和状态的转移，不表示每一段都使用 DMA。设备完成工作后写入 fence 状态并触发 INTx，PLIC 把中断交给 RVOS，KMD 更新完成序号并唤醒等待任务。
+一次普通提交先由 Runtime/UMD 检查参数并进入 `sys_gpu`，KMD 随后解析对象句柄、访问权限和所属 context。KMD 把固定 64 字节的 wire command 放入独立的 Compute 或 Copy ring，更新相应 tail 后通过 BAR4 doorbell 通知设备；图中箭头表示控制权和状态的转移，不表示每一段都使用 DMA。两条 ring 使用独立 seqno/fence 时间线，Stream 和 Event 依赖仍由 KMD 以连续 ticket 完成顺序约束。设备完成工作后触发 INTx，PLIC 把中断交给 RVOS，KMD 更新对应引擎的完成序号并唤醒等待任务。
 
 Graph 面向需要重复执行的有向无环任务图。实例化阶段会校验节点和依赖关系，并把可驻留的命令分块保存为 GraphExec/IB；启动阶段向 ring 提交 INDIRECT 描述符，而不是逐节点重新构造完整调用链。一个 IB 内的命令共享外层提交的故障与完成域，嵌套 INDIRECT 不被接受。
 
@@ -80,9 +80,9 @@ CPU 再次访问该块时会进入回迁处理。驱动等待有效的 GPU 租�
 
 RVOS 用户态包含 Qwen2-0.5B 的 FP32 推理应用，模型配置为 24 层。权重文件由 QEMU 预加载到每个设备的 VRAM 范围，再以只读 imported BO 暴露给相应 context；正余弦表也使用独立的预加载资源。应用仍通过 `tgpu` Runtime 创建工作区、Stream 和 Graph，而不是直接读取宿主文件或调用 Linux GPU 接口。
 
-每个 token 的解码图包含 221 个逻辑节点，其中每层有 9 个计算节点。实例化后，这些节点按每块最多 64 条命令拆成 4 块常驻 IB；重复解码复用 GraphExec，减少每个 token 的图遍历与命令构造。该组织方式验证的是 RVOS 用户态、KMD 和 QEMU 设备之间的完整执行链，并不表示 6 个设备会联合推理一个 token。
+每个 token 的解码包含 219 个纯计算 Graph 节点，其中每层有 9 个计算节点；输入 H2D 与输出 D2H 是同一 Stream 上 Graph 前后的两个 Copy 工作。纯计算图按每块最多 64 条命令拆成 4 块常驻 IB，重复解码复用 GraphExec；Stream ticket 保证前置 Copy 完成后才发布 Compute，并在 Compute 完成后发布回读。该组织方式验证的是 RVOS 用户态、KMD 和 QEMU 设备之间的完整执行链，并不表示 6 个设备会联合推理一个 token。
 
-运行脚本包含固定 token 回归、无 oracle 的 challenge 生成、Graph 统计以及 KMD/UMD、多设备、GPUVA 和 VM_BIND 检查。脚本只有在全部检查满足后才打印 `RVOSGPGPU_RUN_PASS`，构建脚本通过后则打印 `RVOSGPGPU_BUILD_PASS`。这些是脚本定义的成功标记；本次 README 改写没有执行构建或运行，不能据此声称当前工作区已经通过动态测试。
+运行脚本包含固定 token 回归、无 oracle 的 challenge 生成、Graph 统计以及 KMD/UMD、多设备、GPUVA 和 VM_BIND 检查。脚本只有在全部检查满足后才打印 `RVOSGPGPU_RUN_PASS`，构建脚本通过后则打印 `RVOSGPGPU_BUILD_PASS`。本轮唯一服务器门禁已通过：build 日志为`build-20260928T183049Z.118328.log`，Trace-on run 日志为`run-20260928T183719Z.120505.log`，并输出`RVOSGPGPU_RUN_PASS devices=6`。
 
 ## 构建与运行
 
@@ -112,11 +112,11 @@ RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
 
 ### 接口与版本
 
-用户态 UAPI 当前版本为 15，覆盖 Runtime/UMD 到 KMD 的请求结构、对象句柄和错误返回。设备 wire ABI 当前版本为 12，覆盖 KMD 与 QEMU 设备共享的寄存器、命令描述符和页表格式。两者属于不同边界，版本号不应互换，也不能由此推断 CUDA、ROCm 或其他厂商 ABI 兼容性。
+用户态 UAPI 当前版本为 16，覆盖 Runtime/UMD 到 KMD 的请求结构、对象句柄和错误返回。设备 wire ABI 当前版本为 13，覆盖 KMD 与 QEMU 设备共享的寄存器、命令描述符和页表格式。两者属于不同边界，版本号不应互换，也不能由此推断 CUDA、ROCm 或其他厂商 ABI 兼容性。
 
 | 接口组 | 当前范围 |
 |---|---|
-| 设备与 context | `tgpuGetDevice*`、`tgpuSetDevice`、惰性 context、设备同步与定向 reset |
+| 设备与 context | Runtime 隐式 primary；Driver 的 Create/Destroy、Get/Set/Push/Pop current 与 Primary Retain/Release/Reset |
 | 内存与映射 | BO 分配/释放、32 位 GPUVA、只读预加载导入、Host pin、单设备 Managed |
 | 数据传输 | H2D、D2H、2D 异步复制；H2H 由 CPU 同步完成；D2D 返回不支持 |
 | Stream、Event、内存池 | Stream 队内有序、Event 记录/等待、按 Stream 排序的异步分配与释放 |
@@ -125,11 +125,32 @@ RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
 
 这张表描述当前 `tgpu` 外观和可观察语义，而不是 API 兼容声明。句柄、context、generation、GPUVA 权限和对象生命周期都会在相应边界校验，错误不会被静默转换为成功。具体结构与枚举以 `gpgpu_uapi.h` 和共享 wire ABI 头文件为准。
 
+Runtime 调用不要求应用传入 context。`tgpuSetDevice` 选择该设备的隐式 primary context，后续普通 Runtime API 自动使用它：
+
+```c
+tgpuSetDevice(0);
+tgpuMalloc(&device_ptr, bytes);
+tgpuStreamCreate(&stream);
+tgpuEventCreate(&event);
+/* tgpuLaunchKernel(..., stream); */
+```
+
+Driver 风格接口由应用显式管理 current context。Create 会把新 regular context 压到当前 Task 的栈顶；GetCurrent 仅查询；Set、Push 和 Pop 改变当前栈；Primary Retain 返回同一 Task/设备的稳定句柄但不自动设为 current。若已经存在 Driver current context，普通 Runtime API 会隐式采用它：
+
+```c
+tgpuContextCreateOnDevice(&context, 0); /* create + push current */
+tgpuMalloc(&device_ptr, bytes);         /* Runtime adopts current */
+tgpuContextPopCurrent(&context);
+tgpuContextDestroy(context);
+```
+
+这里的 host-thread current stack 由 RVOS `Task` 承载，因为当前用户进程模型没有进程内多线程共享；项目不提供 CUDA 二进制 ABI，也不承诺 CUDA VMM、green context、MPS 等扩展语义。
+
 ## 源码导航
 
 | 路径 | 阅读重点 |
 |---|---|
-| `shared/gpgpu_abi.h` | wire ABI 12、寄存器、命令、32 位 GPU 页表和 IB 上限 |
+| `shared/gpgpu_abi.h` | wire ABI 13、双引擎寄存器、命令、32 位 GPU 页表和 IB 上限 |
 | `camp-rvosgpgpu/hw/gpgpu/` | QEMU PCI 设备、GPUVM、command ring、SIMT、Host Fast、fault 与 Trace |
 | `quard-star/os/src/gpgpu_runtime.c` | RVOS KMD 的设备初始化、提交、fence、IRQ 与 reset 路径 |
 | `quard-star/os/src/gpgpu_umd.c` | UAPI 对象、BO/GPUVA、Stream/Event/Graph 与 Managed 管理 |
@@ -144,7 +165,7 @@ RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
 
 本项目的设备是 QEMU 软件模型，使用自定义 RV32 指令执行、GPU 页表、UAPI 和 wire command。它不兼容 CUDA ABI、PTX、SASS、ROCm/HSA 或真实厂商固件，也不声称复现物理 GPU 的吞吐、缓存层次和调度器。Host Fast 的宿主并行执行只能用于解释当前软件后端，不能外推为硬件加速结果。
 
-所有 Stream 工作最终进入一条物理 command ring。当前没有独立 copy/compute engine，没有 copy 与 compute 重叠保证，也没有跨 context 抢占或时间片保证。性能计数与 Trace 用于分析当前软件模型；仓库不承诺固定 tokens/s、加速倍数或稳定吞吐，README 也不记录缺少复现实验上下文的性能数字。
+Stream 工作按命令类型进入独立的 Compute 和 Copy ring；两者有独立 fence 身份与完成时间线，显式 Event/Stream 依赖会在前序完成后才发布后继。当前仍没有跨 context 抢占或时间片保证。性能计数与 Trace 用于分析当前软件模型；仓库不承诺固定 tokens/s、加速倍数或稳定吞吐，README 也不记录缺少复现实验上下文的性能数字。
 
 设备复制范围是 H2D、D2H 和 2D，H2H 由 CPU 同步执行。D2D、P2P、NCCL、RDMA、跨设备 Managed 和六设备联合推理均不在当前能力范围内。多设备隔离、共享中断分发和定向 reset 是回归场景，不应描述为 vGPU、SR-IOV 或生产级多租户虚拟化。
 
@@ -152,7 +173,7 @@ RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
 
 项目从主流公开实现中借鉴地址空间、资源生命周期、提交、同步、故障和 reset 的设计语言，但保留自己的 RVOS KMD、wire ABI、软件 warp 与 QEMU 设备模型。不同厂商、代际和 API 层的机制不能直接等同，下面链接用于核对概念边界而非声明兼容。实现细节仍应以本仓库源码和测试门禁为准。
 
-- NVIDIA：[CUDA Documentation](https://docs.nvidia.com/cuda/) · [Open GPU Kernel Modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
+- NVIDIA：[CUDA Driver Context Management](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__CTX.html) · [Primary Context Management](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__PRIMARY__CTX.html) · [Runtime/Driver Interactions](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__DRIVER.html) · [Open GPU Kernel Modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
 - AMD：[Linux AMDGPU Driver](https://docs.kernel.org/gpu/amdgpu/) · [ROCm HIP](https://rocm.docs.amd.com/projects/HIP/en/latest/)
 - Intel：[Linux Xe KMD](https://docs.kernel.org/gpu/xe/) · [Mesa ANV](https://docs.mesa3d.org/drivers/anv.html) · [Level Zero](https://github.com/oneapi-src/level-zero-spec) · [Compute Runtime](https://github.com/intel/compute-runtime)
 - Linux：[DMA API](https://docs.kernel.org/core-api/dma-api.html) · [HMM](https://docs.kernel.org/mm/hmm.html) · [Driver API](https://docs.kernel.org/driver-api/index.html)

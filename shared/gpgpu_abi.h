@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           12U
+#define GPGPU_ABI_VERSION           13U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -68,6 +68,16 @@
 #define GPGPU_REG_RESET_GENERATION  0x0528
 #define GPGPU_REG_FAULT_INJECT      0x052c
 #define GPGPU_REG_ASYNC_DELAY_ONCE  0x0530
+#define GPGPU_REG_COPY_RING_BASE_LO      0x0540
+#define GPGPU_REG_COPY_RING_BASE_HI      0x0544
+#define GPGPU_REG_COPY_RING_SIZE         0x0548
+#define GPGPU_REG_COPY_RING_HEAD         0x054c
+#define GPGPU_REG_COPY_RING_TAIL         0x0550
+#define GPGPU_REG_COPY_COMPLETED_SEQ_LO  0x0554
+#define GPGPU_REG_COPY_COMPLETED_SEQ_HI  0x0558
+#define GPGPU_REG_COPY_FAULT_SEQ_LO      0x055c
+#define GPGPU_REG_COPY_FAULT_SEQ_HI      0x0560
+#define GPGPU_REG_COPY_RING_CTRL         0x0564
 
 /* Monotonic observability counters.  Engine reset preserves them; software
  * clears the complete bank explicitly through PERF_CTRL. */
@@ -216,6 +226,10 @@
 #define GPGPU_REG_THREAD_MASK       0x2004
 
 #define GPGPU_DOORBELL_SUBMIT       0x0000
+#define GPGPU_DOORBELL_COPY_SUBMIT  0x0004
+#define GPGPU_ENGINE_COMPUTE        0U
+#define GPGPU_ENGINE_COPY           1U
+#define GPGPU_ENGINE_COUNT          2U
 
 #define GPGPU_CTRL_ENABLE           (1U << 0)
 #define GPGPU_CTRL_RESET            (1U << 1)

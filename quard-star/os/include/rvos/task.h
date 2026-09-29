@@ -2,6 +2,7 @@
 #define RVOS_TASK_H__
 
 #include <rvos/os.h>
+#include <rvos/gpgpu_uapi.h>
 typedef enum TaskState
 {
 	UnInit, // 未初始化
@@ -34,6 +35,8 @@ typedef struct TaskControlBlock
     u64 gpu_trace_request;
     u64 gpu_trace_request_size;
     u64 gpu_trace_user_tick;
+    u32 gpu_context_stack[TGPU_CONTEXT_STACK_DEPTH];
+    u32 gpu_context_stack_depth;
 }TaskControlBlock;
 
 /* 映射用户程序内核栈 */

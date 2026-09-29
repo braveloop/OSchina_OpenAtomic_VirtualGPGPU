@@ -22,8 +22,8 @@ Context/GPUVA、Stream 与 GraphExec；先以四层均分验证正确性，再�
 
 | 阶段 | 状态 | 核心交付 | 阶段出口 |
 |---:|---|---|---|
-| 1 | 已完成 | Runtime→KMD→QEMU→Fence/IRQ 统一 Trace | lossless，且明确当前 `engine_id=0` |
-| 2 | 待实现 | 每卡 Copy/Compute 引擎与完整完成语义 | 无依赖工作重叠，依赖与回收不误退休 |
+| 1 | 已完成 | Runtime→KMD→QEMU→Fence/IRQ 统一 Trace | lossless；阶段 2 已把单一 `engine_id=0` 扩展为按引擎配对 |
+| 2 | 已完成 | 每卡 Copy/Compute 引擎与完整完成语义 | 无依赖工作重叠，依赖与回收不误退休 |
 | 3 | 待实现 | D2D、transport 抽象与 host-staged 通信 | 30 个有向卡对和失败矩阵通过 |
 | 4 | 待实现 | 六卡 Qwen 四层分片 | 单请求逐层、token、EOS 与单卡一致 |
 | 5 | 待实现 | request slot 与多请求六阶段流水 | 1/2/4/6 并发重叠且状态隔离 |
@@ -40,16 +40,26 @@ Context/GPUVA、Stream 与 GraphExec；先以四层均分验证正确性，再�
 并能按 device、context、stream、seqno 和 reset generation 配对区间。后续增加 engine、request、
 microbatch、stage 与通信字段时必须保持旧记录可解释；任何 `dropped/errors/incomplete` 非零的运行只作诊断。
 
-### 阶段 2：Copy/Compute 双引擎（待实现）
+### 阶段 2：Copy/Compute 双引擎（已完成）
 
-每卡拆为 Copy queue 与 Compute queue，并复用 Stream priority、`enqueue_order` 和 ticket。engine-local
-timeline 只表示具体引擎完成，Stream logical ticket 通过完成位图从队头连续退休；高 ticket 可以先完成，
-但不能越过低 ticket 唤醒 Event、wait 或资源回收。Fence 身份至少包含
-`device/context/engine/generation/seqno`，跨 Stream/Engine wait 转成显式依赖。
+每卡已拆为一条 Copy queue 与一条 Compute queue，并复用 Stream priority、`enqueue_order` 和 ticket。
+engine-local timeline 只表示具体引擎完成；每个work保存engine-aware Fence，Stream logical ticket 只从队头逐work查询并连续退休。高 ticket
+可以先完成，但不能越过低 ticket 唤醒 Event、wait 或资源回收。Fence 身份包含
+`device/context/engine/generation/seqno`，跨 Stream/Engine wait 转成显式完成依赖。混合 Graph 按连续
+engine 段提交并聚合完成，纯 Compute Qwen Graph 仍使用常驻 IB。
 
-在途工作持有 BO、mapping、pinned region、GraphExec、Event 与 staging 引用。Reset 先递增 generation
-并终结旧工作，宿主完成前再次核对 generation，禁止旧 VRAM/host 写回、Fence 或 IRQ 污染新世代。
-首版一条 Copy 加一条 Compute 只证明两路重叠，不能声称 H2D、Kernel、D2H 三路并行。
+在途工作持有 BO、mapping、pinned region、GraphExec、Event 与 staging 引用。Reset 在清理 VRAM 与映射前
+等待异步 HostFast worker，并以 generation 屏障禁止旧 VRAM/host 写回、Fence 或 IRQ 污染新世代。
+Copy 以 64 KiB 分块异步推进；Qwen 实际使用的 HostFast 算子通过 prepare/execute/commit 边界在专用 worker
+运行，动态 GPUVA 与物理范围在启动前解析，冲突 Copy 分块等待，非 Qwen Fast 路径仍保持同步。
+
+2026-09-29 的服务器门禁通过 Device 17/17、KMD 11/11、Managed 11/11、SIMT 21/21，并覆盖
+`0x100000005` 高 seqno、Copy/HostFast Reset 无晚写及六卡隔离。最终 Trace-on 运行得到
+`records=69436 errors=0 incomplete=0 dropped=0`；RV32+Copy 重叠 `47427861 ns`，HostFast+Copy 重叠
+`11706 ns`，Context、Runtime facade、六卡和 Qwen 固定 8 token 同时通过。证据为
+`build-20260928T183049Z.118328.log`、`run-20260928T183719Z.120505.log` 与
+`logs/gpgpu-trace.28KHfu/gpgpu-trace.json`。首版仍只有一条 Copy 加一条 Compute，只证明两路重叠，
+不声称 H2D、Kernel、D2H 三路并行。
 
 ### 阶段 3：D2D、transport抽象与host-staged通信（待实现）
 

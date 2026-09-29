@@ -28,9 +28,11 @@ def record(stage: int, host_ns: int, **changes: int) -> dict:
 def append_dispatch(rows: list[dict], *, base: int, dispatch: int,
                     work: int, seqno: int, generation: int = 1,
                     task: int = 3, node: int = 0, opcode: int = 1,
-                    runtime: bool = True) -> None:
+                    runtime: bool = True, engine_id: int = 0,
+                    work_kind: int = 2, polled: bool = False) -> None:
     common = {"dispatch_id": dispatch, "reset_generation": generation,
-              "task_id": task}
+              "task_id": task, "engine_id": engine_id,
+              "work_kind": work_kind}
     if runtime:
         rows.append(record(1, base, **common))
     rows.append(record(2, base + 1_000, **common))
@@ -43,10 +45,13 @@ def append_dispatch(rows: list[dict], *, base: int, dispatch: int,
     rows.append(record(5, base + 4_000, **engine))
     rows.append(record(6, base + 5_000, **engine))
     rows.append(record(7, base + 6_000, **engine))
-    rows.append(record(8, base + 7_000, dispatch_id=0, seqno=seqno,
+    rows.append(record(17 if polled else 8, base + 7_000,
+                       dispatch_id=0, seqno=seqno,
                        reset_generation=generation, task_id=0,
-                       context_id=0, stream_id=0, work_id=0))
-    rows.append(record(9, base + 8_000, **engine))
+                       context_id=0, stream_id=0, work_id=0,
+                       engine_id=engine_id, work_kind=work_kind))
+    if not polled:
+        rows.append(record(9, base + 8_000, **engine))
 
 
 def append_graph(rows: list[dict], *, base: int, dispatch: int,
@@ -97,6 +102,20 @@ with tempfile.TemporaryDirectory() as directory:
     rows: list[dict] = []
 
     append_dispatch(rows, base=1_000, dispatch=7, work=9, seqno=4)
+    # Independent engines may legally use the same seqno. Their engine key
+    # must keep the intervals separate and preserve the real overlap.
+    append_dispatch(rows, base=1_500, dispatch=8, work=19, seqno=4,
+                    opcode=2, engine_id=1, work_kind=1, polled=True)
+    for row in rows:
+        if row.get("dispatch_id") == 8 and row["stage"] == 6:
+            row["host_ns"] = 12_000
+        elif row.get("dispatch_id") == 8 and row["stage"] == 7:
+            row["host_ns"] = 12_500
+        elif (row.get("dispatch_id") == 0 and row["stage"] == 17 and
+              row.get("engine_id") == 1):
+            row["host_ns"] = 13_000
+    append_dispatch(rows, base=6_500, dispatch=9, work=29, seqno=5,
+                    opcode=1, engine_id=0, work_kind=3)
     append_graph(rows, base=20_000, dispatch=20, seqno=30,
                  generation=1, resident=False)
     append_graph(rows, base=40_000, dispatch=21, seqno=31,
@@ -125,10 +144,16 @@ with tempfile.TemporaryDirectory() as directory:
                       encoding="utf-8")
 
     run_export(source, output, "--expect-devices", "1",
-               "--require-lossless", "--require-complete")
+               "--require-lossless", "--require-complete",
+               "--require-rv32-copy-overlap",
+               "--require-host-fast-copy-overlap")
     result = json.loads(output.read_text(encoding="utf-8"))
     capture = result["metadata"]["gpgpu_capture"]
     assert capture["incomplete"] == []
+    assert capture["rv32_copy_overlap_count"] == 1
+    assert capture["rv32_copy_overlap_max_ns"] == 500
+    assert capture["host_fast_copy_overlap_count"] == 1
+    assert capture["host_fast_copy_overlap_max_ns"] == 1_000
     complete = [event for event in result["traceEvents"]
                 if event["ph"] == "X"]
     assert any(event["name"] == "Runtime to KMD" and event["dur"] == 1.0

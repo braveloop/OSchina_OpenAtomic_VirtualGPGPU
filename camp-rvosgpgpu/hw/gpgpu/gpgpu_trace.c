@@ -27,20 +27,22 @@ static uint16_t gpgpu_trace_work_kind(const GPGPUCommand *command)
     return GPGPU_TRACE_WORK_COMPUTE_RV32;
 }
 
-static uint32_t gpgpu_trace_binding_index(uint64_t seqno,
+static uint32_t gpgpu_trace_binding_index(uint32_t engine, uint64_t seqno,
                                           uint32_t node_index)
 {
-    return (seqno % GPGPU_TRACE_SIDEBAND_STRIDE) *
+    return engine * (GPGPU_TRACE_SIDEBAND_ENTRIES / 2U) +
+           (seqno % (GPGPU_TRACE_SIDEBAND_STRIDE / 2U)) *
            GPGPU_TRACE_SIDEBAND_STRIDE +
            node_index % GPGPU_TRACE_SIDEBAND_STRIDE;
 }
 
 static GPGPUTraceRecord *gpgpu_trace_binding(GPGPUState *s,
+                                              uint32_t engine,
                                               uint64_t seqno,
                                               uint32_t node_index)
 {
     GPGPUTraceRecord *record = &s->trace.sideband[
-        gpgpu_trace_binding_index(seqno, node_index)];
+        gpgpu_trace_binding_index(engine, seqno, node_index)];
 
     return record->seqno == seqno &&
            record->reset_generation == s->reset_generation &&
@@ -59,16 +61,18 @@ static void gpgpu_trace_append(GPGPUState *s, GPGPUTraceRecord *record)
     record->version = GPGPU_TRACE_VERSION;
     record->size = sizeof(*record);
     record->device_id = trace->device_id;
-    record->engine_id = 0;
     record->host_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     record->virtual_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (record->stage == GPGPU_TRACE_RING_PUBLISH && record->seqno) {
         if (record->payload) {
             trace->sideband[gpgpu_trace_binding_index(
-                record->seqno, record->node_index)] = *record;
+                record->engine_id, record->seqno,
+                record->node_index)] = *record;
         } else {
-            trace->outer[record->seqno % GPGPU_TRACE_SIDEBAND_ENTRIES] =
-                *record;
+            trace->outer[record->engine_id *
+                         (GPGPU_TRACE_SIDEBAND_ENTRIES / 2U) +
+                         record->seqno %
+                         (GPGPU_TRACE_SIDEBAND_ENTRIES / 2U)] = *record;
         }
     }
     if (trace->count == trace->capacity) {
@@ -109,7 +113,7 @@ static void gpgpu_trace_flush(GPGPUState *s)
                 "{\"version\":%u,\"stage\":%u,\"work_kind\":%u,"
                 "\"status\":%d,\"device_id\":%u,\"context_id\":%u,"
                 "\"stream_id\":%u,\"dispatch_id\":%" PRIu64 ","
-                "\"seqno\":%" PRIu64 ",\"engine_id\":0,"
+                "\"seqno\":%" PRIu64 ",\"engine_id\":%u,"
                 "\"reset_generation\":%u,\"task_id\":%" PRIu64 ","
                 "\"work_id\":%" PRIu64 ",\"node_index\":%u,"
                 "\"opcode\":%u,\"fault\":%u,\"migration\":%u,"
@@ -118,7 +122,8 @@ static void gpgpu_trace_flush(GPGPUState *s)
                 "\"gpu_cycle\":%" PRIu64 ",\"payload\":%" PRIu64 "}\n",
                 r->version, r->stage, r->work_kind, (int32_t)r->status,
                 r->device_id, r->context_id, r->stream_id, r->dispatch_id,
-                r->seqno, r->reset_generation, r->task_id, r->work_id,
+                r->seqno, r->engine_id, r->reset_generation,
+                r->task_id, r->work_id,
                 r->node_index, r->opcode, r->fault, r->migration,
                 r->guest_tick, r->host_ns, r->virtual_ns, r->cycle_valid,
                 r->gpu_cycle, r->payload);
@@ -230,9 +235,9 @@ void gpgpu_trace_mailbox_commit(GPGPUState *s, uint32_t commit)
     if (result != MEMTX_OK || record.magic != GPGPU_TRACE_MAGIC ||
         record.version != GPGPU_TRACE_VERSION ||
         record.size != sizeof(record) || !record.stage ||
-        record.stage > GPGPU_TRACE_API_RETURN ||
+        record.stage > GPGPU_TRACE_FENCE_OBSERVED ||
         record.work_kind > GPGPU_TRACE_WORK_MIGRATION ||
-        record.engine_id != 0 || record.cycle_valid > 1) {
+        record.engine_id >= GPGPU_ENGINE_COUNT || record.cycle_valid > 1) {
         s->trace.error = true;
         s->trace.errors++;
         return;
@@ -251,6 +256,9 @@ void gpgpu_trace_emit_command(GPGPUState *s, uint16_t stage,
     if (!s->trace.enabled || !command) {
         return;
     }
+    record.engine_id = (command->opcode == GPGPU_CMD_DMA ||
+                        command->opcode == GPGPU_CMD_DMA_2D)
+                     ? GPGPU_ENGINE_COPY : GPGPU_ENGINE_COMPUTE;
     if (s->continuation.active && s->continuation.trace_outer_valid &&
         s->continuation.outer.seqno == command->seqno) {
         record = s->continuation.trace_outer;
@@ -261,7 +269,8 @@ void gpgpu_trace_emit_command(GPGPUState *s, uint16_t stage,
              stage == GPGPU_TRACE_GPUVA_RESUME ||
              stage == GPGPU_TRACE_GPUVA_ABORT)) {
             global_node = record.node_index + node_index;
-            binding = gpgpu_trace_binding(s, command->seqno,
+            binding = gpgpu_trace_binding(s, record.engine_id,
+                                          command->seqno,
                                           global_node);
             if (binding) {
                 record = *binding;
@@ -270,6 +279,7 @@ void gpgpu_trace_emit_command(GPGPUState *s, uint16_t stage,
     } else {
         if (gpgpu_trace_snapshot_outer(s, command->seqno, &record)) {
             binding = &record;
+            global_node = record.node_index + node_index;
         }
     }
     record.stage = stage;
@@ -283,6 +293,8 @@ void gpgpu_trace_emit_command(GPGPUState *s, uint16_t stage,
         record.payload = command->flags;
     }
     record.work_kind = gpgpu_trace_work_kind(command);
+    record.engine_id = record.work_kind == GPGPU_TRACE_WORK_COPY
+                     ? GPGPU_ENGINE_COPY : GPGPU_ENGINE_COMPUTE;
     record.cycle_valid = record.work_kind == GPGPU_TRACE_WORK_COMPUTE_RV32;
     record.gpu_cycle = record.cycle_valid ? s->perf.dispatch_sim_cycles : 0;
     gpgpu_trace_append(s, &record);
@@ -291,8 +303,11 @@ void gpgpu_trace_emit_command(GPGPUState *s, uint16_t stage,
 bool gpgpu_trace_snapshot_outer(GPGPUState *s, uint64_t seqno,
                                 GPGPUTraceRecord *record)
 {
-    GPGPUTraceRecord *binding =
-        &s->trace.outer[seqno % GPGPU_TRACE_SIDEBAND_ENTRIES];
+    uint32_t engine = record && record->engine_id == GPGPU_ENGINE_COPY
+                    ? GPGPU_ENGINE_COPY : GPGPU_ENGINE_COMPUTE;
+    GPGPUTraceRecord *binding = &s->trace.outer[
+        engine * (GPGPU_TRACE_SIDEBAND_ENTRIES / 2U) +
+        seqno % (GPGPU_TRACE_SIDEBAND_ENTRIES / 2U)];
 
     if (binding->seqno == seqno &&
         binding->reset_generation == s->reset_generation) {

@@ -1077,6 +1077,19 @@ static void gpgpu_test_hang_reset(void *obj, void *data,
     QPCIDevice *pdev = &gpgpu->dev;
     QPCIBar bar0, bar2, bar4;
     const uint64_t ring_base = 0x9000;
+    const uint64_t copy_ring_base = 0x9800;
+    const uint64_t copy_vram = 0x100000;
+    const uint64_t high_copy_seq = 0x100000005ULL;
+    const uint32_t late_copy_bytes = GPGPU_DMA_MAX_BYTES;
+    const uint32_t fast_input = 0x00500000;
+    const uint32_t fast_weight = 0x00600000;
+    const uint32_t fast_bias = 0x01700000;
+    const uint32_t fast_output = 0x01710000;
+    const uint32_t fast_args = 0x01720000;
+    const uint32_t fast_inner = 2048;
+    const uint32_t fast_columns = 2048;
+    uint64_t high_source_pa = guest_alloc(alloc, sizeof(uint32_t));
+    uint64_t late_source_pa = guest_alloc(alloc, late_copy_bytes);
     uint32_t generation;
     uint32_t status;
 
@@ -1140,6 +1153,103 @@ static void gpgpu_test_hang_reset(void *obj, void *data,
     g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_DOORBELLS_LO),
                      ==, 2);
 
+    /* Copy and Compute own independent 64-bit timelines.  A Copy seqno above
+     * UINT32_MAX must neither publish nor retire the lower Compute timeline. */
+    qtest_memset(pdev->bus->qts, high_source_pa, 0x5a, sizeof(uint32_t));
+    qpci_io_writel(pdev, bar0, GPGPU_REG_COPY_RING_BASE_LO,
+                   copy_ring_base);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_COPY_RING_SIZE, 4);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_COPY_RING_CTRL,
+                   GPGPU_RING_ENABLE | GPGPU_RING_ASYNC);
+    ring_write_dma_command(pdev, bar2, copy_ring_base, 0, high_copy_seq,
+                           high_source_pa, copy_vram, sizeof(uint32_t),
+                           false);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_COPY_RING_TAIL, 1);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_COPY_SUBMIT, 1);
+    qtest_wait_reg_mask(pdev, bar0, GPGPU_REG_COPY_RING_HEAD,
+                        UINT32_MAX, 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COPY_COMPLETED_SEQ_LO), ==,
+                     (uint32_t)high_copy_seq);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COPY_COMPLETED_SEQ_HI), ==,
+                     (uint32_t)(high_copy_seq >> 32));
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 2);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_HI), ==, 0);
+
+    /* Reset is the cancellation barrier for a chunked Copy.  Whether the
+     * first chunk ran before this write or not, no continuation may write
+     * into the reset-cleared VRAM after the new generation is visible. */
+    qtest_memset(pdev->bus->qts, late_source_pa, 0xa5, late_copy_bytes);
+    generation = qpci_io_readl(pdev, bar0, GPGPU_REG_RESET_GENERATION);
+    ring_write_dma_command(pdev, bar2, copy_ring_base, 1,
+                           high_copy_seq + 1, late_source_pa, copy_vram,
+                           late_copy_bytes, false);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_COPY_RING_TAIL, 2);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_COPY_SUBMIT, 2);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_RESET_GENERATION), ==,
+                     generation + 1);
+    g_usleep(10000);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2,
+                                 copy_vram + late_copy_bytes - 4), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COPY_RING_HEAD), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COPY_RING_TAIL), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COPY_COMPLETED_SEQ_LO), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_COMPLETED_SEQ_LO), ==, 0);
+
+    /* A Host Fast reset joins the command worker before VRAM clearing.  Bias
+     * would make every output 1.0; observing reset-zero after a delay proves
+     * that neither the outer worker nor its eight inner jobs wrote late. */
+    qtest_vm_bootstrap_bars(pdev, bar0, bar2);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    for (uint32_t column = 0; column < fast_columns; column++) {
+        qpci_io_writel(pdev, bar2, fast_bias + column * sizeof(uint32_t),
+                       0x3f800000U);
+        qpci_io_writel(pdev, bar2, fast_output + column * sizeof(uint32_t),
+                       0xdeadbeefU);
+    }
+    qpci_io_writel(pdev, bar2, fast_args + 0, fast_input);
+    qpci_io_writel(pdev, bar2, fast_args + 4, fast_weight);
+    qpci_io_writel(pdev, bar2, fast_args + 8, fast_output);
+    qpci_io_writel(pdev, bar2, fast_args + 12, 1);
+    qpci_io_writel(pdev, bar2, fast_args + 16, fast_inner);
+    qpci_io_writel(pdev, bar2, fast_args + 20, fast_columns);
+    qpci_io_writel(pdev, bar2, fast_args + 24, fast_bias);
+    qpci_io_writel(pdev, bar2, fast_args + 28,
+                   GPGPU_FAST_ROLE_O_PROJ);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_KERNEL_ARGS_LO, fast_args);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_X, fast_columns / 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GRID_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_X, 32);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Y, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_BLOCK_DIM_Z, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_SHARED_MEM_SIZE,
+                   GPGPU_FAST_KERNEL_MAGIC | GPGPU_FAST_GEMM_BIAS);
+    generation = qpci_io_readl(pdev, bar0,
+                               GPGPU_REG_RESET_GENERATION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                  GPGPU_REG_RESET_GENERATION), ==,
+                     generation + 1);
+    g_usleep(10000);
+    g_assert_cmphex(qpci_io_readl(pdev, bar2, fast_output), ==, 0);
+    g_assert_cmphex(qpci_io_readl(
+                        pdev, bar2,
+                        fast_output + (fast_columns - 1) * sizeof(uint32_t)),
+                    ==, 0);
+
+    guest_free(alloc, high_source_pa);
+    guest_free(alloc, late_source_pa);
     qpci_iounmap(pdev, bar0);
     qpci_iounmap(pdev, bar2);
     qpci_iounmap(pdev, bar4);
@@ -1356,6 +1466,8 @@ static void fast_test_dispatch(QPCIDevice *pdev, QPCIBar bar0,
     qpci_io_writel(pdev, bar0, GPGPU_REG_SHARED_MEM_SIZE,
                    GPGPU_FAST_KERNEL_MAGIC | id);
     qpci_io_writel(pdev, bar0, GPGPU_REG_DISPATCH, 1);
+    qtest_wait_reg_mask(pdev, bar0, GPGPU_REG_GLOBAL_STATUS,
+                        GPGPU_STATUS_BUSY, 0);
 }
 
 static void gpgpu_test_fast_fusion(void *obj, void *data,

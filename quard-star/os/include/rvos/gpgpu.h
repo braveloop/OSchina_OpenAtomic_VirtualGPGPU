@@ -12,10 +12,13 @@ typedef struct GpuFence {
     struct GpuDevice *device;
     u64 seqno;
     u32 generation;
+    u32 engine;
+    u32 context_id;
     int status;
 } GpuFence;
 
 typedef struct GpuDevice GpuDevice;
+typedef struct TaskControlBlock TaskControlBlock;
 
 typedef struct GpuTraceIdentity {
     u64 dispatch_id;
@@ -47,6 +50,7 @@ int gpu_umd_managed_fault_service(GpuDevice *device, u32 context_id, u32 va, u32
                                   u32 reset_generation, u64 dispatch_id);
 int gpu_umd_managed_cpu_fault(u64 va, bool write);
 int gpu_umd_init(void);
+void gpu_umd_task_exit(TaskControlBlock *owner);
 void gpuva_selftest(void);
 void gpu_upload(GpuDevice *device, u64 offset, const void *source, size_t size);
 void gpu_write_pte(GpuDevice *device, u64 offset, u64 entry);

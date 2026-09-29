@@ -9,6 +9,17 @@ int tgpuGetDevicePropertiesRaw(TgpuDeviceProperties *properties, int device);
 int tgpuContextCreate(TgpuContext *context);
 int tgpuContextCreateOnDevice(TgpuContext *context, int device);
 int tgpuContextDestroy(TgpuContext context);
+int tgpuContextGetCurrent(TgpuContext *context);
+int tgpuContextSetCurrent(TgpuContext context);
+int tgpuContextPushCurrent(TgpuContext context);
+int tgpuContextPopCurrent(TgpuContext *context);
+int tgpuContextGetDevice(TgpuContext context, int *device);
+int tgpuContextGetInfo(TgpuContext context, TgpuContextInfoRequest *info);
+int tgpuDevicePrimaryContextRetain(TgpuContext *context, int device);
+int tgpuDevicePrimaryContextRelease(int device);
+int tgpuDevicePrimaryContextReset(int device);
+int tgpuDevicePrimaryContextGetState(int device,
+                                     TgpuPrimaryContextRequest *state);
 int tgpuContextSynchronize(TgpuContext context);
 int tgpuMalloc(TgpuContext context, TgpuMemory *memory,
                u64 *device_ptr, size_t size);

@@ -27,6 +27,7 @@ STAGES = {
     14: "Migration end",
     15: "Reset cancel",
     16: "API return",
+    17: "Fence observed",
 }
 KINDS = {
     0: "none",
@@ -65,9 +66,9 @@ def load(paths: list[str]) -> tuple[list[dict], list[dict]]:
 def args_for(record: dict) -> dict:
     keys = (
         "device_id", "context_id", "stream_id", "dispatch_id", "seqno",
-        "engine_id", "reset_generation", "task_id", "work_id", "node_index",
-        "opcode", "status", "fault", "migration", "guest_tick", "virtual_ns",
-        "cycle_valid", "gpu_cycle", "payload",
+        "engine_id", "work_kind", "reset_generation", "task_id", "work_id",
+        "node_index", "opcode", "status", "fault", "migration", "guest_tick",
+        "virtual_ns", "cycle_valid", "gpu_cycle", "payload",
     )
     return {key: record.get(key, 0) for key in keys}
 
@@ -103,19 +104,24 @@ def work_lane(dispatch: int, work: int, phase: int) -> int:
     return phase * 1_000_000_000 + dispatch * 100_000 + work % 100_000
 
 
-def engine_lane(seqno: int, node: int, phase: int) -> int:
-    return phase * 1_000_000_000_000 + seqno * 100 + node
+def engine_lane(engine: int, seqno: int, node: int, phase: int) -> int:
+    return (phase * 1_000_000_000_000 + engine * 100_000_000_000 +
+            seqno * 100 + node)
 
 
 def export(records: list[dict], summaries: list[dict]) -> dict:
     events: list[dict] = []
+    engine_intervals: list[dict] = []
     incomplete: list[dict] = []
     by_dispatch: dict[tuple[int, int, int], list[dict]] = defaultdict(list)
     by_work: dict[tuple[int, int, int, int], list[dict]] = defaultdict(list)
-    by_engine: dict[tuple[int, int, int, int], list[dict]] = defaultdict(list)
+    by_engine: dict[tuple[int, int, int, int, int], list[dict]] = \
+        defaultdict(list)
     by_migration: dict[tuple[int, int, int, int, int], list[dict]] = \
         defaultdict(list)
-    irq_by_device: dict[int, list[dict]] = defaultdict(list)
+    completion_by_engine: dict[tuple[int, int], list[dict]] = \
+        defaultdict(list)
+    irq_by_engine: dict[tuple[int, int], list[dict]] = defaultdict(list)
 
     for record in records:
         stage = record["stage"]
@@ -135,6 +141,7 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
         work = record.get("work_id", 0)
         node = record.get("node_index", 0)
         seqno = record.get("seqno", 0)
+        engine = record.get("engine_id", 0)
         if dispatch:
             by_dispatch[(device, generation, dispatch)].append(record)
             if work:
@@ -144,12 +151,15 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
                                "name": STAGES[stage],
                                "reason": "missing dispatch binding"})
         if seqno and stage in (4, 5, 6, 15):
-            by_engine[(device, generation, seqno, node)].append(record)
+            by_engine[(device, generation, engine, seqno, node)].append(record)
         if dispatch and stage in (13, 14):
             by_migration[(device, generation, dispatch, work,
                           record.get("migration", 0))].append(record)
         if stage == 8:
-            irq_by_device[device].append(record)
+            irq_by_engine[(device, engine)].append(record)
+            completion_by_engine[(device, engine)].append(record)
+        elif stage == 17:
+            completion_by_engine[(device, engine)].append(record)
 
     def first_after(items: list[dict], stage: int, timestamp: int) -> dict | None:
         return next((item for item in items
@@ -198,12 +208,16 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
         for fence in fences:
             if fence.get("payload", 0) & (1 << 29):
                 continue
-            irq = next((item for item in irq_by_device[device]
-                        if item["host_ns"] >= fence["host_ns"] and
-                        item.get("reset_generation", 0) == generation and
-                        item.get("seqno", 0) >= fence.get("seqno", 0)), None)
-            if irq:
-                event = complete_event("Fence to IRQ", "irq", fence, irq,
+            engine = fence.get("engine_id", 0)
+            observed = next((item for item in
+                             completion_by_engine[(device, engine)]
+                             if item["host_ns"] >= fence["host_ns"] and
+                             item.get("reset_generation", 0) == generation and
+                             item.get("seqno", 0) >= fence.get("seqno", 0)),
+                            None)
+            if observed:
+                event = complete_event("Fence notification", "completion",
+                                       fence, observed,
                                        work_lane(dispatch,
                                                  fence.get("work_id", 0), 8),
                                        incomplete)
@@ -212,11 +226,13 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
             elif not (fence.get("status", 0) < 0):
                 incomplete.append({"device_id": device,
                                    "dispatch_id": dispatch,
-                                   "name": "Fence to IRQ",
-                                   "reason": "missing IRQ watermark"})
+                                   "name": "Fence notification",
+                                   "reason": "missing completion watermark"})
 
         for ready in by_stage[9]:
-            irq = next((item for item in reversed(irq_by_device[device])
+            engine = ready.get("engine_id", 0)
+            irq = next((item for item in reversed(
+                        irq_by_engine[(device, engine)])
                         if item["host_ns"] <= ready["host_ns"] and
                         item.get("reset_generation", 0) == generation and
                         item.get("seqno", 0) >= ready.get("seqno", 0)), None)
@@ -292,7 +308,7 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
                                "reason": "missing ring publication"})
 
     for key, group in by_engine.items():
-        device, generation, seqno, node = key
+        device, generation, engine, seqno, node = key
         rings = [item for item in group if item["stage"] == 4]
         begins = [item for item in group if item["stage"] == 5]
         ends = [item for item in group if item["stage"] == 6]
@@ -302,7 +318,7 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
                          if item["host_ns"] <= begin["host_ns"]), None)
             if ring:
                 event = complete_event("Ring wait", "ring", ring, begin,
-                                       engine_lane(seqno, node, 4),
+                                       engine_lane(engine, seqno, node, 4),
                                        incomplete)
                 if event:
                     events.append(event)
@@ -320,6 +336,15 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
                                        incomplete)
                 if event:
                     events.append(event)
+                    engine_intervals.append({
+                        "device_id": device,
+                        "context_id": begin.get("context_id", 0),
+                        "reset_generation": generation,
+                        "engine_id": engine,
+                        "work_kind": begin.get("work_kind", 0),
+                        "begin_ns": begin["host_ns"],
+                        "end_ns": end["host_ns"],
+                    })
             else:
                 incomplete.append({"device_id": device,
                                    "reset_generation": generation,
@@ -343,12 +368,58 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
     errors = sum(int(item.get("errors", 0)) for item in summaries)
     devices = sorted({item["device_id"] for item in records} |
                      {item["device_id"] for item in summaries})
+    rv32_copy_overlaps = []
+    host_fast_copy_overlaps = []
+    copy_intervals = [item for item in engine_intervals
+                      if item["work_kind"] == 1]
+    rv32_intervals = [item for item in engine_intervals
+                      if item["work_kind"] == 2]
+    host_fast_intervals = [item for item in engine_intervals
+                           if item["work_kind"] == 3]
+    for copy in copy_intervals:
+        for compute in rv32_intervals:
+            if (copy["device_id"] != compute["device_id"] or
+                    copy["context_id"] != compute["context_id"] or
+                    copy["reset_generation"] !=
+                    compute["reset_generation"]):
+                continue
+            begin_ns = max(copy["begin_ns"], compute["begin_ns"])
+            end_ns = min(copy["end_ns"], compute["end_ns"])
+            if begin_ns < end_ns:
+                rv32_copy_overlaps.append({
+                    "device_id": copy["device_id"],
+                    "context_id": copy["context_id"],
+                    "reset_generation": copy["reset_generation"],
+                    "duration_ns": end_ns - begin_ns,
+                })
+        for compute in host_fast_intervals:
+            if (copy["device_id"] != compute["device_id"] or
+                    copy["context_id"] != compute["context_id"] or
+                    copy["reset_generation"] !=
+                    compute["reset_generation"]):
+                continue
+            begin_ns = max(copy["begin_ns"], compute["begin_ns"])
+            end_ns = min(copy["end_ns"], compute["end_ns"])
+            if begin_ns < end_ns:
+                host_fast_copy_overlaps.append({
+                    "device_id": copy["device_id"],
+                    "context_id": copy["context_id"],
+                    "reset_generation": copy["reset_generation"],
+                    "duration_ns": end_ns - begin_ns,
+                })
     integrity = {
         "devices": devices,
         "records": len(records),
         "dropped": dropped,
         "errors": errors,
         "incomplete": incomplete,
+        "rv32_copy_overlap_count": len(rv32_copy_overlaps),
+        "rv32_copy_overlap_max_ns": max(
+            (item["duration_ns"] for item in rv32_copy_overlaps), default=0),
+        "host_fast_copy_overlap_count": len(host_fast_copy_overlaps),
+        "host_fast_copy_overlap_max_ns": max(
+            (item["duration_ns"] for item in host_fast_copy_overlaps),
+            default=0),
         "clock_domains": {
             "host_ns": "monotonic wall duration",
             "virtual_ns": "QEMU virtual time",
@@ -368,6 +439,9 @@ def main() -> int:
     parser.add_argument("--expect-devices", type=int)
     parser.add_argument("--require-lossless", action="store_true")
     parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--require-rv32-copy-overlap", action="store_true")
+    parser.add_argument("--require-host-fast-copy-overlap",
+                        action="store_true")
     options = parser.parse_args()
     try:
         records, summaries = load(options.inputs)
@@ -386,6 +460,16 @@ def main() -> int:
     if options.require_complete and capture["incomplete"]:
         print("ERROR: trace capture is incomplete", file=sys.stderr)
         return 1
+    if (options.require_rv32_copy_overlap and
+            not capture["rv32_copy_overlap_count"]):
+        print("ERROR: trace has no concurrent RV32/Copy engine interval",
+              file=sys.stderr)
+        return 1
+    if (options.require_host_fast_copy_overlap and
+            not capture["host_fast_copy_overlap_count"]):
+        print("ERROR: trace has no concurrent Host Fast/Copy engine interval",
+              file=sys.stderr)
+        return 1
     with Path(options.output).open("w", encoding="utf-8") as stream:
         json.dump(result, stream, separators=(",", ":"))
         stream.write("\n")
@@ -394,6 +478,14 @@ def main() -> int:
     print(f"GPU_TRACE_SUMMARY records={capture['records']} "
           f"errors={capture['errors']} "
           f"incomplete={len(capture['incomplete'])}")
+    if options.require_rv32_copy_overlap:
+        print("GPU_TRACE_OVERLAP_PASS "
+              f"pairs={capture['rv32_copy_overlap_count']} "
+              f"max_ns={capture['rv32_copy_overlap_max_ns']}")
+    if options.require_host_fast_copy_overlap:
+        print("GPU_TRACE_HOST_FAST_OVERLAP_PASS "
+              f"pairs={capture['host_fast_copy_overlap_count']} "
+              f"max_ns={capture['host_fast_copy_overlap_max_ns']}")
     return 0
 
 

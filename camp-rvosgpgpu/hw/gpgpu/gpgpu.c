@@ -24,6 +24,7 @@
 
 static void gpgpu_kernel_complete(void *opaque);
 static void gpgpu_ring_async_tick(void *opaque);
+static void gpgpu_copy_ring_tick(void *opaque);
 static bool gpgpu_dma_transfer(GPGPUState *s, uint64_t guest_addr,
                                uint64_t vram_offset, uint32_t size,
                                bool from_vram);
@@ -33,6 +34,12 @@ static bool gpgpu_dma_transfer_2d(GPGPUState *s, uint64_t guest_addr,
                                   uint32_t vram_pitch, bool from_vram);
 static bool gpgpu_event_record_timestamp(GPGPUState *s,
                                          uint64_t guest_addr);
+static void gpgpu_raise_error(GPGPUState *s, uint32_t bits);
+static void gpgpu_command_from_le(GPGPUCommand *command);
+static bool gpgpu_command_valid(const GPGPUCommand *command, bool embedded);
+static int gpgpu_execute_command(GPGPUState *s,
+                                 const GPGPUCommand *command,
+                                 bool *used_dma, bool started);
 
 /* Normal batches use the smallest deferred virtual-timer boundary.  The
  * scheduler selftest programs GPGPU_REG_ASYNC_DELAY_ONCE for one batch when
@@ -45,6 +52,156 @@ static void gpgpu_update_intx(GPGPUState *s)
         pci_irq_assert(PCI_DEVICE(s));
     } else {
         pci_irq_deassert(PCI_DEVICE(s));
+    }
+}
+
+static bool gpgpu_copy_ring_valid(GPGPUState *s)
+{
+    GPGPURingState *ring = &s->copy_ring;
+    uint64_t bytes = (uint64_t)ring->size * GPGPU_CMD_SIZE;
+
+    return (ring->ctrl & GPGPU_RING_ENABLE) &&
+           ring->size >= GPGPU_RING_MIN_ENTRIES &&
+           ring->size <= GPGPU_RING_MAX_ENTRIES &&
+           !(ring->size & (ring->size - 1)) &&
+           !(ring->base & (GPGPU_CMD_SIZE - 1)) &&
+           ring->base <= s->vram_size &&
+           bytes <= s->vram_size - ring->base;
+}
+
+static int gpgpu_copy_step(GPGPUState *s, GPGPUCopyContinuation *copy)
+{
+    const uint32_t chunk_size = 64 * KiB;
+    const GPGPUCommand *command = &copy->command;
+    bool from_vram = command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM;
+    uint32_t width = command->grid_dim[0];
+    uint32_t height = command->opcode == GPGPU_CMD_DMA_2D
+                    ? command->grid_dim[1] : 1;
+    uint32_t guest_pitch = command->opcode == GPGPU_CMD_DMA_2D
+                         ? command->grid_dim[2] : width;
+    uint32_t vram_pitch = command->opcode == GPGPU_CMD_DMA_2D
+                        ? command->block_dim[0] : width;
+    uint32_t bytes = MIN(width - copy->row_offset, chunk_size);
+    uint64_t guest = command->kernel_addr +
+        (uint64_t)copy->row * guest_pitch + copy->row_offset;
+    uint64_t vram = command->kernel_args +
+        (uint64_t)copy->row * vram_pitch + copy->row_offset;
+    MemTxResult tx_result;
+
+    if (copy->reset_generation != s->reset_generation || !bytes ||
+        copy->row >= height || guest + bytes < guest ||
+        vram > s->vram_size || bytes > s->vram_size - vram) {
+        return -1;
+    }
+    if (gpgpu_fast_copy_conflict(s, vram, bytes)) {
+        return 2;
+    }
+    if (from_vram) {
+        gpgpu_vm_access_lock_all(s);
+        memcpy(s->copy_buffer, s->vram_ptr + vram, bytes);
+        gpgpu_vm_access_unlock_all(s);
+        tx_result = pci_dma_write(PCI_DEVICE(s), guest,
+                                  s->copy_buffer, bytes);
+    } else {
+        tx_result = pci_dma_read(PCI_DEVICE(s), guest,
+                                 s->copy_buffer, bytes);
+        if (tx_result == MEMTX_OK) {
+            gpgpu_vm_access_lock_all(s);
+            memcpy(s->vram_ptr + vram, s->copy_buffer, bytes);
+            gpgpu_vm_access_unlock_all(s);
+        }
+    }
+    if (tx_result != MEMTX_OK) {
+        return -1;
+    }
+    if (from_vram) {
+        s->perf.dma_from_vram_bytes += bytes;
+    } else {
+        s->perf.dma_to_vram_bytes += bytes;
+    }
+    copy->row_offset += bytes;
+    if (copy->row_offset == width) {
+        copy->row_offset = 0;
+        copy->row++;
+    }
+    return copy->row == height ? 1 : 0;
+}
+
+static void gpgpu_copy_ring_tick(void *opaque)
+{
+    GPGPUState *s = opaque;
+    GPGPURingState *ring = &s->copy_ring;
+    GPGPUCopyContinuation *copy = &s->copy_continuation;
+    int result;
+
+    if (!gpgpu_copy_ring_valid(s) ||
+        !(s->global_ctrl & GPGPU_CTRL_ENABLE) ||
+        (uint32_t)(ring->tail - ring->head) > ring->size) {
+        gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+        return;
+    }
+    if (!copy->active && ring->head != ring->tail) {
+        uint64_t offset = ring->base +
+            ((ring->head & (ring->size - 1)) * GPGPU_CMD_SIZE);
+        GPGPUCommand command = { 0 };
+
+        memcpy(&command, s->vram_ptr + offset, sizeof(command));
+        gpgpu_command_from_le(&command);
+        if (!gpgpu_command_valid(&command, false) ||
+            (command.opcode != GPGPU_CMD_DMA &&
+             command.opcode != GPGPU_CMD_DMA_2D) ||
+            command.seqno <= ring->last_seq) {
+            ring->fault_seq = command.seqno;
+            ring->head++;
+            gpgpu_raise_error(s, GPGPU_ERR_BAD_ABI |
+                                GPGPU_ERR_RING_FAULT);
+            return;
+        }
+        ring->last_seq = command.seqno;
+        *copy = (GPGPUCopyContinuation) {
+            .active = true,
+            .reset_generation = s->reset_generation,
+            .command = command,
+        };
+        gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_BEGIN,
+                                 &command, 0, 0);
+    }
+    if (!copy->active) {
+        return;
+    }
+    result = gpgpu_copy_step(s, copy);
+    if (result == 2) {
+        return;
+    }
+    if (result < 0) {
+        GPGPUCommand command = copy->command;
+
+        memset(copy, 0, sizeof(*copy));
+        ring->head++;
+        ring->fault_seq = command.seqno;
+        gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_END,
+                                 &command, result, 0);
+        gpgpu_raise_error(s, GPGPU_ERR_DMA_FAULT);
+        return;
+    }
+    if (result > 0) {
+        GPGPUCommand command = copy->command;
+
+        memset(copy, 0, sizeof(*copy));
+        ring->head++;
+        s->perf.commands++;
+        ring->completed_seq = command.seqno;
+        gpgpu_trace_emit_command(s, GPGPU_TRACE_ENGINE_END,
+                                 &command, 0, 0);
+        gpgpu_trace_emit_command(s, GPGPU_TRACE_FENCE_PUBLISH,
+                                 &command, 0, 0);
+        if (!(command.flags & GPGPU_CMD_FLAG_NO_IRQ)) {
+            s->irq_status |= GPGPU_IRQ_DMA_DONE;
+        }
+    }
+    gpgpu_update_intx(s);
+    if (copy->active || ring->head != ring->tail) {
+        qemu_bh_schedule(s->copy_ring_bh);
     }
 }
 
@@ -61,19 +218,23 @@ static int gpgpu_execute_current(GPGPUState *s, bool started)
 {
     bool is_fast = (s->kernel.shared_mem_size & GPGPU_FAST_KERNEL_MASK) ==
                    GPGPU_FAST_KERNEL_MAGIC;
-    int64_t started_ns;
     int result;
 
     if (is_fast) {
-        if (started) {
-            return GPGPU_EXEC_FAILED;
+        if (!started) {
+            s->fast_async.started_ns =
+                qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+            result = gpgpu_fast_start_kernel(s);
+        } else {
+            result = gpgpu_fast_poll_kernel(s);
         }
-        started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
-        result = gpgpu_fast_exec_kernel(s);
-        result = result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
-        s->perf.commands++;
-        s->perf.fast_commands++;
-        s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - started_ns;
+        if (result == GPGPU_EXEC_DONE || result == GPGPU_EXEC_FAILED) {
+            s->perf.commands++;
+            s->perf.fast_commands++;
+            s->perf.exec_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
+                               s->fast_async.started_ns;
+            s->fast_async.started_ns = 0;
+        }
         return result;
     }
     result = started ? gpgpu_core_poll_kernel(s)
@@ -719,6 +880,21 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->fault_inject;
         case GPGPU_REG_ASYNC_DELAY_ONCE:
             return s->async_delay_once_ns;
+        READ64(GPGPU_REG_COPY_RING_BASE_LO,
+               GPGPU_REG_COPY_RING_BASE_HI, s->copy_ring.base);
+        case GPGPU_REG_COPY_RING_SIZE:
+            return s->copy_ring.size;
+        case GPGPU_REG_COPY_RING_HEAD:
+            return s->copy_ring.head;
+        case GPGPU_REG_COPY_RING_TAIL:
+            return s->copy_ring.tail;
+        READ64(GPGPU_REG_COPY_COMPLETED_SEQ_LO,
+               GPGPU_REG_COPY_COMPLETED_SEQ_HI,
+               s->copy_ring.completed_seq);
+        READ64(GPGPU_REG_COPY_FAULT_SEQ_LO,
+               GPGPU_REG_COPY_FAULT_SEQ_HI, s->copy_ring.fault_seq);
+        case GPGPU_REG_COPY_RING_CTRL:
+            return s->copy_ring.ctrl;
         case GPGPU_REG_TRACE_GPA_LO:
             return (uint32_t)s->trace.mailbox_gpa;
         case GPGPU_REG_TRACE_GPA_HI:
@@ -1012,6 +1188,27 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
         case GPGPU_REG_ASYNC_DELAY_ONCE:
             s->async_delay_once_ns = MIN((uint64_t)val, 10000000ULL);
             break;
+        case GPGPU_REG_COPY_RING_BASE_LO:
+            gpgpu_reg64_write_lo(&s->copy_ring.base, val);
+            break;
+        case GPGPU_REG_COPY_RING_BASE_HI:
+            gpgpu_reg64_write_hi(&s->copy_ring.base, val);
+            break;
+        case GPGPU_REG_COPY_RING_SIZE:
+            s->copy_ring.size = val & 0xffffffff;
+            break;
+        case GPGPU_REG_COPY_RING_TAIL:
+            s->copy_ring.tail = val & 0xffffffff;
+            break;
+        case GPGPU_REG_COPY_RING_CTRL:
+            s->copy_ring.ctrl = val & (GPGPU_RING_ENABLE |
+                                       GPGPU_RING_ASYNC);
+            if ((s->copy_ring.ctrl & GPGPU_RING_ENABLE) &&
+                !gpgpu_copy_ring_valid(s)) {
+                s->copy_ring.ctrl = 0;
+                gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+            }
+            break;
         case GPGPU_REG_PERF_CTRL:
             if (val & GPGPU_PERF_RESET) {
                 memset(&s->perf, 0, sizeof(s->perf));
@@ -1280,7 +1477,10 @@ static uint64_t gpgpu_doorbell_read(void *opaque, hwaddr addr, unsigned size)
     GPGPUState *s = opaque;
 
     (void)size;
-    return addr == GPGPU_DOORBELL_SUBMIT ? s->ring.head : 0;
+    if (addr == GPGPU_DOORBELL_SUBMIT) {
+        return s->ring.head;
+    }
+    return addr == GPGPU_DOORBELL_COPY_SUBMIT ? s->copy_ring.head : 0;
 }
 
 static void gpgpu_doorbell_write(void *opaque, hwaddr addr, uint64_t val,
@@ -1290,6 +1490,15 @@ static void gpgpu_doorbell_write(void *opaque, hwaddr addr, uint64_t val,
 
     (void)size;
     s->perf.doorbells++;
+    if (addr == GPGPU_DOORBELL_COPY_SUBMIT) {
+        if ((uint32_t)val != s->copy_ring.tail ||
+            !gpgpu_copy_ring_valid(s)) {
+            gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+            return;
+        }
+        qemu_bh_schedule(s->copy_ring_bh);
+        return;
+    }
     if (addr != GPGPU_DOORBELL_SUBMIT ||
         (uint32_t)val != s->ring.tail) {
         gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
@@ -1522,10 +1731,15 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
     s->ring_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                  gpgpu_ring_async_tick, s);
     s->ring_bh = qemu_bh_new(gpgpu_ring_async_tick, s);
+    s->copy_ring_bh = qemu_bh_new(gpgpu_copy_ring_tick, s);
+    s->copy_buffer = g_malloc(64 * KiB);
     gpgpu_core_pool_init(s);
     if (!gpgpu_fast_init(s)) {
         gpgpu_core_pool_cleanup(s);
         qemu_bh_delete(s->ring_bh);
+        qemu_bh_delete(s->copy_ring_bh);
+        g_free(s->copy_buffer);
+        s->copy_buffer = NULL;
         timer_free(s->ring_timer);
         msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
         msi_uninit(pdev);
@@ -1542,11 +1756,14 @@ static void gpgpu_exit(PCIDevice *pdev)
 {
     GPGPUState *s = GPGPU(pdev);
 
+    gpgpu_fast_cleanup(s);
     gpgpu_trace_cleanup(s);
     gpgpu_core_pool_cleanup(s);
     timer_free(s->ring_timer);
     qemu_bh_delete(s->ring_bh);
-    gpgpu_fast_cleanup(s);
+    qemu_bh_delete(s->copy_ring_bh);
+    g_free(s->copy_buffer);
+    s->copy_buffer = NULL;
     gpgpu_vram_free(s);
     msix_uninit(pdev, &s->ctrl_mmio, &s->ctrl_mmio);
     msi_uninit(pdev);
@@ -1556,8 +1773,13 @@ static void gpgpu_reset(DeviceState *dev)
 {
     GPGPUState *s = GPGPU(dev);
 
+    /* Invalidate all asynchronous completions before cancelling workers. */
+    s->reset_generation++;
     gpgpu_trace_reset(s);
     gpgpu_core_pool_reset(s);
+    /* Generation changes reject stale commits.  Wait before invalidating
+     * mappings or clearing VRAM so a retired worker cannot write afterward. */
+    gpgpu_fast_async_reset(s);
     gpgpu_fast_mapping_reset(s);
     s->fast_perf_select = 0;
     s->fast_active_op = GPGPU_FAST_OP_NONE;
@@ -1569,6 +1791,8 @@ static void gpgpu_reset(DeviceState *dev)
     memset(&s->kernel, 0, sizeof(s->kernel));
     memset(&s->dma, 0, sizeof(s->dma));
     memset(&s->ring, 0, sizeof(s->ring));
+    memset(&s->copy_ring, 0, sizeof(s->copy_ring));
+    memset(&s->copy_continuation, 0, sizeof(s->copy_continuation));
     memset(&s->continuation, 0, sizeof(s->continuation));
     memset(&s->managed_fault, 0, sizeof(s->managed_fault));
     memset(&s->simt, 0, sizeof(s->simt));
@@ -1583,9 +1807,9 @@ static void gpgpu_reset(DeviceState *dev)
     s->tlb_clock = 0;
     s->kernel_failed = false;
     s->direct_dispatch_active = false;
-    s->reset_generation++;
     timer_del(s->ring_timer);
     qemu_bh_cancel(s->ring_bh);
+    qemu_bh_cancel(s->copy_ring_bh);
     gpgpu_update_intx(s);
     if (s->vram_ptr && !s->preload_file && !s->sincos_file) {
         memset(s->vram_ptr, 0, s->vram_size);

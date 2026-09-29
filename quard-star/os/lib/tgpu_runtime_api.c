@@ -105,20 +105,26 @@ typedef struct {
 } TgpuRuntimeCapture;
 
 typedef struct {
+    bool active;
+    int device;
     TgpuContext context;
+    u32 resource_epoch;
     TgpuRuntimeAllocation allocations[TGPU_RUNTIME_MAX_ALLOCATIONS];
     TgpuRuntimeHostRegion host_regions[TGPU_RUNTIME_MAX_HOST_REGIONS];
     TgpuRuntimeGraph graphs[TGPU_RUNTIME_MAX_GRAPHS];
     TgpuRuntimeGraphExec graph_execs[TGPU_RUNTIME_MAX_GRAPH_EXECS];
     TgpuRuntimeCapture capture;
 } TgpuRuntimeDeviceState;
+#define TGPU_RUNTIME_MAX_CONTEXTS 16U
 
 static int runtime_device = -1;
+static int runtime_state_index = -1;
 static tgpuError_t runtime_last_error = tgpuSuccess;
 static u32 runtime_graph_generation;
-static TgpuRuntimeDeviceState runtime_devices[GPU_MAX_DEVICES];
+static TgpuRuntimeDeviceState runtime_contexts[TGPU_RUNTIME_MAX_CONTEXTS];
+static TgpuContext runtime_primary_contexts[GPU_MAX_DEVICES];
 #define runtime_state_for_device \
-    runtime_devices[runtime_device < 0 ? 0 : runtime_device]
+    runtime_contexts[runtime_state_index < 0 ? 0 : runtime_state_index]
 #define runtime_context runtime_state_for_device.context
 #define runtime_allocations runtime_state_for_device.allocations
 #define runtime_host_regions runtime_state_for_device.host_regions
@@ -138,7 +144,9 @@ static void runtime_initialize(void)
     runtime_device = -1;
     runtime_last_error = tgpuSuccess;
     runtime_graph_generation = 0;
-    memset(runtime_devices, 0, sizeof(runtime_devices));
+    runtime_state_index = -1;
+    memset(runtime_contexts, 0, sizeof(runtime_contexts));
+    memset(runtime_primary_contexts, 0, sizeof(runtime_primary_contexts));
     runtime_state = TGPU_RUNTIME_STATE_READY;
 }
 static tgpuError_t remember_error(tgpuError_t status)
@@ -147,33 +155,123 @@ static tgpuError_t remember_error(tgpuError_t status)
     runtime_last_error = status;
     return status;
 }
-static tgpuError_t ensure_device_context(int device, TgpuContext *context)
+static tgpuError_t select_context_state(TgpuContext context,
+                                        const TgpuContextInfoRequest *info)
 {
-    TgpuRuntimeDeviceState *state;
+    int free_index = -1;
+    if (!context || !info || info->device >= GPU_MAX_DEVICES ||
+        !info->resources_active) {
+        return tgpuErrorInvalidValue;
+    }
+    for (u32 index = 0; index < TGPU_RUNTIME_MAX_CONTEXTS; index++) {
+        TgpuRuntimeDeviceState *state = &runtime_contexts[index];
+        if (state->active && state->context == context) {
+            if (state->resource_epoch != info->resource_epoch) {
+                memset(state, 0, sizeof(*state));
+                state->active = true;
+                state->context = context;
+                state->device = (int)info->device;
+                state->resource_epoch = info->resource_epoch;
+            }
+            runtime_state_index = (int)index;
+            runtime_device = (int)info->device;
+            return tgpuSuccess;
+        }
+        if (!state->active && free_index < 0) {
+            free_index = (int)index;
+        }
+    }
+    if (free_index < 0) {
+        return tgpuErrorMemoryAllocation;
+    }
+    TgpuRuntimeDeviceState *state = &runtime_contexts[free_index];
+    memset(state, 0, sizeof(*state));
+    state->active = true;
+    state->context = context;
+    state->device = (int)info->device;
+    state->resource_epoch = info->resource_epoch;
+    runtime_state_index = free_index;
+    runtime_device = state->device;
+    return tgpuSuccess;
+}
+static tgpuError_t ensure_device_primary(int device, TgpuContext *context)
+{
+    TgpuContextInfoRequest info;
     tgpuError_t status;
-
-    runtime_initialize();
     if (device < 0 || device >= (int)GPU_MAX_DEVICES || !context) {
         return tgpuErrorInvalidValue;
     }
-    state = &runtime_devices[device];
-    if (!state->context) {
-        status = tgpuContextCreateOnDevice(&state->context, device);
+    if (!runtime_primary_contexts[device]) {
+        status = tgpuDevicePrimaryContextRetain(
+            &runtime_primary_contexts[device], device);
         if (status != tgpuSuccess) {
-            state->context = 0;
             return status;
         }
+    } else {
+        TgpuContext retained = 0;
+
+        status = tgpuContextGetInfo(runtime_primary_contexts[device], &info);
+        if (status != tgpuSuccess || info.device != (u32)device ||
+            info.kind != TGPU_CONTEXT_KIND_PRIMARY) {
+            return status == tgpuSuccess ? tgpuErrorInvalidValue : status;
+        }
+        if (!info.resources_active) {
+            status = tgpuDevicePrimaryContextRetain(&retained, device);
+            if (status != tgpuSuccess ||
+                retained != runtime_primary_contexts[device]) {
+                return status == tgpuSuccess
+                     ? tgpuErrorInvalidValue : status;
+            }
+        }
     }
-    *context = state->context;
+    *context = runtime_primary_contexts[device];
     return tgpuSuccess;
 }
 static tgpuError_t ensure_context(void)
 {
+    TgpuContext context = 0;
+    TgpuContextInfoRequest info;
+    tgpuError_t status;
     runtime_initialize();
-    if (runtime_device < 0) {
-        runtime_device = 0;
+    status = tgpuContextGetCurrent(&context);
+    if (status != tgpuSuccess) {
+        return status;
     }
-    return ensure_device_context(runtime_device, &runtime_context);
+    if (!context) {
+        int device = runtime_device < 0 ? 0 : runtime_device;
+        status = ensure_device_primary(device, &context);
+        if (status != tgpuSuccess) {
+            return status;
+        }
+        status = tgpuContextSetCurrent(context);
+        if (status != tgpuSuccess) {
+            return status;
+        }
+    }
+    status = tgpuContextGetInfo(context, &info);
+    if (status != tgpuSuccess) {
+        return status;
+    }
+    if (info.kind == TGPU_CONTEXT_KIND_PRIMARY) {
+        TgpuContext retained = 0;
+        bool was_inactive = !info.resources_active;
+
+        if (info.device >= GPU_MAX_DEVICES) {
+            return tgpuErrorInvalidValue;
+        }
+        status = ensure_device_primary((int)info.device, &retained);
+        if (status != tgpuSuccess || retained != context) {
+            return status == tgpuSuccess
+                 ? tgpuErrorInvalidValue : status;
+        }
+        if (was_inactive) {
+            status = tgpuContextGetInfo(context, &info);
+            if (status != tgpuSuccess) {
+                return status;
+            }
+        }
+    }
+    return select_context_state(context, &info);
 }
 static TgpuRuntimeAllocation *find_allocation(const void *pointer,
                                               size_t size,
@@ -580,33 +678,65 @@ tgpuError_t tgpuSetDevice(int device)
         runtime_capture.active) {
         return remember_error(tgpuErrorNotSupported);
     }
-    status = ensure_device_context(device, &context);
+    status = ensure_device_primary(device, &context);
+    if (status == tgpuSuccess) {
+        status = tgpuContextSetCurrent(context);
+    }
     if (status == tgpuSuccess) {
         runtime_device = device;
+        status = ensure_context();
     }
     return remember_error(status);
 }
 tgpuError_t tgpuGetDevice(int *device)
 {
+    TgpuContext context = 0;
+    int current_device;
     runtime_initialize();
     if (!device) {
         return remember_error(tgpuErrorInvalidValue);
     }
-    if (runtime_device < 0) {
-        runtime_device = 0;
+    if (tgpuContextGetCurrent(&context) == tgpuSuccess && context) {
+        if (tgpuContextGetDevice(context, &current_device) != tgpuSuccess) {
+            return remember_error(tgpuErrorInvalidValue);
+        }
+        *device = current_device;
+        return remember_error(tgpuSuccess);
     }
-    *device = runtime_device;
+    *device = runtime_device < 0 ? 0 : runtime_device;
     return remember_error(tgpuSuccess);
 }
 tgpuError_t tgpuGetCurrentContext(TgpuContext *context)
 {
-    tgpuError_t status;
     if (!context) {
         return remember_error(tgpuErrorInvalidValue);
     }
-    status = ensure_context();
+    return remember_error(tgpuContextGetCurrent(context));
+}
+tgpuError_t tgpuDeviceReset(void)
+{
+    TgpuContext current = 0;
+    int device = runtime_device < 0 ? 0 : runtime_device;
+    tgpuError_t status;
+
+    if (tgpuContextGetCurrent(&current) == tgpuSuccess && current) {
+        status = tgpuContextGetDevice(current, &device);
+        if (status != tgpuSuccess) {
+            return remember_error(status);
+        }
+    }
+    status = tgpuDevicePrimaryContextReset(device);
     if (status == tgpuSuccess) {
-        *context = runtime_context;
+        for (u32 index = 0; index < TGPU_RUNTIME_MAX_CONTEXTS; index++) {
+            if (runtime_contexts[index].active &&
+                runtime_contexts[index].device == device &&
+                runtime_contexts[index].context ==
+                    runtime_primary_contexts[device]) {
+                memset(&runtime_contexts[index], 0,
+                       sizeof(runtime_contexts[index]));
+            }
+        }
+        runtime_state_index = -1;
     }
     return remember_error(status);
 }
@@ -916,7 +1046,7 @@ tgpuError_t tgpuRuntimeMemPoolGetAttribute(tgpuMemPool_t pool,
 tgpuError_t tgpuRuntimeDeviceSetMemPool(int device, tgpuMemPool_t pool)
 {
     TgpuContext context;
-    tgpuError_t status = ensure_device_context(device, &context);
+    tgpuError_t status = ensure_device_primary(device, &context);
 
     if (!pool || status != tgpuSuccess) {
         return remember_error(status != tgpuSuccess
@@ -927,7 +1057,7 @@ tgpuError_t tgpuRuntimeDeviceSetMemPool(int device, tgpuMemPool_t pool)
 tgpuError_t tgpuRuntimeDeviceGetMemPool(tgpuMemPool_t *pool, int device)
 {
     TgpuContext context;
-    tgpuError_t status = ensure_device_context(device, &context);
+    tgpuError_t status = ensure_device_primary(device, &context);
 
     if (!pool || status != tgpuSuccess) {
         return remember_error(status != tgpuSuccess
@@ -939,7 +1069,7 @@ tgpuError_t tgpuRuntimeDeviceGetDefaultMemPool(tgpuMemPool_t *pool,
                                                int device)
 {
     TgpuContext context;
-    tgpuError_t status = ensure_device_context(device, &context);
+    tgpuError_t status = ensure_device_primary(device, &context);
 
     if (!pool || status != tgpuSuccess) {
         return remember_error(status != tgpuSuccess

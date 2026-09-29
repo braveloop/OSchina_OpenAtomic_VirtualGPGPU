@@ -245,6 +245,11 @@ typedef struct {
 } TgpuGraphIbSlot;
 typedef struct {
     bool active;
+    bool closing;
+    u32 kind;
+    bool resources_active;
+    u32 resource_epoch;
+    u32 primary_retain_count;
     u32 generation;
     TaskControlBlock *owner;
     GpuDevice *device;
@@ -305,6 +310,8 @@ typedef struct {
 typedef union {
     TgpuDeviceProperties properties;
     TgpuContextRequest context;
+    TgpuContextInfoRequest context_info;
+    TgpuPrimaryContextRequest primary_context;
     TgpuDeviceSynchronizeRequest device_sync;
     TgpuMemoryRequest memory;
     TgpuMemPoolRequest mem_pool;
@@ -348,6 +355,18 @@ static RvosSpinLock contexts_lock = RVOS_SPINLOCK_INITIALIZER;
 static RvosSpinLock graph_scratch_lock = RVOS_SPINLOCK_INITIALIZER;
 static RvosSpinLock object_generation_lock = RVOS_SPINLOCK_INITIALIZER;
 static u32 object_generation;
+typedef struct {
+    bool active;
+    TaskControlBlock *owner;
+    TgpuKmdContext *context;
+    u64 address;
+    u64 size;
+} TgpuOwnerManagedRange;
+#define TGPU_MAX_OWNER_MANAGED_RANGES \
+    (TGPU_MAX_CONTEXTS * TGPU_MAX_MANAGED_OBJECTS)
+static TgpuOwnerManagedRange
+    owner_managed_ranges[TGPU_MAX_OWNER_MANAGED_RANGES];
+static RvosSpinLock owner_managed_lock = RVOS_SPINLOCK_INITIALIZER;
 /* Instantiate copies user nodes here instead of consuming the small RVOS
  * kernel stack.  Launch reads only the context-resident executable. */
 static TgpuGraphNode graph_instantiate_nodes[TGPU_GRAPH_MAX_NODES];
@@ -363,6 +382,60 @@ static int mem_pool_release_block_locked(TgpuKmdContext *context,
 static void mem_pool_host_synchronize(TgpuKmdContext *context,
                                       const TgpuTimelinePoint *points,
                                       u32 point_count);
+static bool owner_managed_reserve(TgpuKmdContext *context, u64 address,
+                                  u64 size)
+{
+    int free_index = -1;
+    reg_t flags;
+
+    if (!context || !context->owner || !size || address + size < address) {
+        return false;
+    }
+    flags = spin_lock_irqsave(&owner_managed_lock);
+    for (u32 index = 0; index < TGPU_MAX_OWNER_MANAGED_RANGES; index++) {
+        TgpuOwnerManagedRange *range = &owner_managed_ranges[index];
+
+        if (!range->active) {
+            if (free_index < 0) {
+                free_index = index;
+            }
+            continue;
+        }
+        if (range->owner == context->owner &&
+            address < range->address + range->size &&
+            range->address < address + size) {
+            spin_unlock_irqrestore(&owner_managed_lock, flags);
+            return false;
+        }
+    }
+    if (free_index >= 0) {
+        owner_managed_ranges[free_index] = (TgpuOwnerManagedRange) {
+            .active = true,
+            .owner = context->owner,
+            .context = context,
+            .address = address,
+            .size = size,
+        };
+    }
+    spin_unlock_irqrestore(&owner_managed_lock, flags);
+    return free_index >= 0;
+}
+static void owner_managed_release(TgpuKmdContext *context, u64 address,
+                                  u64 size)
+{
+    reg_t flags = spin_lock_irqsave(&owner_managed_lock);
+
+    for (u32 index = 0; index < TGPU_MAX_OWNER_MANAGED_RANGES; index++) {
+        TgpuOwnerManagedRange *range = &owner_managed_ranges[index];
+
+        if (range->active && range->context == context &&
+            range->address == address && range->size == size) {
+            memset(range, 0, sizeof(*range));
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&owner_managed_lock, flags);
+}
 static u64 align_up_vm(u64 value)
 {
     if (value > ~(u64)0 - GPGPU_VM_PAGE_MASK) {
@@ -619,7 +692,7 @@ static int decode_handle(u32 handle, u32 limit, u32 *index, u32 *generation)
     *generation = handle >> 8;
     return *generation ? 0 : -1;
 }
-static TgpuKmdContext *get_context(TgpuContext handle)
+static TgpuKmdContext *get_context_identity(TgpuContext handle)
 {
     u32 index;
     u32 generation;
@@ -631,13 +704,19 @@ static TgpuKmdContext *get_context(TgpuContext handle)
         return NULL;
     }
     flags = spin_lock_irqsave(&contexts_lock);
-    if (contexts[index].active &&
+    if (contexts[index].active && !contexts[index].closing &&
         contexts[index].generation == generation &&
         contexts[index].owner == owner) {
         context = &contexts[index];
     }
     spin_unlock_irqrestore(&contexts_lock, flags);
     return context;
+}
+static TgpuKmdContext *get_context(TgpuContext handle)
+{
+    TgpuKmdContext *context = get_context_identity(handle);
+
+    return context && context->resources_active ? context : NULL;
 }
 #define DEFINE_CONTEXT_HANDLE_GETTER(name, type, field, limit) \
 static type *name(TgpuKmdContext *context, u32 handle) \
@@ -936,19 +1015,6 @@ static int timeline_point_status_locked(TgpuKmdContext *context,
     return queue->completed_ticket >= point->ticket
          ? TGPU_SUCCESS : TGPU_ERROR_NOT_READY;
 }
-static bool timeline_point_submitted_locked(TgpuKmdContext *context,
-                                            const TgpuTimelinePoint *point)
-{
-    TgpuStreamQueue *queue;
-    if (!point || !point->ticket) {
-        return true;
-    }
-    if (point->reset_generation != gpu_reset_generation(context->device)) {
-        return false;
-    }
-    queue = get_point_queue(context, point, true);
-    return queue && point->ticket <= queue->submitted_ticket;
-}
 static void event_marker_complete_locked(TgpuKmdContext *context,
                                          TgpuStreamWork *work,
                                          int status)
@@ -1082,10 +1148,13 @@ static int stream_submit_graph_batch_locked(TgpuKmdContext *context,
     GpuFence fence;
     u32 first_offset = 0;
     u32 count = 0;
+    bool copy_engine;
     int status;
     if (!context || !queue || !first || !first->batch_id) {
         return -1;
     }
+    copy_engine = first->command.opcode == GPGPU_CMD_DMA ||
+                  first->command.opcode == GPGPU_CMD_DMA_2D;
     while (first_offset < queue->count &&
            &queue->work[(queue->head + first_offset) %
                         TGPU_STREAM_QUEUE_DEPTH] != first) {
@@ -1097,7 +1166,9 @@ static int stream_submit_graph_batch_locked(TgpuKmdContext *context,
         TgpuStreamWork *work = &queue->work[
             (queue->head + offset) % TGPU_STREAM_QUEUE_DEPTH];
         if (!work->active || work->submitted ||
-            work->batch_id != first->batch_id) {
+            work->batch_id != first->batch_id ||
+            ((work->command.opcode == GPGPU_CMD_DMA ||
+              work->command.opcode == GPGPU_CMD_DMA_2D) != copy_engine)) {
             break;
         }
         works[count++] = work;
@@ -1141,15 +1212,21 @@ static int stream_submit_graph_batch_locked(TgpuKmdContext *context,
     __atomic_thread_fence(__ATOMIC_RELEASE);
     GpuTraceIdentity outer_identity = works[0]->trace;
     outer_identity.work_id = 0;
-    outer_identity.node_index = 0;
     memset(&outer, 0, sizeof(outer));
-    outer.version = GPGPU_CMD_VERSION;
-    outer.opcode = GPGPU_CMD_INDIRECT;
-    outer.kernel_addr = ib_phys;
-    outer.grid_dim[0] = count;
-    outer.flags = GPGPU_CMD_FLAG_VM | context->context_id;
-    status = gpu_submit_batch_nodes_traced(
-        context->device, &outer, &outer_identity, trace_nodes, 1, &fence);
+    if (copy_engine) {
+        status = gpu_submit_batch_nodes_traced(
+            context->device, ib_commands, context->graph_trace_nodes,
+            NULL, count, &fence);
+    } else {
+        outer.version = GPGPU_CMD_VERSION;
+        outer.opcode = GPGPU_CMD_INDIRECT;
+        outer.kernel_addr = ib_phys;
+        outer.grid_dim[0] = count;
+        outer.flags = GPGPU_CMD_FLAG_VM | context->context_id;
+        status = gpu_submit_batch_nodes_traced(
+            context->device, &outer, &outer_identity, trace_nodes, 1,
+            &fence);
+    }
     if (status == -3) {
         return status;
     }
@@ -1269,7 +1346,7 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
             TgpuStreamWork *work =
                 stream_queue_first_unsubmitted(queue);
             int dependency_status = TGPU_SUCCESS;
-            bool dependencies_submitted = true;
+            bool dependencies_complete = true;
             if (work) {
                 for (u32 dependency = 0;
                      dependency < work->dependency_count; dependency++) {
@@ -1280,9 +1357,8 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
                         dependency_status = current;
                         break;
                     }
-                    if (!timeline_point_submitted_locked(
-                            context, &work->dependencies[dependency])) {
-                        dependencies_submitted = false;
+                    if (current == TGPU_ERROR_NOT_READY) {
+                        dependencies_complete = false;
                     }
                 }
             }
@@ -1296,7 +1372,8 @@ static void stream_schedule_context_locked(TgpuKmdContext *context)
             }
             if (!work ||
                 (selected_work && priority >= selected_priority) ||
-                !dependencies_submitted ||
+                work->ticket > queue->completed_ticket + 1U ||
+                !dependencies_complete ||
                 !stream_implicit_dependency_ready_locked(
                     context, handle, flags, work)) {
                 continue;
@@ -1673,7 +1750,9 @@ static int timeline_point_wait(TgpuKmdContext *context,
         }
         if (fence.seqno &&
             (fence.seqno != waited.seqno ||
-             fence.generation != waited.generation)) {
+             fence.generation != waited.generation ||
+             fence.engine != waited.engine ||
+             fence.context_id != waited.context_id)) {
             int wait_status = wait_optional_fence(&fence);
             waited = fence;
             if (wait_status != TGPU_SUCCESS &&
@@ -2116,11 +2195,11 @@ void gpu_umd_progress(void)
         reg_t flags;
         TgpuPendingBind *bind;
         int dependency;
-        if (!context->active) {
+        if (!context->active || !context->resources_active) {
             continue;
         }
         flags = spin_lock_irqsave(&context->vm_lock);
-        if (!context->active) {
+        if (!context->active || !context->resources_active) {
             spin_unlock_irqrestore(&context->vm_lock, flags);
             continue;
         }
@@ -2189,97 +2268,120 @@ static int vm_fence_wait(TgpuKmdContext *context, TgpuVmFence fence)
     }
     return TGPU_ERROR_TIMEOUT;
 }
-static int context_create(TgpuContextRequest *request)
+static int context_resources_init(TgpuKmdContext *context)
+{
+    u64 root;
+    DmaBuffer event_timestamps = { 0 };
+    DmaBuffer graph_ib_pool = { 0 };
+    DmaBuffer graph_exec_ib_pool = { 0 };
+    u32 pool_generation;
+
+    if (!context || !context->active || context->resources_active ||
+        !context->owner || !context->device) {
+        return TGPU_ERROR_INVALID;
+    }
+    root = vram_alloc_ctrl_aligned(context->device, GPGPU_VM_TABLE_ALIGN,
+                                   GPGPU_VM_TABLE_ALIGN);
+    if (root == VRAM_ALLOC_FAIL) {
+        return TGPU_ERROR_NO_MEMORY;
+    }
+    if (dma_alloc_pages(1, &event_timestamps) != 0) {
+        vram_free_ctrl(context->device, root, GPGPU_VM_TABLE_ALIGN);
+        return TGPU_ERROR_NO_MEMORY;
+    }
+    if (dma_alloc_pages(3, &graph_ib_pool) != 0) {
+        dma_free_pages(&event_timestamps);
+        vram_free_ctrl(context->device, root, GPGPU_VM_TABLE_ALIGN);
+        return TGPU_ERROR_NO_MEMORY;
+    }
+    if (dma_alloc_pages(TGPU_GRAPH_EXEC_POOL_ORDER,
+                        &graph_exec_ib_pool) != 0) {
+        dma_free_pages(&graph_ib_pool);
+        dma_free_pages(&event_timestamps);
+        vram_free_ctrl(context->device, root, GPGPU_VM_TABLE_ALIGN);
+        return TGPU_ERROR_NO_MEMORY;
+    }
+    context->vm_generation = next_generation(context->vm_generation);
+    context->managed_reset_generation =
+        gpu_reset_generation(context->device);
+    context->vm_root = root;
+    context->event_timestamps = event_timestamps;
+    context->graph_ib_pool = graph_ib_pool;
+    context->graph_exec_ib_pool = graph_exec_ib_pool;
+    context->page_table_pages = 1;
+    gpuva_init(&context->va_space);
+    pool_generation = allocate_object_generation();
+    context->mem_pools[0] = (TgpuKmdMemPool) {
+        .active = true,
+        .is_default = true,
+        .reuse_follow_event = true,
+        .reuse_opportunistic = true,
+        .reuse_internal = true,
+        .generation = pool_generation,
+    };
+    context->default_mem_pool = make_handle(0, pool_generation);
+    context->current_mem_pool = context->default_mem_pool;
+    gpu_upload(context->device, root, zero_vm_table,
+               sizeof(zero_vm_table));
+    if (gpu_vm_context_program(context->device, context->context_id,
+                               root, context->vm_generation,
+                               true) != 0) {
+        memset(&context->mem_pools[0], 0,
+               sizeof(context->mem_pools[0]));
+        context->default_mem_pool = 0;
+        context->current_mem_pool = 0;
+        dma_free_pages(&context->graph_exec_ib_pool);
+        dma_free_pages(&context->graph_ib_pool);
+        dma_free_pages(&context->event_timestamps);
+        vram_free_ctrl(context->device, root, GPGPU_VM_TABLE_ALIGN);
+        context->vm_root = 0;
+        context->page_table_pages = 0;
+        return TGPU_ERROR_INVALID;
+    }
+    context->resources_active = true;
+    return TGPU_SUCCESS;
+}
+static int context_create_kind(TgpuContextRequest *request, u32 kind,
+                               bool make_current)
 {
     TaskControlBlock *owner = task_current();
     GpuDevice *device = gpu_device_get(request->device);
     u32 first = request->device * TGPU_CONTEXTS_PER_DEVICE;
     u32 limit = first + TGPU_CONTEXTS_PER_DEVICE;
     reg_t flags = spin_lock_irqsave(&contexts_lock);
-    if (!owner || !device || request->reserved) {
+    if (!owner || !device || request->reserved ||
+        (kind != TGPU_CONTEXT_KIND_REGULAR &&
+         kind != TGPU_CONTEXT_KIND_PRIMARY) ||
+        (make_current && owner->gpu_context_stack_depth >=
+                         TGPU_CONTEXT_STACK_DEPTH)) {
         spin_unlock_irqrestore(&contexts_lock, flags);
         return TGPU_ERROR_INVALID;
     }
     for (u32 index = first; index < limit; index++) {
-        if (contexts[index].active && contexts[index].owner == owner &&
-            contexts[index].device == device) {
-            spin_unlock_irqrestore(&contexts_lock, flags);
-            return TGPU_ERROR_BUSY;
-        }
-    }
-    for (u32 index = first; index < limit; index++) {
         if (!contexts[index].active) {
             u32 generation = next_generation(contexts[index].generation);
-            u64 root = vram_alloc_ctrl_aligned(device, GPGPU_VM_TABLE_ALIGN,
-                                               GPGPU_VM_TABLE_ALIGN);
-            DmaBuffer event_timestamps = { 0 };
-            DmaBuffer graph_ib_pool = { 0 };
-            DmaBuffer graph_exec_ib_pool = { 0 };
-            if (root == VRAM_ALLOC_FAIL) {
-                spin_unlock_irqrestore(&contexts_lock, flags);
-                return TGPU_ERROR_NO_MEMORY;
-            }
-            if (dma_alloc_pages(1, &event_timestamps) != 0) {
-                vram_free_ctrl(device, root, GPGPU_VM_TABLE_ALIGN);
-                spin_unlock_irqrestore(&contexts_lock, flags);
-                return TGPU_ERROR_NO_MEMORY;
-            }
-            if (dma_alloc_pages(3, &graph_ib_pool) != 0) {
-                dma_free_pages(&event_timestamps);
-                vram_free_ctrl(device, root, GPGPU_VM_TABLE_ALIGN);
-                spin_unlock_irqrestore(&contexts_lock, flags);
-                return TGPU_ERROR_NO_MEMORY;
-            }
-            if (dma_alloc_pages(TGPU_GRAPH_EXEC_POOL_ORDER,
-                                &graph_exec_ib_pool) != 0) {
-                dma_free_pages(&graph_ib_pool);
-                dma_free_pages(&event_timestamps);
-                vram_free_ctrl(device, root, GPGPU_VM_TABLE_ALIGN);
-                spin_unlock_irqrestore(&contexts_lock, flags);
-                return TGPU_ERROR_NO_MEMORY;
-            }
             memset(&contexts[index], 0, sizeof(contexts[index]));
             contexts[index].generation = generation;
+            contexts[index].kind = kind;
+            contexts[index].resource_epoch = 1;
+            contexts[index].primary_retain_count =
+                kind == TGPU_CONTEXT_KIND_PRIMARY ? 1U : 0U;
             contexts[index].owner = owner;
             contexts[index].device = device;
             contexts[index].device_ordinal = request->device;
             contexts[index].context_id = (index % TGPU_CONTEXTS_PER_DEVICE) + 1;
-            contexts[index].vm_generation = generation;
-            contexts[index].managed_reset_generation =
-                gpu_reset_generation(device);
-            contexts[index].vm_root = root;
-            contexts[index].event_timestamps = event_timestamps;
-            contexts[index].graph_ib_pool = graph_ib_pool;
-            contexts[index].graph_exec_ib_pool = graph_exec_ib_pool;
-            contexts[index].page_table_pages = 1;
             contexts[index].active = true;
-            gpuva_init(&contexts[index].va_space);
-            u32 pool_generation = allocate_object_generation();
-            contexts[index].mem_pools[0] = (TgpuKmdMemPool) {
-                .active = true,
-                .is_default = true,
-                .reuse_follow_event = true,
-                .reuse_opportunistic = true,
-                .reuse_internal = true,
-                .generation = pool_generation,
-            };
-            contexts[index].default_mem_pool =
-                make_handle(0, pool_generation);
-            contexts[index].current_mem_pool =
-                contexts[index].default_mem_pool;
-            gpu_upload(device, root, zero_vm_table, sizeof(zero_vm_table));
-            if (gpu_vm_context_program(device, contexts[index].context_id,
-                                       root, generation,
-                                       true) != 0) {
+            if (context_resources_init(&contexts[index]) != TGPU_SUCCESS) {
                 contexts[index].active = false;
-                dma_free_pages(&contexts[index].graph_exec_ib_pool);
-                dma_free_pages(&contexts[index].graph_ib_pool);
-                dma_free_pages(&contexts[index].event_timestamps);
-                vram_free_ctrl(device, root, GPGPU_VM_TABLE_ALIGN);
+                contexts[index].owner = NULL;
                 spin_unlock_irqrestore(&contexts_lock, flags);
-                return TGPU_ERROR_INVALID;
+                return TGPU_ERROR_NO_MEMORY;
             }
             request->context = make_handle(index, generation);
+            if (make_current) {
+                owner->gpu_context_stack[
+                    owner->gpu_context_stack_depth++] = request->context;
+            }
             spin_unlock_irqrestore(&contexts_lock, flags);
             return TGPU_SUCCESS;
         }
@@ -2287,17 +2389,32 @@ static int context_create(TgpuContextRequest *request)
     spin_unlock_irqrestore(&contexts_lock, flags);
     return TGPU_ERROR_NO_MEMORY;
 }
-static int context_destroy(TgpuContextRequest *request)
+static int context_create(TgpuContextRequest *request)
 {
-    TgpuKmdContext *context = get_context(request->context);
+    return context_create_kind(request, TGPU_CONTEXT_KIND_REGULAR, true);
+}
+static int context_cleanup(TgpuKmdContext *context, TgpuContext handle,
+                           TaskControlBlock *owner, bool destroy_identity)
+{
     reg_t context_flags;
     reg_t vm_flags;
-    int status;
-    if (!context) {
+    int first_error = TGPU_SUCCESS;
+
+    if (!context || !owner) {
         return TGPU_ERROR_INVALID;
     }
+    context_flags = spin_lock_irqsave(&contexts_lock);
+    if (!context->active || context->owner != owner || context->closing ||
+        !context->resources_active) {
+        spin_unlock_irqrestore(&contexts_lock, context_flags);
+        return TGPU_ERROR_INVALID;
+    }
+    context->closing = true;
+    spin_unlock_irqrestore(&contexts_lock, context_flags);
     for (;;) {
         TgpuVmFence fence;
+        int status;
+
         vm_flags = spin_lock_irqsave(&context->vm_lock);
         fence = context->bind_count ? context->bind_submitted : 0;
         spin_unlock_irqrestore(&context->vm_lock, vm_flags);
@@ -2306,25 +2423,26 @@ static int context_destroy(TgpuContextRequest *request)
         }
         status = vm_fence_wait(context, fence);
         if (status != TGPU_SUCCESS) {
-            return status;
+            first_error = status;
+            break;
         }
     }
-    status = synchronize_context(context);
-    if (status != TGPU_SUCCESS) {
-        return status;
+    {
+        int status = synchronize_context(context);
+
+        if (first_error == TGPU_SUCCESS && status != TGPU_SUCCESS) {
+            first_error = status;
+        }
     }
-    /* Lifetime lock precedes the per-VM lock.  Mark inactive while both are
-     * held so timer-IRQ progress cannot enter a half-destroyed address space. */
     context_flags = spin_lock_irqsave(&contexts_lock);
     vm_flags = spin_lock_irqsave(&context->vm_lock);
-    if (!context->active || context->owner != task_current()) {
+    if (!context->active || context->owner != owner || !context->closing ||
+        !context->resources_active) {
         spin_unlock_irqrestore(&context->vm_lock, vm_flags);
         spin_unlock_irqrestore(&contexts_lock, context_flags);
         return TGPU_ERROR_INVALID;
     }
-    context->active = false;
-    /* Keep IRQs masked until vm_lock is released.  Restoring context_flags
-     * here would reopen the timer-IRQ recursion window while vm_lock is held. */
+    context->resources_active = false;
     spin_unlock_irqrestore(&contexts_lock, vm_flags);
     gpu_vm_context_program(context->device, context->context_id, context->vm_root,
                            context->vm_generation, false);
@@ -2333,6 +2451,8 @@ static int context_destroy(TgpuContextRequest *request)
             TgpuKmdMemory *memory = &context->memory[index];
 
             if (memory->managed) {
+                owner_managed_release(context, memory->gpu_va,
+                                      memory->mapped_size);
                 for (u32 block = 0;
                      block < memory->managed_block_count; block++) {
                     TgpuManagedBlock *managed =
@@ -2346,13 +2466,13 @@ static int context_destroy(TgpuContextRequest *request)
                     memset(managed, 0, sizeof(*managed));
                 }
             }
-            if (!context->memory[index].imported &&
-                vram_free(context->device, context->memory[index].physical_offset,
-                          context->memory[index].mapped_size) != 0) {
-                spin_unlock_irqrestore(&context->vm_lock, context_flags);
-                return TGPU_ERROR_INVALID;
+            if (!memory->imported &&
+                vram_free(context->device, memory->physical_offset,
+                          memory->mapped_size) != 0 &&
+                first_error == TGPU_SUCCESS) {
+                first_error = TGPU_ERROR_INVALID;
             }
-            context->memory[index].active = false;
+            memory->active = false;
         }
     }
     sfence_vma();
@@ -2362,27 +2482,43 @@ static int context_destroy(TgpuContextRequest *request)
     for (u32 l1 = 0; l1 < GPGPU_VM_TABLE_ENTRIES; l1++) {
         if (context->l2_table[l1] &&
             vram_free_ctrl(context->device, context->l2_table[l1],
-                           GPGPU_VM_TABLE_ALIGN) != 0) {
-            spin_unlock_irqrestore(&context->vm_lock, context_flags);
-            return TGPU_ERROR_INVALID;
+                           GPGPU_VM_TABLE_ALIGN) != 0 &&
+            first_error == TGPU_SUCCESS) {
+            first_error = TGPU_ERROR_INVALID;
         }
         context->l2_table[l1] = 0;
     }
-    if (vram_free_ctrl(context->device, context->vm_root, GPGPU_VM_TABLE_ALIGN) != 0) {
-        spin_unlock_irqrestore(&context->vm_lock, context_flags);
-        return TGPU_ERROR_INVALID;
+    if (context->vm_root &&
+        vram_free_ctrl(context->device, context->vm_root,
+                       GPGPU_VM_TABLE_ALIGN) != 0 &&
+        first_error == TGPU_SUCCESS) {
+        first_error = TGPU_ERROR_INVALID;
     }
     context->page_table_pages = 0;
     context->vm_root = 0;
     gpuva_init(&context->va_space);
     memset(context->reservations, 0, sizeof(context->reservations));
+    memset(context->binds, 0, sizeof(context->binds));
+    context->bind_head = 0;
+    context->bind_count = 0;
+    context->bind_submitted = 0;
+    context->bind_completed = 0;
+    context->bind_acknowledged = 0;
+    for (u32 index = 0; index < TGPU_ASYNC_COPY_SLOTS; index++) {
+        TgpuAsyncCopy *copy = &context->async_copies[index];
+
+        if (copy->active && copy->pool_pages) {
+            async_dma_free(copy->pool_page, copy->pool_pages);
+        }
+        memset(copy, 0, sizeof(*copy));
+    }
     for (u32 index = 0; index < TGPU_MAX_HOST_REGIONS; index++) {
         TgpuKmdHostMemory *host = &context->host_memory[index];
         if (!host->active) {
             continue;
         }
         if (host->allocated) {
-            PageTable_unmap_range(&context->owner->pagetable,
+            PageTable_unmap_range(&owner->pagetable,
                                   host->user_ptr, host->mapped_size);
             dma_free_pages(&host->buffer);
         }
@@ -2397,12 +2533,343 @@ static int context_destroy(TgpuContextRequest *request)
     memset(&context->graph_exec_ib_pool, 0,
            sizeof(context->graph_exec_ib_pool));
     memset(context->graph_ib_slots, 0, sizeof(context->graph_ib_slots));
-    context->owner = NULL;
+    memset(&context->default_queue, 0, sizeof(context->default_queue));
+    memset(context->streams, 0, sizeof(context->streams));
+    memset(context->events, 0, sizeof(context->events));
+    memset(context->graph_execs, 0, sizeof(context->graph_execs));
+    memset(context->mem_pools, 0, sizeof(context->mem_pools));
+    context->default_mem_pool = 0;
+    context->current_mem_pool = 0;
+    context->stream_enqueue_order = 0;
+    context->stream_schedule_cursor = 0;
+    context->next_graph_batch_id = 0;
+    context->enqueue_batch_id = 0;
+    context->defer_stream_schedule = false;
+    memset(context->kernel_mapped, 0, sizeof(context->kernel_mapped));
+    if (destroy_identity) {
+        for (u32 index = 0; index < owner->gpu_context_stack_depth;) {
+            if (owner->gpu_context_stack[index] == handle) {
+                for (u32 move = index + 1;
+                     move < owner->gpu_context_stack_depth; move++) {
+                    owner->gpu_context_stack[move - 1] =
+                        owner->gpu_context_stack[move];
+                }
+                owner->gpu_context_stack_depth--;
+                continue;
+            }
+            index++;
+        }
+        context->active = false;
+        context->owner = NULL;
+    } else {
+        context->resource_epoch = next_generation(context->resource_epoch);
+    }
+    context->closing = false;
     printk("GPUVM DESTROY PASS context=%d pt_pages=%d bos=0 vmas=%d\n",
            context->context_id, context->page_table_pages,
            context->va_space.node_count);
     spin_unlock_irqrestore(&context->vm_lock, context_flags);
+    return first_error;
+}
+
+static int context_destroy(TgpuContextRequest *request)
+{
+    TgpuKmdContext *context = get_context(request->context);
+
+    if (!context || context->kind == TGPU_CONTEXT_KIND_PRIMARY) {
+        return TGPU_ERROR_INVALID;
+    }
+    return context_cleanup(context, request->context, task_current(), true);
+}
+
+void gpu_umd_task_exit(TaskControlBlock *owner)
+{
+    if (!owner || owner != task_current()) {
+        return;
+    }
+    for (u32 index = 0; index < TGPU_MAX_CONTEXTS; index++) {
+        TgpuKmdContext *context = &contexts[index];
+        TgpuContext handle;
+        bool resources_active;
+        reg_t flags = spin_lock_irqsave(&contexts_lock);
+
+        if (!context->active || context->owner != owner ||
+            context->closing) {
+            spin_unlock_irqrestore(&contexts_lock, flags);
+            continue;
+        }
+        handle = make_handle(index, context->generation);
+        resources_active = context->resources_active;
+        if (!resources_active) {
+            context->active = false;
+            context->owner = NULL;
+            spin_unlock_irqrestore(&contexts_lock, flags);
+            continue;
+        }
+        spin_unlock_irqrestore(&contexts_lock, flags);
+        (void)context_cleanup(context, handle, owner, true);
+    }
+    owner->gpu_context_stack_depth = 0;
+}
+
+static int context_get_current(TgpuContextRequest *request)
+{
+    TaskControlBlock *task = task_current();
+
+    if (!task || request->reserved) {
+        return TGPU_ERROR_INVALID;
+    }
+    request->context = task->gpu_context_stack_depth
+        ? task->gpu_context_stack[task->gpu_context_stack_depth - 1U] : 0;
+    request->device = 0;
     return TGPU_SUCCESS;
+}
+
+static int context_push_current(TgpuContextRequest *request)
+{
+    TaskControlBlock *task = task_current();
+
+    if (!task || request->reserved || !request->context ||
+        !get_context_identity(request->context)) {
+        return TGPU_ERROR_INVALID;
+    }
+    if (task->gpu_context_stack_depth >= TGPU_CONTEXT_STACK_DEPTH) {
+        return TGPU_ERROR_BUSY;
+    }
+    task->gpu_context_stack[task->gpu_context_stack_depth++] =
+        request->context;
+    return TGPU_SUCCESS;
+}
+
+static int context_set_current(TgpuContextRequest *request)
+{
+    TaskControlBlock *task = task_current();
+
+    if (!task || request->reserved ||
+        (request->context && !get_context_identity(request->context))) {
+        return TGPU_ERROR_INVALID;
+    }
+    if (!request->context) {
+        if (task->gpu_context_stack_depth) {
+            task->gpu_context_stack_depth--;
+        }
+        return TGPU_SUCCESS;
+    }
+    if (task->gpu_context_stack_depth) {
+        task->gpu_context_stack[task->gpu_context_stack_depth - 1U] =
+            request->context;
+    } else {
+        task->gpu_context_stack[task->gpu_context_stack_depth++] =
+            request->context;
+    }
+    return TGPU_SUCCESS;
+}
+
+static int context_pop_current(TgpuContextRequest *request)
+{
+    TaskControlBlock *task = task_current();
+
+    if (!task || request->reserved || !task->gpu_context_stack_depth) {
+        return TGPU_ERROR_INVALID;
+    }
+    request->context = task->gpu_context_stack[
+        --task->gpu_context_stack_depth];
+    request->device = 0;
+    return TGPU_SUCCESS;
+}
+
+static int context_get_info(TgpuContextInfoRequest *request)
+{
+    TgpuKmdContext *context = get_context_identity(request->context);
+
+    if (!context || request->flags || request->retain_count) {
+        return TGPU_ERROR_INVALID;
+    }
+    request->device = context->device_ordinal;
+    request->kind = context->kind;
+    request->resources_active = context->resources_active;
+    request->resource_epoch = context->resource_epoch;
+    request->flags = 0;
+    request->retain_count = context->primary_retain_count;
+    return TGPU_SUCCESS;
+}
+
+static TgpuKmdContext *primary_context_find(TaskControlBlock *owner,
+                                            u32 device)
+{
+    u32 first = device * TGPU_CONTEXTS_PER_DEVICE;
+    u32 limit = first + TGPU_CONTEXTS_PER_DEVICE;
+
+    for (u32 index = first; index < limit; index++) {
+        if (contexts[index].active && !contexts[index].closing &&
+            contexts[index].owner == owner &&
+            contexts[index].kind == TGPU_CONTEXT_KIND_PRIMARY) {
+            return &contexts[index];
+        }
+    }
+    return NULL;
+}
+
+static int primary_context_retain(TgpuPrimaryContextRequest *request)
+{
+    TaskControlBlock *owner = task_current();
+    TgpuKmdContext *context;
+    reg_t flags;
+
+    if (!owner || request->device >= gpu_device_count() || request->flags ||
+        request->reserved) {
+        return TGPU_ERROR_INVALID;
+    }
+    flags = spin_lock_irqsave(&contexts_lock);
+    context = primary_context_find(owner, request->device);
+    if (context) {
+        if (!context->resources_active) {
+            context->closing = true;
+            int status = context_resources_init(context);
+
+            context->closing = false;
+            if (status != TGPU_SUCCESS) {
+                spin_unlock_irqrestore(&contexts_lock, flags);
+                return status;
+            }
+        }
+        context->primary_retain_count++;
+        request->context = make_handle(context - contexts,
+                                       context->generation);
+        request->active = context->resources_active;
+        request->resource_epoch = context->resource_epoch;
+        request->retain_count = context->primary_retain_count;
+        spin_unlock_irqrestore(&contexts_lock, flags);
+        return TGPU_SUCCESS;
+    }
+    spin_unlock_irqrestore(&contexts_lock, flags);
+    TgpuContextRequest create = {
+        .version = TGPU_UAPI_VERSION,
+        .device = request->device,
+    };
+    int status = context_create_kind(&create, TGPU_CONTEXT_KIND_PRIMARY,
+                                     false);
+    if (status == TGPU_SUCCESS) {
+        request->context = create.context;
+        request->active = 1;
+        request->resource_epoch = 1;
+        request->retain_count = 1;
+    }
+    return status;
+}
+
+static int primary_context_get_state(TgpuPrimaryContextRequest *request)
+{
+    TaskControlBlock *owner = task_current();
+    reg_t flags;
+
+    if (!owner || request->device >= gpu_device_count() || request->flags ||
+        request->reserved) {
+        return TGPU_ERROR_INVALID;
+    }
+    flags = spin_lock_irqsave(&contexts_lock);
+    TgpuKmdContext *context = primary_context_find(owner, request->device);
+    if (context) {
+        request->context = make_handle(context - contexts,
+                                       context->generation);
+        request->active = context->resources_active;
+        request->resource_epoch = context->resource_epoch;
+        request->retain_count = context->primary_retain_count;
+    } else {
+        request->context = 0;
+        request->active = 0;
+        request->resource_epoch = 0;
+        request->retain_count = 0;
+    }
+    spin_unlock_irqrestore(&contexts_lock, flags);
+    return TGPU_SUCCESS;
+}
+
+static int primary_context_release(TgpuPrimaryContextRequest *request)
+{
+    TaskControlBlock *owner = task_current();
+    TgpuKmdContext *context;
+    TgpuContext handle;
+    bool last;
+    reg_t flags;
+
+    if (!owner || request->device >= gpu_device_count() || request->flags ||
+        request->reserved) {
+        return TGPU_ERROR_INVALID;
+    }
+    flags = spin_lock_irqsave(&contexts_lock);
+    context = primary_context_find(owner, request->device);
+    if (!context || !context->primary_retain_count) {
+        spin_unlock_irqrestore(&contexts_lock, flags);
+        return TGPU_ERROR_INVALID;
+    }
+    context->primary_retain_count--;
+    handle = make_handle(context - contexts, context->generation);
+    last = context->primary_retain_count == 0;
+    request->context = handle;
+    request->active = context->resources_active;
+    request->resource_epoch = context->resource_epoch;
+    request->retain_count = context->primary_retain_count;
+    spin_unlock_irqrestore(&contexts_lock, flags);
+    if (last && context->resources_active) {
+        int status = context_cleanup(context, handle, owner, false);
+
+        request->active = context->resources_active;
+        request->resource_epoch = context->resource_epoch;
+        if (status != TGPU_SUCCESS) {
+            return status;
+        }
+    }
+    return TGPU_SUCCESS;
+}
+
+static int primary_context_reset(TgpuPrimaryContextRequest *request)
+{
+    TaskControlBlock *owner = task_current();
+    TgpuKmdContext *context;
+    TgpuContext handle;
+    reg_t flags;
+    int status;
+
+    if (!owner || request->device >= gpu_device_count() || request->flags ||
+        request->reserved) {
+        return TGPU_ERROR_INVALID;
+    }
+    flags = spin_lock_irqsave(&contexts_lock);
+    context = primary_context_find(owner, request->device);
+    if (!context) {
+        spin_unlock_irqrestore(&contexts_lock, flags);
+        return TGPU_ERROR_INVALID;
+    }
+    handle = make_handle(context - contexts, context->generation);
+    if (!context->resources_active) {
+        context->resource_epoch = next_generation(context->resource_epoch);
+        request->context = handle;
+        request->resource_epoch = context->resource_epoch;
+        request->retain_count = context->primary_retain_count;
+        request->active = 0;
+        spin_unlock_irqrestore(&contexts_lock, flags);
+        return TGPU_SUCCESS;
+    }
+    spin_unlock_irqrestore(&contexts_lock, flags);
+    status = context_cleanup(context, handle, owner, false);
+    flags = spin_lock_irqsave(&contexts_lock);
+    if (context->active && context->owner == owner &&
+        !context->resources_active && !context->closing) {
+        context->closing = true;
+        int init_status = context_resources_init(context);
+
+        context->closing = false;
+        if (status == TGPU_SUCCESS) {
+            status = init_status;
+        }
+    }
+    request->context = handle;
+    request->resource_epoch = context->resource_epoch;
+    request->retain_count = context->primary_retain_count;
+    request->active = context->resources_active;
+    spin_unlock_irqrestore(&contexts_lock, flags);
+    return status;
 }
 static int host_allocation_order(u64 size, u32 *order, u64 *mapped_size)
 {
@@ -2567,6 +3034,7 @@ static void managed_alloc_rollback_locked(
     memory->managed_reservation = 0;
     memory->legacy_reservation = 0;
     memory->gpu_va = 0;
+    owner_managed_release(context, address, mapped);
     reservation_destroy(context, reservation);
     memory_destroy_object(context, handle);
 }
@@ -2624,6 +3092,9 @@ static int managed_alloc(TgpuManagedRequest *request)
                                 mapped) != TGPU_SUCCESS) {
             continue;
         }
+        if (!owner_managed_reserve(context, address, mapped)) {
+            continue;
+        }
         status = reservation_create(context, &candidate, mapped,
                                     TGPU_MANAGED_BLOCK_SIZE,
                                     TGPU_VA_FIXED, &reservation);
@@ -2631,6 +3102,7 @@ static int managed_alloc(TgpuManagedRequest *request)
             address = candidate;
             break;
         }
+        owner_managed_release(context, address, mapped);
     }
     if (!reservation) {
         spin_unlock_irqrestore(&context->vm_lock, flags);
@@ -2638,6 +3110,7 @@ static int managed_alloc(TgpuManagedRequest *request)
     }
     status = memory_create_object(context, request->size, false, &handle);
     if (status != TGPU_SUCCESS) {
+        owner_managed_release(context, address, mapped);
         reservation_destroy(context, reservation);
         spin_unlock_irqrestore(&context->vm_lock, flags);
         return status;
@@ -2656,6 +3129,7 @@ static int managed_alloc(TgpuManagedRequest *request)
         memory->legacy_reservation = 0;
         memory->managed_reservation = 0;
         memory->managed = false;
+        owner_managed_release(context, address, mapped);
         memory_destroy_object(context, handle);
         reservation_destroy(context, reservation);
         spin_unlock_irqrestore(&context->vm_lock, flags);
@@ -3375,6 +3849,7 @@ static int memory_free(TgpuMemoryRequest *request)
         memory->legacy_reservation = 0;
         memory->managed_reservation = 0;
         memory->gpu_va = 0;
+        owner_managed_release(context, managed_va, managed_size);
         status = reservation_destroy(context, managed_reservation);
         status = status == TGPU_SUCCESS
             ? memory_destroy_object(context, handle) : status;
@@ -4292,8 +4767,7 @@ static int async_copy_finalize_through(TgpuKmdContext *context,
         int status;
         reg_t flags = spin_lock_irqsave(&context->vm_lock);
         TgpuAsyncCopy *copy = &context->async_copies[index];
-        if (!copy->active || !copy->submitted ||
-            copy->fence.seqno > seqno) {
+        if (!copy->active || !copy->submitted) {
             spin_unlock_irqrestore(&context->vm_lock, flags);
             continue;
         }
@@ -4337,8 +4811,8 @@ static int async_copy_finalize_through(TgpuKmdContext *context,
             first_error = status;
         }
     }
-    return first_error != TGPU_SUCCESS ? first_error :
-           saw_not_ready ? TGPU_ERROR_NOT_READY : TGPU_SUCCESS;
+    (void)saw_not_ready;
+    return first_error;
 }
 static TgpuAsyncCopy *async_copy_reserve_locked(
     TgpuKmdContext *context, u32 kind, TgpuMemory memory,
@@ -5475,8 +5949,11 @@ static int graph_instantiate(TgpuGraphInstantiateRequest *request)
                                            scratch_flags);
                     return status;
                 }
-                resident &= executable->nodes[node].type !=
-                            TGPU_GRAPH_NODE_EVENT_RECORD;
+                /* Only a pure compute graph is one resident Compute IB.
+                 * Copy/Event graphs are queued as engine-homogeneous
+                 * segments so a DMA descriptor never runs on Compute. */
+                resident &= executable->nodes[node].type ==
+                            TGPU_GRAPH_NODE_KERNEL;
             }
             for (u32 node = 0; node < request->node_count; node++) {
                 graph_node_reference_locked(
@@ -5755,6 +6232,15 @@ static int handle_##name(TgpuRequest *request) \
 { return function(&request->member); }
 REQUEST_HANDLER(context_create, context, context_create)
 REQUEST_HANDLER(context_destroy, context, context_destroy)
+REQUEST_HANDLER(context_get_current, context, context_get_current)
+REQUEST_HANDLER(context_set_current, context, context_set_current)
+REQUEST_HANDLER(context_push_current, context, context_push_current)
+REQUEST_HANDLER(context_pop_current, context, context_pop_current)
+REQUEST_HANDLER(context_get_info, context_info, context_get_info)
+REQUEST_HANDLER(primary_retain, primary_context, primary_context_retain)
+REQUEST_HANDLER(primary_release, primary_context, primary_context_release)
+REQUEST_HANDLER(primary_reset, primary_context, primary_context_reset)
+REQUEST_HANDLER(primary_get_state, primary_context, primary_context_get_state)
 REQUEST_HANDLER(memory_alloc, memory, memory_alloc)
 REQUEST_HANDLER(memory_free, memory, memory_free)
 REQUEST_HANDLER(memory_alloc_async, memory_alloc_async, memory_alloc_async)
@@ -5824,7 +6310,8 @@ static int handle_device_get(TgpuRequest *request)
         TGPU_CAP_MEMCPY_2D_ASYNC | TGPU_CAP_HOST_PINNED |
         TGPU_CAP_EVENT_MARKER | TGPU_CAP_EVENT_TIMING |
         TGPU_CAP_GRAPH | TGPU_CAP_PRELOAD_IMPORT |
-        TGPU_CAP_MANAGED_MEMORY | TGPU_CAP_MEMORY_POOLS;
+        TGPU_CAP_MANAGED_MEMORY | TGPU_CAP_MEMORY_POOLS |
+        TGPU_CAP_CONTEXT_CURRENT | TGPU_CAP_PRIMARY_CONTEXT;
     if (gpu_trace_enabled(gpu_device_get(ordinal))) {
         request->properties.capabilities |= TGPU_CAP_TRACE_MARKER;
     }
@@ -5868,8 +6355,7 @@ typedef struct {
 static int handle_trace_begin(TgpuRequest *request);
 #define OPERATION(op, type, handler) \
     [op] = { sizeof(type), handler }
-static const TgpuOperationMetadata operations[
-    TGPU_OP_TRACE_BEGIN + 1] = {
+static const TgpuOperationMetadata operations[TGPU_OP_COUNT] = {
     OPERATION(TGPU_OP_DEVICE_GET, TgpuDeviceProperties, handle_device_get),
     OPERATION(TGPU_OP_CONTEXT_CREATE, TgpuContextRequest, handle_context_create),
     OPERATION(TGPU_OP_CONTEXT_DESTROY, TgpuContextRequest, handle_context_destroy),
@@ -5923,6 +6409,15 @@ static const TgpuOperationMetadata operations[
     OPERATION(TGPU_OP_DEVICE_SET_MEM_POOL, TgpuMemPoolRequest, handle_device_set_mem_pool),
     OPERATION(TGPU_OP_DEVICE_GET_MEM_POOL, TgpuMemPoolRequest, handle_device_get_mem_pool),
     OPERATION(TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL, TgpuMemPoolRequest, handle_device_get_default_mem_pool),
+    OPERATION(TGPU_OP_CONTEXT_GET_CURRENT, TgpuContextRequest, handle_context_get_current),
+    OPERATION(TGPU_OP_CONTEXT_SET_CURRENT, TgpuContextRequest, handle_context_set_current),
+    OPERATION(TGPU_OP_CONTEXT_PUSH_CURRENT, TgpuContextRequest, handle_context_push_current),
+    OPERATION(TGPU_OP_CONTEXT_POP_CURRENT, TgpuContextRequest, handle_context_pop_current),
+    OPERATION(TGPU_OP_CONTEXT_GET_INFO, TgpuContextInfoRequest, handle_context_get_info),
+    OPERATION(TGPU_OP_PRIMARY_CONTEXT_RETAIN, TgpuPrimaryContextRequest, handle_primary_retain),
+    OPERATION(TGPU_OP_PRIMARY_CONTEXT_RELEASE, TgpuPrimaryContextRequest, handle_primary_release),
+    OPERATION(TGPU_OP_PRIMARY_CONTEXT_RESET, TgpuPrimaryContextRequest, handle_primary_reset),
+    OPERATION(TGPU_OP_PRIMARY_CONTEXT_GET_STATE, TgpuPrimaryContextRequest, handle_primary_get_state),
     OPERATION(TGPU_OP_TRACE_BEGIN, TgpuTraceBeginRequest,
               handle_trace_begin),
 };
@@ -6009,7 +6504,7 @@ int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size)
     TgpuRequest request;
     TgpuKmdContext *trace_context;
     TgpuStream trace_stream = 0;
-    size_t expected = operation <= TGPU_OP_TRACE_BEGIN
+    size_t expected = operation < TGPU_OP_COUNT
                     ? operations[operation].size : 0;
     int status;
     gpu_trace_syscall_end(TGPU_ERROR_INVALID);

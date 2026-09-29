@@ -101,6 +101,7 @@ tgpuError_t tgpuSetDevice(int device);
 tgpuError_t tgpuGetDevice(int *device);
 tgpuError_t tgpuGetCurrentContext(TgpuContext *context);
 tgpuError_t tgpuDeviceSynchronize(void);
+tgpuError_t tgpuDeviceReset(void);
 
 tgpuError_t tgpuRuntimeMalloc(void **device_pointer, size_t size);
 tgpuError_t tgpuRuntimeMallocManaged(void **pointer, size_t size);

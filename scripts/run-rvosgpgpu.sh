@@ -56,7 +56,12 @@ for ((ordinal = 0; ordinal < DEVICE_COUNT; ordinal++)); do
     )
 done
 serial_text() {
-    tr -d '\000\r' < "$SERIAL"
+    local status=0
+
+    tr -d '\000\r' < "$SERIAL" || status=$?
+    # grep -q deliberately closes a large serial stream after its first
+    # match.  Treat only that expected SIGPIPE as a successful producer exit.
+    [ "$status" -eq 0 ] || [ "$status" -eq 141 ]
 }
 "$QEMU" -M quard-star -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
@@ -121,7 +126,7 @@ serial_text |
 serial_text |
     grep -Eq '^QWEN PERF mode=challenge .*decode_tps_milli=[1-9][0-9]* '
 serial_text |
-    grep -Eq '^QWEN USER PASS execution=user graph_count=1 layers_per_graph=24 nodes_per_graph=221 control_graphs=0 queue_depth=64$'
+    grep -Eq '^QWEN USER PASS execution=user graph_count=1 layers_per_graph=24 nodes_per_graph=219 control_graphs=0 queue_depth=64$'
 serial_text |
     grep -Eq '^QWEN GRAPH mode=regression execution=user .*saved=[1-9][0-9]* .*waits=[1-9][0-9]*$'
 
@@ -151,7 +156,7 @@ until serial_text |
 done
 umd_deadline=$((SECONDS + 15))
 until serial_text |
-    grep -Eq '^GPU UMD PASS abi=12 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=13 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -aq '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1
@@ -164,7 +169,43 @@ until serial_text |
 done
 cuda_facade_deadline=$((SECONDS + 60))
 until serial_text |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=15 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
+    grep -Eq '^TGPU CONTEXT PASS cold=0 regular=stack-set-push-pop runtime=adopts-driver-current-revives-primary primary=same-handle-no-push-release-no-pop-reset epoch=[1-9][0-9]*$'; do
+    if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
+        echo 'ERROR: tgpu context lifecycle test failed' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$cuda_facade_deadline" ]; then
+        echo 'ERROR: timed out waiting for tgpu context lifecycle gate' >&2
+        exit 1
+    fi
+    sleep 1
+done
+until serial_text |
+    grep -Eq '^TGPU DUAL ENGINE WORKLOAD PASS rv32_grid=32768 copy_bytes=8388608 values=verified$'; do
+    if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
+        echo 'ERROR: tgpu dual-engine workload failed' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$cuda_facade_deadline" ]; then
+        echo 'ERROR: timed out waiting for tgpu dual-engine workload gate' >&2
+        exit 1
+    fi
+    sleep 1
+done
+until serial_text |
+    grep -Eq '^TGPU HOST FAST WORKLOAD PASS inner=1024 columns=2048 copy_bytes=8388608 values=verified$'; do
+    if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
+        echo 'ERROR: tgpu Host Fast/Copy workload failed' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$cuda_facade_deadline" ]; then
+        echo 'ERROR: timed out waiting for tgpu Host Fast/Copy workload gate' >&2
+        exit 1
+    fi
+    sleep 1
+done
+until serial_text |
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=16 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
     if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1
@@ -230,6 +271,8 @@ if [ "$GPU_TRACE" = 1 ]; then
     "$ROOT/scripts/export-gpgpu-trace.py" \
         "$GPU_TRACE_DIR"/gpgpu-trace-device-*.ndjson \
         -o "$GPU_TRACE_DIR/gpgpu-trace.json" \
-        --expect-devices "$DEVICE_COUNT" --require-lossless
+        --expect-devices "$DEVICE_COUNT" --require-lossless \
+        --require-complete --require-rv32-copy-overlap \
+        --require-host-fast-copy-overlap
     printf 'GPU_TRACE_PATH=%s\n' "$GPU_TRACE_DIR/gpgpu-trace.json"
 fi

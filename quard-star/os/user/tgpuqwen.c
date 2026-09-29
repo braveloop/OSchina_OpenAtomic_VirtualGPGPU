@@ -23,7 +23,7 @@
 #define QWEN_CONTROL_ARG_SLOTS 3U
 #define QWEN_CONTROL_BYTES QWEN_GRAPH_ARG_BYTES
 #define QWEN_TOKEN_GRAPH_NODES \
-    (1U + 1U + QWEN_LAYERS * QWEN_LAYER_NODES + 2U + 1U)
+    (1U + QWEN_LAYERS * QWEN_LAYER_NODES + 2U)
 
 enum {
     QWEN_CONTROL_EMBEDDING_ARGS = 0,
@@ -339,9 +339,6 @@ static int instantiate_token_graph(void)
     }
     if (tgpuStreamBeginCapture(workspace.stream,
                                tgpuStreamCaptureModeGlobal) != tgpuSuccess ||
-        tgpuMemcpyAsync(workspace.decode_state, workspace.control_host,
-                        sizeof(TgpuDecodeState), tgpuMemcpyHostToDevice,
-                        workspace.stream) != tgpuSuccess ||
         tgpuLaunchKernelById(
             GPU_KERNEL_EMBEDDING_LOOKUP,
             control_arg(QWEN_CONTROL_EMBEDDING_ARGS),
@@ -367,10 +364,6 @@ static int instantiate_token_graph(void)
             TGPU_BLOCK(32, 1, 1),
             GPGPU_FAST_KERNEL_MAGIC | GPGPU_FAST_LM_HEAD_ARGMAX,
             workspace.stream) != tgpuSuccess ||
-        tgpuMemcpyAsync(workspace.control_host, workspace.decode_state,
-                        sizeof(TgpuDecodeState),
-                        tgpuMemcpyDeviceToHost, workspace.stream) !=
-            tgpuSuccess ||
         tgpuStreamEndCapture(workspace.stream, &graph) != tgpuSuccess) {
         return -1;
     }
@@ -476,7 +469,14 @@ static int qwen_step(u32 input_token, u32 position, u32 *next_token)
     state->token_position = position;
     state->input_token = input_token;
     state->output_token = 0;
-    if (launch_graph_with_backpressure(workspace.token_exec) != 0 ||
+    if (tgpuMemcpyAsync(workspace.decode_state, workspace.control_host,
+                        sizeof(TgpuDecodeState), tgpuMemcpyHostToDevice,
+                        workspace.stream) != tgpuSuccess ||
+        launch_graph_with_backpressure(workspace.token_exec) != 0 ||
+        tgpuMemcpyAsync(workspace.control_host, workspace.decode_state,
+                        sizeof(TgpuDecodeState),
+                        tgpuMemcpyDeviceToHost, workspace.stream) !=
+            tgpuSuccess ||
         tgpuStreamSynchronize(workspace.stream) != tgpuSuccess) {
         return -1;
     }

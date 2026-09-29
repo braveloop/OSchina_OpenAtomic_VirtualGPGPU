@@ -14,7 +14,7 @@ cd "$SHELL_FOLDER/qemu-8.0.2"
 
 # 某些解压/复制工具会丢失 QEMU 子项目中的相对符号链接。QEMU 8 的
 # libvhost-user 与 libvduse 都需要这两个公共头；在离线环境中直接从
-# 主源码树物化一份，保证 P02 的基线构建不依赖原始归档保留 symlink。
+# 主源码树物化一份，保证基线构建不依赖原始归档保留 symlink。
 for subproject in libvhost-user libvduse; do
 	for header in atomic.h compiler.h; do
 		target="$SHELL_FOLDER/qemu-8.0.2/subprojects/$subproject/include/$header"
@@ -142,4 +142,3 @@ dd of=fw.bin bs=1k conv=notrunc seek=4K if=$SHELL_FOLDER/output/trusted_domain/t
 #dd of=fw.bin bs=1k conv=notrunc seek=8K if=$SHELL_FOLDER/output/uboot/u-boot.bin
 # 写入 os.bin,地址偏移量为 1K*8K =  0x800000
 dd of=fw.bin bs=1k conv=notrunc seek=8K if=$SHELL_FOLDER/output/os/os.bin
-

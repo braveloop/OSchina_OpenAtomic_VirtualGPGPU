@@ -13,12 +13,358 @@
 #define TGPU_GRAPH_BENCH_ROUNDS 8U
 #define TGPU_GRAPH_BENCH_NODES 12U
 #define TGPU_TEST_MAX_DEVICES 6
+#define TGPU_OVERLAP_COPY_BYTES (8U * 1024U * 1024U)
+#define TGPU_OVERLAP_GRID_BLOCKS 32768U
+#define TGPU_FAST_OVERLAP_INNER 1024U
+#define TGPU_FAST_OVERLAP_COLUMNS 2048U
+#define TGPU_FAST_OVERLAP_WEIGHT_BYTES \
+    (TGPU_FAST_OVERLAP_INNER * TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32))
 
 typedef struct {
     u32 a;
     u32 b;
     u32 c;
 } TgpuFacadeVecAddArgs;
+
+static int run_context_test(void)
+{
+    TgpuContext current = 1;
+    TgpuContext a = 0;
+    TgpuContext b = 0;
+    TgpuContext popped = 0;
+    TgpuContext primary0 = 0;
+    TgpuContext primary1 = 0;
+    TgpuContextInfoRequest info;
+    TgpuPrimaryContextRequest state;
+    void *regular_a = NULL;
+    void *regular_b = NULL;
+    void *regular_c = NULL;
+    void *regular_args = NULL;
+    tgpuStream_t regular_stream = 0;
+    tgpuEvent_t regular_event = 0;
+    u32 host_a[4] = { 1, 2, 3, 4 };
+    u32 host_b[4] = { 10, 20, 30, 40 };
+    u32 host_c[4] = { 0 };
+    TgpuFacadeVecAddArgs regular_launch;
+    void *stale_primary_memory = NULL;
+    void *fresh_primary_memory = NULL;
+    u32 primary_epoch;
+
+    if (tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != 0 ||
+        tgpuContextCreateOnDevice(&a, 0) != TGPU_SUCCESS ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != a ||
+        tgpuContextCreateOnDevice(&b, 0) != TGPU_SUCCESS ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != b ||
+        tgpuContextPopCurrent(&popped) != TGPU_SUCCESS || popped != b ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != a ||
+        tgpuContextPushCurrent(b) != TGPU_SUCCESS ||
+        tgpuContextSetCurrent(a) != TGPU_SUCCESS ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != a ||
+        tgpuContextGetInfo(a, &info) != TGPU_SUCCESS ||
+        info.device != 0 || info.kind != TGPU_CONTEXT_KIND_REGULAR ||
+        !info.resources_active || !info.resource_epoch ||
+        tgpuMalloc(&regular_a, sizeof(host_a)) != tgpuSuccess ||
+        tgpuMalloc(&regular_b, sizeof(host_b)) != tgpuSuccess ||
+        tgpuMalloc(&regular_c, sizeof(host_c)) != tgpuSuccess ||
+        tgpuMalloc(&regular_args, sizeof(regular_launch)) != tgpuSuccess ||
+        tgpuStreamCreate(&regular_stream) != tgpuSuccess ||
+        tgpuEventCreate(&regular_event) != tgpuSuccess) {
+        return -1;
+    }
+    regular_launch = (TgpuFacadeVecAddArgs) {
+        .a = (u32)(u64)regular_a,
+        .b = (u32)(u64)regular_b,
+        .c = (u32)(u64)regular_c,
+    };
+    if (tgpuMemcpyAsync(regular_a, host_a, sizeof(host_a),
+                        tgpuMemcpyHostToDevice, regular_stream) !=
+            tgpuSuccess ||
+        tgpuMemcpyAsync(regular_b, host_b, sizeof(host_b),
+                        tgpuMemcpyHostToDevice, regular_stream) !=
+            tgpuSuccess ||
+        tgpuMemcpyAsync(regular_args, &regular_launch,
+                        sizeof(regular_launch), tgpuMemcpyHostToDevice,
+                        regular_stream) != tgpuSuccess ||
+        tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, regular_args,
+                             TGPU_GRID(1, 1, 1), TGPU_BLOCK(4, 1, 1),
+                             0, regular_stream) != tgpuSuccess ||
+        tgpuEventRecord(regular_event, regular_stream) != tgpuSuccess ||
+        tgpuEventSynchronize(regular_event) != tgpuSuccess ||
+        tgpuMemcpy(host_c, regular_c, sizeof(host_c),
+                   tgpuMemcpyDeviceToHost) != tgpuSuccess ||
+        host_c[0] != 11 || host_c[1] != 22 ||
+        host_c[2] != 33 || host_c[3] != 44 ||
+        tgpuEventDestroy(regular_event) != tgpuSuccess ||
+        tgpuStreamDestroy(regular_stream) != tgpuSuccess ||
+        tgpuFree(regular_args) != tgpuSuccess ||
+        tgpuFree(regular_c) != tgpuSuccess ||
+        tgpuFree(regular_b) != tgpuSuccess ||
+        tgpuFree(regular_a) != tgpuSuccess) {
+        return -1;
+    }
+    for (u32 depth = 2; depth < TGPU_CONTEXT_STACK_DEPTH; depth++) {
+        if (tgpuContextPushCurrent(a) != TGPU_SUCCESS) {
+            return -1;
+        }
+    }
+    if (tgpuContextPushCurrent(a) != TGPU_ERROR_BUSY ||
+        tgpuContextDestroy(b) != TGPU_SUCCESS ||
+        tgpuContextDestroy(a) != TGPU_SUCCESS ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != 0 ||
+        tgpuDevicePrimaryContextRetain(&primary0, 0) != TGPU_SUCCESS ||
+        tgpuDevicePrimaryContextRetain(&primary1, 0) != TGPU_SUCCESS ||
+        primary0 != primary1 ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != 0 ||
+        tgpuDevicePrimaryContextGetState(0, &state) != TGPU_SUCCESS ||
+        state.context != primary0 || state.retain_count != 2 ||
+        !state.active || !state.resource_epoch) {
+        return -1;
+    }
+    primary_epoch = state.resource_epoch;
+    if (tgpuDevicePrimaryContextRelease(0) != TGPU_SUCCESS ||
+        tgpuDevicePrimaryContextGetState(0, &state) != TGPU_SUCCESS ||
+        state.context != primary0 || state.retain_count != 1 ||
+        !state.active || state.resource_epoch != primary_epoch ||
+        tgpuDevicePrimaryContextRelease(0) != TGPU_SUCCESS ||
+        tgpuDevicePrimaryContextGetState(0, &state) != TGPU_SUCCESS ||
+        state.retain_count != 0 || state.active ||
+        state.resource_epoch == primary_epoch) {
+        return -1;
+    }
+    primary_epoch = state.resource_epoch;
+    if (tgpuContextSetCurrent(primary0) != TGPU_SUCCESS ||
+        tgpuMalloc(&stale_primary_memory, sizeof(u32)) != tgpuSuccess ||
+        tgpuContextGetInfo(primary0, &info) != TGPU_SUCCESS ||
+        info.resource_epoch != primary_epoch || !info.resources_active ||
+        tgpuDevicePrimaryContextGetState(0, &state) != TGPU_SUCCESS ||
+        state.context != primary0 || state.retain_count != 1 ||
+        !state.active) {
+        return -1;
+    }
+    primary_epoch = info.resource_epoch;
+    if (tgpuDevicePrimaryContextReset(0) != TGPU_SUCCESS ||
+        tgpuContextGetInfo(primary0, &info) != TGPU_SUCCESS ||
+        info.resource_epoch == primary_epoch || !info.resources_active ||
+        tgpuFree(stale_primary_memory) != tgpuErrorInvalidValue ||
+        tgpuMalloc(&fresh_primary_memory, sizeof(u32)) != tgpuSuccess ||
+        tgpuFree(fresh_primary_memory) != tgpuSuccess) {
+        return -2;
+    }
+    primary_epoch = info.resource_epoch;
+    if (tgpuDevicePrimaryContextRelease(0) != TGPU_SUCCESS ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS ||
+        current != primary0 ||
+        tgpuContextGetInfo(primary0, &info) != TGPU_SUCCESS ||
+        info.resources_active || info.resource_epoch == primary_epoch ||
+        tgpuContextSetCurrent(0) != TGPU_SUCCESS ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS || current != 0 ||
+        (primary_epoch = info.resource_epoch) == 0 ||
+        tgpuSetDevice(0) != tgpuSuccess ||
+        tgpuContextGetCurrent(&current) != TGPU_SUCCESS ||
+        current != primary0 ||
+        tgpuContextGetInfo(primary0, &info) != TGPU_SUCCESS ||
+        !info.resources_active || info.resource_epoch != primary_epoch) {
+        return -2;
+    }
+    printf("TGPU CONTEXT PASS cold=0 regular=stack-set-push-pop "
+           "runtime=adopts-driver-current-revives-primary "
+           "primary=same-handle-no-push-release-no-pop-reset epoch=%d\n",
+           info.resource_epoch);
+    return 0;
+}
+
+static int run_dual_engine_workload(void)
+{
+    tgpuStream_t compute_stream = 0;
+    tgpuStream_t copy_stream = 0;
+    void *a_device = NULL;
+    void *b_device = NULL;
+    void *c_device = NULL;
+    void *args_device = NULL;
+    void *copy_device = NULL;
+    void *fast_input_device = NULL;
+    void *fast_weight_device = NULL;
+    void *fast_bias_device = NULL;
+    void *fast_output_device = NULL;
+    void *fast_args_device = NULL;
+    u8 *copy_source = NULL;
+    u8 *copy_result = NULL;
+    u32 *fast_input = NULL;
+    u32 *fast_weight = NULL;
+    u32 *fast_bias = NULL;
+    u32 *fast_output = NULL;
+    u32 a[32];
+    u32 b[32];
+    u32 c[32] = { 0 };
+    TgpuFacadeVecAddArgs arguments;
+    u32 fast_args[8];
+
+    if (tgpuSetDevice(0) != tgpuSuccess ||
+        tgpuStreamCreateWithFlags(&compute_stream,
+                                  tgpuStreamNonBlocking) != tgpuSuccess ||
+        tgpuStreamCreateWithFlags(&copy_stream,
+                                  tgpuStreamNonBlocking) != tgpuSuccess ||
+        tgpuMalloc(&a_device, sizeof(a)) != tgpuSuccess ||
+        tgpuMalloc(&b_device, sizeof(b)) != tgpuSuccess ||
+        tgpuMalloc(&c_device, sizeof(c)) != tgpuSuccess ||
+        tgpuMalloc(&args_device, sizeof(arguments)) != tgpuSuccess ||
+        tgpuMalloc(&copy_device, TGPU_OVERLAP_COPY_BYTES) != tgpuSuccess ||
+        tgpuMallocHost(&copy_source, TGPU_OVERLAP_COPY_BYTES) != tgpuSuccess ||
+        tgpuMallocHost(&copy_result, TGPU_OVERLAP_COPY_BYTES) != tgpuSuccess) {
+        return -1;
+    }
+    for (u32 index = 0; index < 32; index++) {
+        a[index] = index + 1U;
+        b[index] = 100U - index;
+    }
+    memset(copy_source, 0x6d, TGPU_OVERLAP_COPY_BYTES);
+    memset(copy_result, 0, TGPU_OVERLAP_COPY_BYTES);
+    arguments = (TgpuFacadeVecAddArgs) {
+        .a = (u32)(u64)a_device,
+        .b = (u32)(u64)b_device,
+        .c = (u32)(u64)c_device,
+    };
+    if (tgpuMemcpy(a_device, a, sizeof(a), tgpuMemcpyHostToDevice) !=
+            tgpuSuccess ||
+        tgpuMemcpy(b_device, b, sizeof(b), tgpuMemcpyHostToDevice) !=
+            tgpuSuccess ||
+        tgpuMemcpy(args_device, &arguments, sizeof(arguments),
+                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuLaunchKernelById(GPU_KERNEL_VEC_ADD, args_device,
+                             TGPU_GRID(TGPU_OVERLAP_GRID_BLOCKS, 1, 1),
+                             TGPU_BLOCK(32, 1, 1), 0,
+                             compute_stream) != tgpuSuccess ||
+        tgpuMemcpyAsync(copy_device, copy_source, TGPU_OVERLAP_COPY_BYTES,
+                        tgpuMemcpyHostToDevice, copy_stream) != tgpuSuccess ||
+        tgpuStreamSynchronize(copy_stream) != tgpuSuccess ||
+        tgpuStreamSynchronize(compute_stream) != tgpuSuccess ||
+        tgpuMemcpyAsync(copy_result, copy_device, TGPU_OVERLAP_COPY_BYTES,
+                        tgpuMemcpyDeviceToHost, copy_stream) != tgpuSuccess ||
+        tgpuStreamSynchronize(copy_stream) != tgpuSuccess ||
+        tgpuMemcpy(c, c_device, sizeof(c), tgpuMemcpyDeviceToHost) !=
+            tgpuSuccess) {
+        return -2;
+    }
+    for (u32 index = 0; index < 32; index++) {
+        if (c[index] != 101U) {
+            return -3;
+        }
+    }
+    for (u32 offset = 0; offset < TGPU_OVERLAP_COPY_BYTES;
+         offset += 64U * 1024U) {
+        if (copy_result[offset] != 0x6dU) {
+            return -4;
+        }
+    }
+    if (copy_result[TGPU_OVERLAP_COPY_BYTES - 1] != 0x6dU) {
+        return -4;
+    }
+    if (tgpuFree(args_device) != tgpuSuccess ||
+        tgpuFree(c_device) != tgpuSuccess ||
+        tgpuFree(b_device) != tgpuSuccess ||
+        tgpuFree(a_device) != tgpuSuccess ||
+        tgpuMalloc(&fast_input_device,
+                   TGPU_FAST_OVERLAP_INNER * sizeof(u32)) != tgpuSuccess ||
+        tgpuMalloc(&fast_weight_device,
+                   TGPU_FAST_OVERLAP_WEIGHT_BYTES) != tgpuSuccess ||
+        tgpuMalloc(&fast_bias_device,
+                   TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess ||
+        tgpuMalloc(&fast_output_device,
+                   TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess ||
+        tgpuMalloc(&fast_args_device, sizeof(fast_args)) != tgpuSuccess ||
+        tgpuMallocHost(&fast_input,
+                       TGPU_FAST_OVERLAP_INNER * sizeof(u32)) != tgpuSuccess ||
+        tgpuMallocHost(&fast_bias,
+                       TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess ||
+        tgpuMallocHost(&fast_output,
+                       TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess) {
+        return -5;
+    }
+
+    /* Reuse the completed Copy readback staging allocation for the zero
+     * weights.  Keeping a third 8 MiB physically-contiguous host allocation
+     * alive is unnecessary and can exhaust the guest's bounded DMA pool. */
+    fast_weight = (u32 *)copy_result;
+    memset(fast_input, 0, TGPU_FAST_OVERLAP_INNER * sizeof(u32));
+    memset(fast_weight, 0, TGPU_FAST_OVERLAP_WEIGHT_BYTES);
+    memset(fast_output, 0, TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32));
+    for (u32 column = 0; column < TGPU_FAST_OVERLAP_COLUMNS; column++) {
+        fast_bias[column] = 0x3f800000U;
+    }
+    fast_args[0] = (u32)(u64)fast_input_device;
+    fast_args[1] = (u32)(u64)fast_weight_device;
+    fast_args[2] = (u32)(u64)fast_output_device;
+    fast_args[3] = 1;
+    fast_args[4] = TGPU_FAST_OVERLAP_INNER;
+    fast_args[5] = TGPU_FAST_OVERLAP_COLUMNS;
+    fast_args[6] = (u32)(u64)fast_bias_device;
+    fast_args[7] = GPGPU_FAST_ROLE_O_PROJ;
+    memset(copy_source, 0x4f, TGPU_OVERLAP_COPY_BYTES);
+    memset(copy_result, 0, TGPU_OVERLAP_COPY_BYTES);
+    if (tgpuMemcpy(fast_input_device, fast_input,
+                   TGPU_FAST_OVERLAP_INNER * sizeof(u32),
+                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuMemcpy(fast_weight_device, fast_weight,
+                   TGPU_FAST_OVERLAP_WEIGHT_BYTES,
+                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuMemcpy(fast_bias_device, fast_bias,
+                   TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32),
+                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuMemcpy(fast_args_device, fast_args, sizeof(fast_args),
+                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
+        tgpuLaunchKernelById(
+            GPU_KERNEL_GEMM, fast_args_device,
+            TGPU_GRID(TGPU_FAST_OVERLAP_COLUMNS / 32U, 1, 1),
+            TGPU_BLOCK(32, 1, 1),
+            GPGPU_FAST_KERNEL_MAGIC | GPGPU_FAST_GEMM_BIAS,
+            compute_stream) != tgpuSuccess ||
+        tgpuMemcpyAsync(copy_device, copy_source, TGPU_OVERLAP_COPY_BYTES,
+                        tgpuMemcpyHostToDevice, copy_stream) != tgpuSuccess ||
+        tgpuStreamSynchronize(copy_stream) != tgpuSuccess ||
+        tgpuStreamSynchronize(compute_stream) != tgpuSuccess ||
+        tgpuMemcpy(fast_output, fast_output_device,
+                   TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32),
+                   tgpuMemcpyDeviceToHost) != tgpuSuccess ||
+        tgpuMemcpyAsync(copy_result, copy_device, TGPU_OVERLAP_COPY_BYTES,
+                        tgpuMemcpyDeviceToHost, copy_stream) != tgpuSuccess ||
+        tgpuStreamSynchronize(copy_stream) != tgpuSuccess) {
+        return -6;
+    }
+    for (u32 column = 0; column < TGPU_FAST_OVERLAP_COLUMNS; column++) {
+        if (fast_output[column] != 0x3f800000U) {
+            return -7;
+        }
+    }
+    for (u32 offset = 0; offset < TGPU_OVERLAP_COPY_BYTES;
+         offset += 64U * 1024U) {
+        if (copy_result[offset] != 0x4fU) {
+            return -8;
+        }
+    }
+    if (copy_result[TGPU_OVERLAP_COPY_BYTES - 1] != 0x4fU ||
+        tgpuFreeHost(fast_output) != tgpuSuccess ||
+        tgpuFreeHost(fast_bias) != tgpuSuccess ||
+        tgpuFreeHost(fast_input) != tgpuSuccess ||
+        tgpuFreeHost(copy_result) != tgpuSuccess ||
+        tgpuFreeHost(copy_source) != tgpuSuccess ||
+        tgpuFree(fast_args_device) != tgpuSuccess ||
+        tgpuFree(fast_output_device) != tgpuSuccess ||
+        tgpuFree(fast_bias_device) != tgpuSuccess ||
+        tgpuFree(fast_weight_device) != tgpuSuccess ||
+        tgpuFree(fast_input_device) != tgpuSuccess ||
+        tgpuFree(copy_device) != tgpuSuccess ||
+        tgpuStreamDestroy(copy_stream) != tgpuSuccess ||
+        tgpuStreamDestroy(compute_stream) != tgpuSuccess) {
+        return -9;
+    }
+    printf("TGPU DUAL ENGINE WORKLOAD PASS rv32_grid=%d copy_bytes=%d "
+           "values=verified\n", TGPU_OVERLAP_GRID_BLOCKS,
+           TGPU_OVERLAP_COPY_BYTES);
+    printf("TGPU HOST FAST WORKLOAD PASS inner=%d columns=%d copy_bytes=%d "
+           "values=verified\n", TGPU_FAST_OVERLAP_INNER,
+           TGPU_FAST_OVERLAP_COLUMNS, TGPU_OVERLAP_COPY_BYTES);
+    return 0;
+}
 
 static int run_multigpu_test(int device_count)
 {
@@ -1121,7 +1467,14 @@ static int run_cuda_facade_test(void)
 
 int main(void)
 {
-    int status = run_cuda_facade_test();
+    int status = run_context_test();
+
+    if (status == 0) {
+        status = run_dual_engine_workload();
+    }
+    if (status == 0) {
+        status = run_cuda_facade_test();
+    }
 
     if (status != 0) {
         printf("TGPU CUDA FACADE FAIL status=%d error=%s\n",

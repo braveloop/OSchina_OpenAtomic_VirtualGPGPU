@@ -1,4 +1,5 @@
 #include <rvos/os.h>
+#include <rvos/gpgpu.h>
 
 #define USER_STACK_SIZE (4096 * 2)
 #define KERNEL_STACK_SIZE (4096 * 2)
@@ -221,6 +222,7 @@ void task_exit_current(void)
         panic("invalid task exit");
     }
     exited = _current;
+    gpu_umd_task_exit(&tasks[exited]);
     tasks[exited].task_state = Exited;
     for (int offset = 1; offset < _top; offset++) {
         int candidate = (exited + offset) % _top;

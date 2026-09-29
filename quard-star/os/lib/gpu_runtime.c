@@ -92,6 +92,118 @@ int tgpuContextDestroy(TgpuContext context)
     };
     return call_gpu(TGPU_OP_CONTEXT_DESTROY, &request, sizeof(request));
 }
+static int context_call(TgpuOperation operation, TgpuContext *context)
+{
+    TgpuContextRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context ? *context : 0,
+    };
+    int status = call_gpu(operation, &request, sizeof(request));
+
+    if (status == TGPU_SUCCESS && context) {
+        *context = request.context;
+    }
+    return status;
+}
+int tgpuContextGetCurrent(TgpuContext *context)
+{
+    if (!context) {
+        return TGPU_ERROR_INVALID;
+    }
+    *context = 0;
+    return context_call(TGPU_OP_CONTEXT_GET_CURRENT, context);
+}
+int tgpuContextSetCurrent(TgpuContext context)
+{
+    return context_call(TGPU_OP_CONTEXT_SET_CURRENT, &context);
+}
+int tgpuContextPushCurrent(TgpuContext context)
+{
+    if (!context) {
+        return TGPU_ERROR_INVALID;
+    }
+    return context_call(TGPU_OP_CONTEXT_PUSH_CURRENT, &context);
+}
+int tgpuContextPopCurrent(TgpuContext *context)
+{
+    if (!context) {
+        return TGPU_ERROR_INVALID;
+    }
+    *context = 0;
+    return context_call(TGPU_OP_CONTEXT_POP_CURRENT, context);
+}
+int tgpuContextGetInfo(TgpuContext context, TgpuContextInfoRequest *info)
+{
+    if (!context || !info) {
+        return TGPU_ERROR_INVALID;
+    }
+    memset(info, 0, sizeof(*info));
+    info->version = TGPU_UAPI_VERSION;
+    info->context = context;
+    return call_gpu(TGPU_OP_CONTEXT_GET_INFO, info, sizeof(*info));
+}
+int tgpuContextGetDevice(TgpuContext context, int *device)
+{
+    TgpuContextInfoRequest info;
+    int status;
+
+    if (!device) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = tgpuContextGetInfo(context, &info);
+    if (status == TGPU_SUCCESS) {
+        *device = (int)info.device;
+    }
+    return status;
+}
+static int primary_call(TgpuOperation operation, int device,
+                        TgpuPrimaryContextRequest *request)
+{
+    TgpuPrimaryContextRequest local = {
+        .version = TGPU_UAPI_VERSION,
+        .device = (u32)device,
+    };
+    int status;
+
+    if (device < 0) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = call_gpu(operation, &local, sizeof(local));
+    if (status == TGPU_SUCCESS && request) {
+        *request = local;
+    }
+    return status;
+}
+int tgpuDevicePrimaryContextRetain(TgpuContext *context, int device)
+{
+    TgpuPrimaryContextRequest state;
+    int status;
+
+    if (!context) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = primary_call(TGPU_OP_PRIMARY_CONTEXT_RETAIN, device, &state);
+    if (status == TGPU_SUCCESS) {
+        *context = state.context;
+    }
+    return status;
+}
+int tgpuDevicePrimaryContextRelease(int device)
+{
+    return primary_call(TGPU_OP_PRIMARY_CONTEXT_RELEASE, device, NULL);
+}
+int tgpuDevicePrimaryContextReset(int device)
+{
+    return primary_call(TGPU_OP_PRIMARY_CONTEXT_RESET, device, NULL);
+}
+int tgpuDevicePrimaryContextGetState(int device,
+                                     TgpuPrimaryContextRequest *state)
+{
+    if (!state) {
+        return TGPU_ERROR_INVALID;
+    }
+    return primary_call(TGPU_OP_PRIMARY_CONTEXT_GET_STATE, device, state);
+}
 int tgpuContextSynchronize(TgpuContext context)
 {
     TgpuDeviceSynchronizeRequest request = {

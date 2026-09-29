@@ -9,7 +9,8 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          15U
+#define TGPU_UAPI_VERSION          16U
+#define TGPU_CONTEXT_STACK_DEPTH   16U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
 
@@ -87,7 +88,17 @@ typedef enum {
     TGPU_OP_DEVICE_SET_MEM_POOL,
     TGPU_OP_DEVICE_GET_MEM_POOL,
     TGPU_OP_DEVICE_GET_DEFAULT_MEM_POOL,
+    TGPU_OP_CONTEXT_GET_CURRENT,
+    TGPU_OP_CONTEXT_SET_CURRENT,
+    TGPU_OP_CONTEXT_PUSH_CURRENT,
+    TGPU_OP_CONTEXT_POP_CURRENT,
+    TGPU_OP_CONTEXT_GET_INFO,
+    TGPU_OP_PRIMARY_CONTEXT_RETAIN,
+    TGPU_OP_PRIMARY_CONTEXT_RELEASE,
+    TGPU_OP_PRIMARY_CONTEXT_RESET,
+    TGPU_OP_PRIMARY_CONTEXT_GET_STATE,
     TGPU_OP_TRACE_BEGIN,
+    TGPU_OP_COUNT,
 } TgpuOperation;
 
 #define TGPU_CAP_GPUVA             (1U << 0)
@@ -108,6 +119,10 @@ typedef enum {
 #define TGPU_CAP_MANAGED_MEMORY    (1U << 15)
 #define TGPU_CAP_MEMORY_POOLS      (1U << 16)
 #define TGPU_CAP_TRACE_MARKER      (1U << 17)
+#define TGPU_CAP_CONTEXT_CURRENT   (1U << 18)
+#define TGPU_CAP_PRIMARY_CONTEXT   (1U << 19)
+#define TGPU_CONTEXT_KIND_REGULAR  1U
+#define TGPU_CONTEXT_KIND_PRIMARY  2U
 #define TGPU_MANAGED_VA_START      0xc0000000ULL
 #define TGPU_MANAGED_VA_END        0xd0000000ULL
 #define TGPU_MANAGED_BLOCK_SIZE    (64U * 1024U)
@@ -196,6 +211,28 @@ typedef struct {
     TgpuContext context;
     u32 reserved;
 } TgpuContextRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 device;
+    u32 kind;
+    u32 resources_active;
+    u32 resource_epoch;
+    u32 flags;
+    u32 retain_count;
+} TgpuContextInfoRequest;
+
+typedef struct {
+    u32 version;
+    u32 device;
+    TgpuContext context;
+    u32 flags;
+    u32 active;
+    u32 resource_epoch;
+    u32 retain_count;
+    u32 reserved;
+} TgpuPrimaryContextRequest;
 
 /*
  * DEVICE_SYNCHRONIZE captures these values at syscall entry.  The output
@@ -539,6 +576,10 @@ _Static_assert(sizeof(TgpuDeviceProperties) == 96,
                "TgpuDeviceProperties UAPI size changed");
 _Static_assert(sizeof(TgpuContextRequest) == 16,
                "TgpuContextRequest UAPI size changed");
+_Static_assert(sizeof(TgpuContextInfoRequest) == 32,
+               "TgpuContextInfoRequest UAPI size changed");
+_Static_assert(sizeof(TgpuPrimaryContextRequest) == 32,
+               "TgpuPrimaryContextRequest UAPI size changed");
 _Static_assert(sizeof(TgpuDeviceSynchronizeRequest) == 24,
                "TgpuDeviceSynchronizeRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemoryRequest) == 32,

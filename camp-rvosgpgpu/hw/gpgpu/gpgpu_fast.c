@@ -46,6 +46,46 @@ static void fast_pool_worker(gpointer data, gpointer user_data)
     }
     g_mutex_unlock(&batch->lock);
 }
+
+static gpointer fast_async_worker(gpointer opaque)
+{
+    GPGPUFastAsync *async = opaque;
+
+    g_mutex_lock(&async->lock);
+    while (!async->stopping) {
+        GPGPUState *shadow;
+        int result;
+
+        while (!async->pending && !async->stopping) {
+            g_cond_wait(&async->work_cond, &async->lock);
+        }
+        if (async->stopping) {
+            break;
+        }
+        shadow = async->shadow;
+        async->pending = false;
+        async->running = true;
+        g_mutex_unlock(&async->lock);
+
+        result = gpgpu_fast_exec_kernel(shadow);
+
+        g_mutex_lock(&async->lock);
+        async->result = result;
+        async->running = false;
+        async->done = true;
+        g_cond_broadcast(&async->idle_cond);
+        qemu_bh_schedule(async->device->ring_bh);
+        if (async->device->copy_continuation.active ||
+            ((async->device->copy_ring.ctrl & GPGPU_RING_ENABLE) &&
+             async->device->copy_ring.head !=
+                 async->device->copy_ring.tail)) {
+            qemu_bh_schedule(async->device->copy_ring_bh);
+        }
+    }
+    g_mutex_unlock(&async->lock);
+    return NULL;
+}
+
 bool gpgpu_fast_init(GPGPUState *s)
 {
     g_autoptr(GError) error = NULL;
@@ -61,10 +101,65 @@ bool gpgpu_fast_init(GPGPUState *s)
                     error ? error->message : "unknown error");
         return false;
     }
+    g_mutex_init(&s->fast_async.lock);
+    g_cond_init(&s->fast_async.work_cond);
+    g_cond_init(&s->fast_async.idle_cond);
+    s->fast_async.device = s;
+    s->fast_async.initialized = true;
+    s->fast_async.thread = g_thread_new("gpgpu-fast-command",
+                                        fast_async_worker,
+                                        &s->fast_async);
+    if (!s->fast_async.thread) {
+        s->fast_async.initialized = false;
+        g_cond_clear(&s->fast_async.idle_cond);
+        g_cond_clear(&s->fast_async.work_cond);
+        g_mutex_clear(&s->fast_async.lock);
+        g_thread_pool_free(s->fast_pool, FALSE, TRUE);
+        s->fast_pool = NULL;
+        error_report("gpgpu: cannot create Fast command worker");
+        return false;
+    }
     return true;
 }
+
+void gpgpu_fast_async_reset(GPGPUState *s)
+{
+    GPGPUFastAsync *async = &s->fast_async;
+    GPGPUState *shadow;
+
+    if (!async->initialized) {
+        return;
+    }
+    g_mutex_lock(&async->lock);
+    while (async->pending || async->running) {
+        g_cond_wait(&async->idle_cond, &async->lock);
+    }
+    shadow = async->shadow;
+    async->shadow = NULL;
+    async->done = false;
+    async->result = 0;
+    async->range_count = 0;
+    g_mutex_unlock(&async->lock);
+    g_free(shadow);
+}
+
 void gpgpu_fast_cleanup(GPGPUState *s)
 {
+    GPGPUFastAsync *async = &s->fast_async;
+
+    gpgpu_fast_async_reset(s);
+    if (async->initialized) {
+        g_mutex_lock(&async->lock);
+        async->stopping = true;
+        g_cond_signal(&async->work_cond);
+        g_mutex_unlock(&async->lock);
+        g_thread_join(async->thread);
+        async->thread = NULL;
+        async->initialized = false;
+        g_cond_clear(&async->idle_cond);
+        g_cond_clear(&async->work_cond);
+        g_mutex_clear(&async->lock);
+    }
     if (s->fast_pool) {
         g_thread_pool_free(s->fast_pool, FALSE, TRUE);
         s->fast_pool = NULL;
@@ -249,6 +344,45 @@ static inline float bits_to_float(uint32_t bits)
     } converted = { .bits = bits };
     return converted.value;
 }
+
+static bool fast_record_range(GPGPUState *s, const void *pointer,
+                              uint64_t bytes)
+{
+    GPGPUFastAsync *async = &s->fast_async;
+    uintptr_t base = (uintptr_t)s->vram_ptr;
+    uintptr_t address = (uintptr_t)pointer;
+    uint64_t offset;
+
+    if (!s->fast_prepare_active) {
+        return true;
+    }
+    if (address < base || address - base > s->vram_size ||
+        bytes > s->vram_size - (address - base)) {
+        return false;
+    }
+    offset = address - base;
+    for (uint32_t index = 0; index < async->range_count; index++) {
+        GPGPUFastRange *range = &async->ranges[index];
+        uint64_t range_end = range->offset + range->length;
+        uint64_t end = offset + bytes;
+
+        if (offset <= range_end && range->offset <= end) {
+            uint64_t start = MIN(offset, range->offset);
+            range->offset = start;
+            range->length = MAX(end, range_end) - start;
+            return true;
+        }
+    }
+    if (async->range_count == GPGPU_FAST_ASYNC_RANGES) {
+        return false;
+    }
+    async->ranges[async->range_count++] = (GPGPUFastRange) {
+        .offset = offset,
+        .length = bytes,
+    };
+    return true;
+}
+
 static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
                       uint32_t access)
 {
@@ -276,7 +410,10 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
             bytes <= mapping->length - (offset - mapping->gpu_va)) {
             mapping->age = ++s->fast_mapping_clock;
             s->perf.fast_mapping_hits++;
-            return mapping->host_pointer + (offset - mapping->gpu_va);
+            host_pointer = mapping->host_pointer +
+                           (offset - mapping->gpu_va);
+            return fast_record_range(s, host_pointer, bytes)
+                 ? host_pointer : NULL;
         }
         if (!mapping->valid) {
             if (!free_mapping) {
@@ -289,6 +426,9 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
         }
     }
     s->perf.fast_mapping_misses++;
+    if (s->fast_worker_only) {
+        return NULL;
+    }
     check_started_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     host_pointer = gpgpu_vm_span(s, offset, bytes, access);
     GPGPUFastOpPerf *perf = fast_active_perf(s);
@@ -324,7 +464,7 @@ static void *fast_map(GPGPUState *s, uint64_t offset, uint64_t bytes,
         .host_pointer = host_pointer,
         .age = ++s->fast_mapping_clock,
     };
-    return host_pointer;
+    return fast_record_range(s, host_pointer, bytes) ? host_pointer : NULL;
 }
 static float *fast_f32_map(GPGPUState *s, uint32_t offset, uint64_t count,
                            uint32_t access)
@@ -1946,6 +2086,317 @@ static int fast_memcpy(GPGPUState *s, const uint32_t *args)
             (size_t)bytes);
     return 0;
 }
+
+static bool fast_prepare_position(GPGPUState *s, uint32_t inline_position,
+                                  uint32_t position_address,
+                                  uint32_t *position)
+{
+    return fast_resolve_position(s, inline_position, position_address,
+                                 position);
+}
+
+static bool fast_prepare_kernel(GPGPUState *s)
+{
+    uint32_t request = s->kernel.shared_mem_size;
+    uint32_t id = request & ~GPGPU_FAST_KERNEL_MASK;
+    const GPGPUFastMetadata *metadata = fast_metadata_for_id(id);
+    uint32_t args[16] = { 0 };
+    const uint32_t *mapped_args;
+    bool valid = false;
+
+    if (!metadata || !fast_user_context_safe(id)) {
+        return false;
+    }
+    s->fast_async.range_count = 0;
+    s->fast_prepare_active = true;
+    mapped_args = fast_map(s, s->kernel.kernel_args,
+                           metadata->arg_words * sizeof(uint32_t),
+                           GPGPU_VM_ACCESS_READ);
+    if (!mapped_args) {
+        goto out;
+    }
+    memcpy(args, mapped_args, metadata->arg_words * sizeof(uint32_t));
+
+    switch (id) {
+    case GPGPU_FAST_RMSNORM:
+        valid = args[3] &&
+            fast_f32_map(s, args[0], args[3], GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, args[1], args[3], GPGPU_VM_ACCESS_WRITE) &&
+            fast_f32_map(s, args[2], args[3], GPGPU_VM_ACCESS_READ);
+        break;
+    case GPGPU_FAST_GEMM_BIAS: {
+        uint64_t a_count = (uint64_t)args[3] * args[4];
+        uint64_t b_count = (uint64_t)args[4] * args[5];
+        uint64_t c_count = (uint64_t)args[3] * args[5];
+        valid = args[3] && args[4] && args[5] &&
+            fast_f32_map(s, args[0], a_count, GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, args[1], b_count, GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, args[2], c_count, GPGPU_VM_ACCESS_WRITE) &&
+            fast_f32_map(s, args[6], args[5], GPGPU_VM_ACCESS_READ);
+        break;
+    }
+    case GPGPU_FAST_QKV_PROJ: {
+        const GPGPUQKVArgs *qkv = (const GPGPUQKVArgs *)args;
+        uint32_t columns[3] = {
+            qkv->q_columns, qkv->kv_columns, qkv->kv_columns,
+        };
+        uint32_t weights[3] = {
+            qkv->q_weight, qkv->k_weight, qkv->v_weight,
+        };
+        uint32_t biases[3] = {
+            qkv->q_bias, qkv->k_bias, qkv->v_bias,
+        };
+        uint32_t outputs[3] = {
+            qkv->q_output, qkv->k_output, qkv->v_output,
+        };
+        valid = qkv->inner_size && qkv->q_columns && qkv->kv_columns &&
+            fast_f32_map(s, qkv->input, qkv->inner_size,
+                         GPGPU_VM_ACCESS_READ);
+        for (uint32_t index = 0; valid && index < 3; index++) {
+            valid = fast_f32_map(
+                        s, weights[index],
+                        (uint64_t)qkv->inner_size * columns[index],
+                        GPGPU_VM_ACCESS_READ) &&
+                    fast_f32_map(s, biases[index], columns[index],
+                                 GPGPU_VM_ACCESS_READ) &&
+                    fast_f32_map(s, outputs[index], columns[index],
+                                 GPGPU_VM_ACCESS_WRITE);
+        }
+        break;
+    }
+    case GPGPU_FAST_ROPE: {
+        uint32_t position;
+        uint64_t vectors = (uint64_t)args[2] * args[3];
+        valid = args[2] && args[3] && !(args[3] & 1) &&
+            fast_prepare_position(s, args[4], args[5], &position) &&
+            fast_f32_map(s, args[0], vectors,
+                         GPGPU_VM_ACCESS_READ | GPGPU_VM_ACCESS_WRITE) &&
+            fast_f32_map(s, args[1],
+                         ((uint64_t)position + 1) * args[3],
+                         GPGPU_VM_ACCESS_READ);
+        break;
+    }
+    case GPGPU_FAST_EMBEDDING: {
+        const uint32_t *token;
+        uint64_t row;
+        token = fast_map(s, args[1], sizeof(*token), GPGPU_VM_ACCESS_READ);
+        row = token ? (uint64_t)args[0] +
+                      (uint64_t)*token * args[3] * sizeof(float) : 0;
+        valid = args[3] && token &&
+            fast_f32_map(s, args[2], args[3], GPGPU_VM_ACCESS_WRITE) &&
+            fast_map(s, row, (uint64_t)args[3] * sizeof(float),
+                     GPGPU_VM_ACCESS_READ);
+        break;
+    }
+    case GPGPU_FAST_ATTN_DECODE: {
+        const GPGPUAttentionArgs *attention =
+            (const GPGPUAttentionArgs *)args;
+        uint32_t position;
+        uint32_t q_heads = s->kernel.grid_dim[0];
+        uint32_t kv_heads = attention->q_per_kv
+                          ? DIV_ROUND_UP(q_heads, attention->q_per_kv) : 0;
+        uint64_t cache_count = (uint64_t)kv_heads *
+            attention->max_sequence * attention->head_dimension;
+        valid = q_heads && kv_heads && attention->head_dimension &&
+            fast_prepare_position(s, attention->current_position,
+                                  attention->position_address, &position) &&
+            position < attention->max_sequence &&
+            fast_f32_map(s, attention->q,
+                         (uint64_t)q_heads * attention->head_dimension,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, attention->key_cache, cache_count,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, attention->value_cache, cache_count,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, attention->scores,
+                         (uint64_t)q_heads * attention->max_sequence,
+                         GPGPU_VM_ACCESS_READ | GPGPU_VM_ACCESS_WRITE) &&
+            fast_f32_map(s, attention->output,
+                         (uint64_t)q_heads * attention->head_dimension,
+                         GPGPU_VM_ACCESS_WRITE);
+        break;
+    }
+    case GPGPU_FAST_KV_APPEND: {
+        const GPGPUKVAppendArgs *kv = (const GPGPUKVAppendArgs *)args;
+        uint32_t position;
+        uint64_t input_count = (uint64_t)kv->kv_heads * kv->head_dimension;
+        uint64_t cache_count = input_count * kv->max_sequence;
+        valid = input_count && kv->max_sequence &&
+            fast_prepare_position(s, kv->current_position,
+                                  kv->position_address, &position) &&
+            position < kv->max_sequence &&
+            fast_f32_map(s, kv->key_input, input_count,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, kv->value_input, input_count,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, kv->key_cache, cache_count,
+                         GPGPU_VM_ACCESS_WRITE) &&
+            fast_f32_map(s, kv->value_cache, cache_count,
+                         GPGPU_VM_ACCESS_WRITE);
+        break;
+    }
+    case GPGPU_FAST_LM_HEAD_ARGMAX: {
+        const GPGPULMHeadArgmaxArgs *lm =
+            (const GPGPULMHeadArgmaxArgs *)args;
+        valid = lm->inner_size && lm->columns &&
+            fast_f32_map(s, lm->input, lm->inner_size,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, lm->weight,
+                         (uint64_t)lm->inner_size * lm->columns,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_map(s, lm->token_output, sizeof(uint32_t),
+                     GPGPU_VM_ACCESS_WRITE) &&
+            fast_scratch_reserve(s, lm->columns);
+        break;
+    }
+    case GPGPU_FAST_MLP_DOWN_RESIDUAL: {
+        const GPGPUMLPDownResidualArgs *mlp =
+            (const GPGPUMLPDownResidualArgs *)args;
+        valid = mlp->inner_size && mlp->intermediate_size &&
+            mlp->output_size &&
+            fast_f32_map(s, mlp->input, mlp->inner_size,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, mlp->gate_weight,
+                         (uint64_t)mlp->inner_size * mlp->intermediate_size,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, mlp->up_weight,
+                         (uint64_t)mlp->inner_size * mlp->intermediate_size,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, mlp->down_weight,
+                         (uint64_t)mlp->intermediate_size * mlp->output_size,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, mlp->residual, mlp->output_size,
+                         GPGPU_VM_ACCESS_READ) &&
+            fast_f32_map(s, mlp->output, mlp->output_size,
+                         GPGPU_VM_ACCESS_WRITE) &&
+            fast_scratch_reserve(s, 3ULL * mlp->intermediate_size);
+        break;
+    }
+    default:
+        break;
+    }
+
+out:
+    s->fast_prepare_active = false;
+    if (valid) {
+        uint32_t op = fast_op_classify(id, args);
+        if (op < GPGPU_FAST_OP_COUNT) {
+            s->perf.fast_ops[op].vm_check_ns +=
+                s->fast_pending_vm_check_ns;
+        }
+        s->fast_pending_vm_check_ns = 0;
+    } else {
+        s->fast_async.range_count = 0;
+    }
+    return valid;
+}
+
+int gpgpu_fast_start_kernel(GPGPUState *s)
+{
+    GPGPUFastAsync *async = &s->fast_async;
+    GPGPUState *shadow;
+
+    if (!fast_prepare_kernel(s)) {
+        int result = gpgpu_fast_exec_kernel(s);
+        return result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
+    }
+    shadow = g_try_malloc(sizeof(*shadow));
+    if (!shadow) {
+        async->range_count = 0;
+        return GPGPU_EXEC_FAILED;
+    }
+    memcpy(shadow, s, sizeof(*shadow));
+    memset(&shadow->perf, 0, sizeof(shadow->perf));
+    shadow->fast_prepare_active = false;
+    shadow->fast_worker_only = true;
+    shadow->fast_pending_vm_check_ns = 0;
+
+    g_mutex_lock(&async->lock);
+    if (async->pending || async->running || async->done || async->shadow) {
+        g_mutex_unlock(&async->lock);
+        g_free(shadow);
+        async->range_count = 0;
+        return GPGPU_EXEC_FAILED;
+    }
+    async->shadow = shadow;
+    async->reset_generation = s->reset_generation;
+    async->pending = true;
+    g_cond_signal(&async->work_cond);
+    g_mutex_unlock(&async->lock);
+    return GPGPU_EXEC_RUNNING;
+}
+
+int gpgpu_fast_poll_kernel(GPGPUState *s)
+{
+    GPGPUFastAsync *async = &s->fast_async;
+    GPGPUState *shadow;
+    int result;
+
+    g_mutex_lock(&async->lock);
+    if (async->pending || async->running) {
+        g_mutex_unlock(&async->lock);
+        return GPGPU_EXEC_RUNNING;
+    }
+    if (!async->done || !async->shadow) {
+        g_mutex_unlock(&async->lock);
+        return GPGPU_EXEC_FAILED;
+    }
+    shadow = async->shadow;
+    result = async->result;
+    async->shadow = NULL;
+    async->done = false;
+    async->range_count = 0;
+    g_mutex_unlock(&async->lock);
+
+    if (async->reset_generation != s->reset_generation) {
+        result = -1;
+    }
+    for (uint32_t op = 0; op < GPGPU_FAST_OP_COUNT; op++) {
+        GPGPUFastOpPerf *target = &s->perf.fast_ops[op];
+        GPGPUFastOpPerf *source = &shadow->perf.fast_ops[op];
+        target->calls += source->calls;
+        target->exec_ns += source->exec_ns;
+        target->vm_check_ns += source->vm_check_ns;
+        target->pool_wait_ns += source->pool_wait_ns;
+        target->weight_read_bytes += source->weight_read_bytes;
+        target->intermediate_write_bytes +=
+            source->intermediate_write_bytes;
+    }
+    s->perf.fast_mapping_hits += shadow->perf.fast_mapping_hits;
+    s->perf.fast_mapping_misses += shadow->perf.fast_mapping_misses;
+    s->perf.mlp_fused += shadow->perf.mlp_fused;
+    s->perf.vram_bytes_saved += shadow->perf.vram_bytes_saved;
+    s->error_status |= shadow->error_status;
+    g_free(shadow);
+    return result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
+}
+
+bool gpgpu_fast_copy_conflict(GPGPUState *s, uint64_t offset,
+                              uint64_t length)
+{
+    GPGPUFastAsync *async = &s->fast_async;
+    bool conflict = false;
+
+    if (!length || offset > s->vram_size ||
+        length > s->vram_size - offset || !async->initialized) {
+        return false;
+    }
+    g_mutex_lock(&async->lock);
+    if (async->pending || async->running) {
+        uint64_t end = offset + length;
+        for (uint32_t index = 0; index < async->range_count; index++) {
+            GPGPUFastRange *range = &async->ranges[index];
+            if (offset < range->offset + range->length &&
+                range->offset < end) {
+                conflict = true;
+                break;
+            }
+        }
+    }
+    g_mutex_unlock(&async->lock);
+    return conflict;
+}
+
 int gpgpu_fast_exec_kernel(GPGPUState *s)
 {
     uint32_t request = s->kernel.shared_mem_size;

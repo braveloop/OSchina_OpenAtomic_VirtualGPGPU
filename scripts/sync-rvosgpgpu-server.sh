@@ -13,6 +13,7 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$REMOTE_HOST")
 RSYNC_SHELL='ssh -o BatchMode=yes -o ConnectTimeout=10'
 RSYNC_PATH="$WSL -d Ubuntu-24.04 --exec flock $REMOTE_LOCK rsync"
 BUILD_JOBS=${RVOSGPGPU_BUILD_JOBS:-4}
+RUN_TRACE=${RVOSGPGPU_TRACE:-0}
 
 usage() {
     printf 'Usage: %s [--dry-run|--sync|--build|--run|--build-and-run]\n' "${0##*/}"
@@ -26,6 +27,8 @@ die() {
 
 [[ "$BUILD_JOBS" =~ ^[1-9][0-9]*$ ]] ||
     die 'RVOSGPGPU_BUILD_JOBS must be a positive integer'
+[[ "$RUN_TRACE" =~ ^[01]$ ]] ||
+    die 'RVOSGPGPU_TRACE must be 0 or 1'
 
 mode=sync
 if [ "$#" -gt 1 ]; then
@@ -347,7 +350,7 @@ run_remote_gate() {
             log_name="build-$run_id.log"
             ;;
         run)
-            remote_command='./rvosgpgpu.sh run'
+            remote_command="RVOSGPGPU_TRACE=$RUN_TRACE ./rvosgpgpu.sh run"
             log_name="run-$run_id.log"
             ;;
         *) die "unknown remote gate: $action" ;;
