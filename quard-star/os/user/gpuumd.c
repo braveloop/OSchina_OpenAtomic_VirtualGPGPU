@@ -4,6 +4,19 @@
 #include <rvos/string.h>
 
 #define VECTOR_COUNT 32U
+#define TRANSPORT_BOUNDARY_BYTES (65536U + 1U)
+static u8 transport_source_data[TRANSPORT_BOUNDARY_BYTES];
+static u8 transport_target_data[TRANSPORT_BOUNDARY_BYTES];
+
+static int transport_data_equal(void)
+{
+    for (u32 index = 0; index < TRANSPORT_BOUNDARY_BYTES; index++) {
+        if (transport_source_data[index] != transport_target_data[index]) {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 typedef struct {
     u32 a;
@@ -382,9 +395,448 @@ static int run_umd_test(void)
     return 0;
 }
 
+static int run_transport_reset_case(u32 source_device, u32 target_device,
+                                    u32 reset_source)
+{
+    TgpuContext source, target;
+    TgpuMemory source_memory, target_memory;
+    TgpuTransport transport = { 0 };
+    u64 source_va, target_va, completed = 0;
+    u32 value = 0xa5a55a5aU;
+#define RESET_EXPECT(call, expected, phase) do { \
+    int result = (call); \
+    if (result != (expected)) { \
+        printf("TGPU TRANSPORT RESET STEP FAIL phase=%s status=%d " \
+               "source=%d target=%d direction=%d\n", \
+               phase, result, source_device, target_device, reset_source); \
+        return -1; \
+    } \
+} while (0)
+    RESET_EXPECT(tgpuDevicePrimaryContextRetain(&source, source_device),
+                 TGPU_SUCCESS, "retain-source");
+    RESET_EXPECT(tgpuDevicePrimaryContextRetain(&target, target_device),
+                 TGPU_SUCCESS, "retain-target");
+    RESET_EXPECT(tgpuMalloc(source, &source_memory, &source_va,
+                            sizeof(value)), TGPU_SUCCESS, "malloc-source");
+    RESET_EXPECT(tgpuMalloc(target, &target_memory, &target_va,
+                            sizeof(value)), TGPU_SUCCESS, "malloc-target");
+    RESET_EXPECT(tgpuMemcpy(source, source_memory, 0, &value, sizeof(value),
+                            TGPU_MEMCPY_HOST_TO_DEVICE),
+                 TGPU_SUCCESS, "source-h2d");
+    RESET_EXPECT(tgpuTransportConnect(&transport, source, target),
+                 TGPU_SUCCESS, "connect");
+    RESET_EXPECT(tgpuTransportRegisterWindow(&transport, source_memory,
+                                             source_va, target_memory,
+                                             target_va, sizeof(value)),
+                 TGPU_SUCCESS, "register-window");
+    RESET_EXPECT(tgpuTransportPost(&transport, 5000 + reset_source, 0, 0),
+                 TGPU_SUCCESS, "post");
+    RESET_EXPECT(tgpuDevicePrimaryContextReset(reset_source ? source_device :
+                                                              target_device),
+                 TGPU_SUCCESS, "reset");
+    RESET_EXPECT(tgpuTransportCompletion(&transport, &completed),
+                 TGPU_ERROR_STALE, "completion-stale");
+    if (completed != 0) {
+        return -1;
+    }
+    RESET_EXPECT(tgpuFree(reset_source ? target : source,
+                          reset_source ? target_memory : source_memory),
+                 TGPU_SUCCESS, "free-survivor");
+    RESET_EXPECT(tgpuDevicePrimaryContextRelease(target_device),
+                 TGPU_SUCCESS, "release-target");
+    RESET_EXPECT(tgpuDevicePrimaryContextRelease(source_device),
+                 TGPU_SUCCESS, "release-source");
+#undef RESET_EXPECT
+    return 0;
+}
+
+static int run_transport_fault_case(u32 device_count)
+{
+    TgpuContext source, target;
+    TgpuMemory source_memory, target_memory, args_memory;
+    TgpuTransport transport = { 0 };
+    VecAddArgs args = { .a = 0x7f000000U, .b = 0x7f000000U,
+                        .c = 0x7f000000U };
+    const u32 grid[3] = { 1, 1, 1 };
+    const u32 block[3] = { 1, 1, 1 };
+    u64 source_va, target_va, args_va, completed = 0;
+    u32 original = 0x5a5aa5a5U;
+    u32 received = 0;
+    int status = TGPU_ERROR_NOT_READY;
+
+    if (tgpuContextCreateOnDevice(&source, device_count - 1) !=
+            TGPU_SUCCESS ||
+        tgpuContextCreateOnDevice(&target, device_count - 2) !=
+            TGPU_SUCCESS ||
+        tgpuMalloc(source, &source_memory, &source_va, sizeof(original)) !=
+            TGPU_SUCCESS ||
+        tgpuMalloc(target, &target_memory, &target_va, sizeof(original)) !=
+            TGPU_SUCCESS ||
+        tgpuMalloc(source, &args_memory, &args_va, sizeof(args)) !=
+            TGPU_SUCCESS ||
+        tgpuMemcpy(source, source_memory, 0, &original, sizeof(original),
+                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
+        tgpuMemcpy(target, target_memory, 0, &original, sizeof(original),
+                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
+        tgpuMemcpy(source, args_memory, 0, &args, sizeof(args),
+                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
+        tgpuLaunchKernel(source, 0, GPU_KERNEL_VEC_ADD, args_memory, 0,
+                         grid, block, 0) != TGPU_SUCCESS ||
+        tgpuTransportConnect(&transport, source, target) != TGPU_SUCCESS ||
+        tgpuTransportRegisterWindow(&transport, source_memory, source_va,
+                                    target_memory, target_va,
+                                    sizeof(original)) != TGPU_SUCCESS ||
+        tgpuTransportPost(&transport, 6000, 0, 0) != TGPU_SUCCESS) {
+        return -1;
+    }
+    for (u32 attempt = 0; attempt < 1000000U; attempt++) {
+        status = tgpuTransportCompletion(&transport, &completed);
+        if (status != TGPU_ERROR_NOT_READY) {
+            break;
+        }
+    }
+    if (status != TGPU_ERROR_EXECUTION || completed != 0 ||
+        tgpuMemcpy(target, target_memory, 0, &received, sizeof(received),
+                   TGPU_MEMCPY_DEVICE_TO_HOST) != TGPU_SUCCESS ||
+        received != original ||
+        tgpuFree(target, target_memory) != TGPU_SUCCESS ||
+        tgpuContextDestroy(target) != TGPU_SUCCESS) {
+        return -2;
+    }
+    (void)tgpuContextDestroy(source);
+    return 0;
+}
+
+static int run_host_staged_test(void)
+{
+    TgpuDeviceProperties properties = { 0 };
+    TgpuContext contexts[6] = { 0 };
+    TgpuMemory source_memory[6] = { 0 };
+    TgpuMemory target_memory[6] = { 0 };
+    u64 source_va[6] = { 0 };
+    u64 target_va[6] = { 0 };
+    u32 values[6];
+    u32 received;
+    u32 capabilities;
+    unsigned pairs = 0;
+
+    if (tgpuGetDeviceProperties(&properties) != TGPU_SUCCESS ||
+        properties.device_count < 1 || properties.device_count > 6) {
+        return -1;
+    }
+    if (properties.device_count == 1) {
+        return 0;
+    }
+    for (u32 device = 0; device < properties.device_count; device++) {
+        values[device] = 0x12340000U + device;
+        if (tgpuContextCreateOnDevice(&contexts[device], device) !=
+                TGPU_SUCCESS ||
+            tgpuMalloc(contexts[device], &source_memory[device],
+                       &source_va[device], sizeof(u32)) != TGPU_SUCCESS ||
+            tgpuMalloc(contexts[device], &target_memory[device],
+                       &target_va[device], sizeof(u32)) != TGPU_SUCCESS ||
+            tgpuMemcpy(contexts[device], source_memory[device], 0,
+                       &values[device], sizeof(u32),
+                       TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS) {
+            return -2 - (int)device;
+        }
+    }
+    for (u32 source = 0; source < properties.device_count; source++) {
+        for (u32 target = 0; target < properties.device_count; target++) {
+            TgpuTransport transport;
+            u64 completed = 0;
+            int status;
+
+            if (source == target) {
+                continue;
+            }
+            if (tgpuTransportCapability(contexts[source],
+                                        contexts[target],
+                                        &capabilities) != TGPU_SUCCESS ||
+                capabilities != TGPU_CAP_HOST_STAGED ||
+                tgpuTransportConnect(&transport, contexts[source],
+                                     contexts[target]) != TGPU_SUCCESS ||
+                tgpuTransportRegisterWindow(
+                    &transport, source_memory[source], source_va[source],
+                    target_memory[target], target_va[target],
+                    sizeof(u32)) != TGPU_SUCCESS) {
+                return -20 - (int)(source * 6 + target);
+            }
+            if (tgpuTransportRegisterWindow(
+                    &transport, source_memory[source],
+                    source_va[source] + 65534U,
+                    target_memory[target], target_va[target],
+                    sizeof(u32)) != TGPU_ERROR_INVALID) {
+                return -60 - (int)(source * 6 + target);
+            }
+            status = tgpuTransportPost(&transport,
+                                       1 + source * 6 + target, 0, 0);
+            if (status != TGPU_SUCCESS) {
+                return -70 - (int)(source * 6 + target);
+            }
+            for (u32 attempt = 0; attempt < 1000000U; attempt++) {
+                status = tgpuTransportCompletion(&transport, &completed);
+                if (status != TGPU_ERROR_NOT_READY) {
+                    break;
+                }
+            }
+            if (status != TGPU_SUCCESS || completed != sizeof(u32) ||
+                tgpuMemcpy(contexts[target], target_memory[target], 0,
+                           &received, sizeof(received),
+                           TGPU_MEMCPY_DEVICE_TO_HOST) != TGPU_SUCCESS ||
+                received != values[source]) {
+                return -100 - (int)(source * 6 + target);
+            }
+            {
+                TgpuVmBindOp operation = {
+                    .opcode = TGPU_VM_BIND_PROTECT,
+                    .permissions = TGPU_VM_READ,
+                    .va = target_va[target],
+                    .size = 65536U,
+                };
+                TgpuVmFence fence;
+
+                if (tgpuVmBind(contexts[target], &operation, 1, 0, 0,
+                               &fence) != TGPU_SUCCESS ||
+                    tgpuTransportRegisterWindow(
+                        &transport, source_memory[source],
+                        source_va[source], target_memory[target],
+                        target_va[target], sizeof(u32)) !=
+                        TGPU_ERROR_INVALID) {
+                    return -130 - (int)(source * 6 + target);
+                }
+                operation.permissions = TGPU_VM_READ | TGPU_VM_WRITE;
+                if (tgpuVmBind(contexts[target], &operation, 1, 0, 0,
+                               &fence) != TGPU_SUCCESS) {
+                    return -140 - (int)(source * 6 + target);
+                }
+            }
+            pairs++;
+        }
+    }
+    {
+        TgpuMemory large_source[6], large_target[6];
+        u64 large_source_va[6], large_target_va[6];
+
+        for (u32 device = 0; device < properties.device_count; device++) {
+            if (tgpuMalloc(contexts[device], &large_source[device],
+                           &large_source_va[device],
+                           TRANSPORT_BOUNDARY_BYTES) != TGPU_SUCCESS ||
+                tgpuMalloc(contexts[device], &large_target[device],
+                           &large_target_va[device],
+                           TRANSPORT_BOUNDARY_BYTES) != TGPU_SUCCESS) {
+                return -170;
+            }
+        }
+        for (u32 source = 0; source < properties.device_count; source++) {
+            for (u32 index = 0; index < TRANSPORT_BOUNDARY_BYTES; index++) {
+                transport_source_data[index] = (u8)(index * 13U + source);
+            }
+            if (tgpuMemcpy(contexts[source], large_source[source], 0,
+                           transport_source_data, TRANSPORT_BOUNDARY_BYTES,
+                           TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS) {
+                return -171;
+            }
+            for (u32 target = 0; target < properties.device_count; target++) {
+                TgpuTransport transport;
+                u64 completed = 0;
+                int status = TGPU_ERROR_NOT_READY;
+
+                if (source == target) {
+                    continue;
+                }
+                if (tgpuTransportConnect(&transport, contexts[source],
+                                         contexts[target]) != TGPU_SUCCESS ||
+                    tgpuTransportRegisterWindow(
+                        &transport, large_source[source],
+                        large_source_va[source], large_target[target],
+                        large_target_va[target], TRANSPORT_BOUNDARY_BYTES) !=
+                        TGPU_SUCCESS ||
+                    tgpuTransportPost(&transport,
+                                      1000 + source * 6 + target, 0, 0) !=
+                        TGPU_SUCCESS) {
+                    return -172;
+                }
+                for (u32 attempt = 0; attempt < 1000000U; attempt++) {
+                    status = tgpuTransportCompletion(&transport, &completed);
+                    if (status != TGPU_ERROR_NOT_READY) {
+                        break;
+                    }
+                }
+                if (status != TGPU_SUCCESS ||
+                    completed != TRANSPORT_BOUNDARY_BYTES ||
+                    tgpuMemcpy(contexts[target], large_target[target], 0,
+                               transport_target_data,
+                               TRANSPORT_BOUNDARY_BYTES,
+                               TGPU_MEMCPY_DEVICE_TO_HOST) != TGPU_SUCCESS ||
+                    !transport_data_equal()) {
+                    return -173;
+                }
+            }
+        }
+        for (u32 device = 0; device < properties.device_count; device++) {
+            if (tgpuFree(contexts[device], large_target[device]) !=
+                    TGPU_SUCCESS ||
+                tgpuFree(contexts[device], large_source[device]) !=
+                    TGPU_SUCCESS) {
+                return -174;
+            }
+        }
+    }
+    {
+        TgpuTransport transfers[5] = { 0 };
+
+        for (u32 index = 0; index < 5; index++) {
+            if (tgpuTransportConnect(&transfers[index], contexts[0],
+                                     contexts[1]) != TGPU_SUCCESS ||
+                tgpuTransportRegisterWindow(
+                    &transfers[index], source_memory[0], source_va[0],
+                    target_memory[1], target_va[1], sizeof(u32)) !=
+                    TGPU_SUCCESS) {
+                return -177;
+            }
+        }
+        for (u32 index = 0; index < 4; index++) {
+            int post_status = tgpuTransportPost(&transfers[index],
+                                                 4000 + index, 0, 0);
+            if (post_status != TGPU_SUCCESS) {
+                printf("TGPU TRANSPORT POST FAIL slot=%d status=%d\n",
+                       index, post_status);
+                return -178;
+            }
+        }
+        if (tgpuTransportPost(&transfers[4], 4004, 0, 0) !=
+                TGPU_ERROR_BUSY) {
+            return -179;
+        }
+        for (u32 index = 0; index < 5; index++) {
+            if (tgpuTransportAbort(&transfers[index]) != TGPU_SUCCESS) {
+                return -180;
+            }
+        }
+    }
+    {
+        TgpuTransport transport;
+        u64 completed = 0;
+        u32 before;
+
+        if (tgpuMemcpy(contexts[1], target_memory[1], 0, &before,
+                       sizeof(before), TGPU_MEMCPY_DEVICE_TO_HOST) !=
+                TGPU_SUCCESS ||
+            tgpuTransportConnect(&transport, contexts[0], contexts[1]) !=
+                TGPU_SUCCESS ||
+            tgpuTransportRegisterWindow(
+                &transport, source_memory[0], source_va[0],
+                target_memory[1], target_va[1], sizeof(u32)) !=
+                TGPU_SUCCESS ||
+            tgpuTransportPost(&transport, 2000, 0, 0) != TGPU_SUCCESS ||
+            tgpuTransportAbort(&transport) != TGPU_SUCCESS ||
+            tgpuTransportCompletion(&transport, &completed) !=
+                TGPU_ERROR_EXECUTION ||
+            completed != 0 ||
+            tgpuMemcpy(contexts[1], target_memory[1], 0, &received,
+                       sizeof(received), TGPU_MEMCPY_DEVICE_TO_HOST) !=
+                TGPU_SUCCESS || received != before) {
+            return -172;
+        }
+    }
+    for (u32 source = 0; source < properties.device_count; source++) {
+        for (u32 target = 0; target < properties.device_count; target++) {
+            TgpuTransport transport;
+            TgpuVmFence fence;
+            TgpuVmBindOp operation;
+
+            if (source == target) {
+                continue;
+            }
+            if (tgpuTransportConnect(&transport, contexts[source],
+                                     contexts[target]) != TGPU_SUCCESS ||
+                tgpuTransportRegisterWindow(
+                    &transport, source_memory[source], source_va[source],
+                    target_memory[target], target_va[target],
+                    sizeof(u32)) != TGPU_SUCCESS) {
+                return -173 - (int)(source * 6 + target);
+            }
+            operation = (TgpuVmBindOp) {
+                .opcode = TGPU_VM_BIND_UNMAP,
+                .va = target_va[target],
+                .size = 65536U,
+            };
+            if (tgpuVmBind(contexts[target], &operation, 1, 0, 0,
+                           &fence) != TGPU_SUCCESS ||
+                tgpuTransportPost(&transport, 3000 + source * 6 + target,
+                                  0, 0) != TGPU_ERROR_INVALID) {
+                printf("TGPU TRANSPORT LIFETIME FAIL phase=unmap source=%d "
+                       "target=%d\n", source, target);
+                return -175 - (int)(source * 6 + target);
+            }
+            operation = (TgpuVmBindOp) {
+                .opcode = TGPU_VM_BIND_MAP,
+                .memory = target_memory[target],
+                .permissions = TGPU_VM_READ | TGPU_VM_WRITE,
+                .va = target_va[target],
+                .size = 65536U,
+            };
+            if (tgpuVmBind(contexts[target], &operation, 1, 0, 0,
+                           &fence) != TGPU_SUCCESS ||
+                tgpuFree(contexts[target], target_memory[target]) !=
+                    TGPU_SUCCESS ||
+                tgpuTransportPost(&transport, 3100 + source * 6 + target,
+                                  0, 0) != TGPU_ERROR_INVALID ||
+                tgpuTransportAbort(&transport) != TGPU_SUCCESS ||
+                tgpuMalloc(contexts[target], &target_memory[target],
+                           &target_va[target], sizeof(u32)) != TGPU_SUCCESS) {
+                printf("TGPU TRANSPORT LIFETIME FAIL phase=free source=%d "
+                       "target=%d\n", source, target);
+                return -176 - (int)(source * 6 + target);
+            }
+        }
+    }
+    for (u32 device = 0; device < properties.device_count; device++) {
+        if ((target_memory[device] &&
+             tgpuFree(contexts[device], target_memory[device]) !=
+                 TGPU_SUCCESS) ||
+            tgpuFree(contexts[device], source_memory[device]) !=
+                TGPU_SUCCESS ||
+            tgpuContextDestroy(contexts[device]) != TGPU_SUCCESS) {
+            return -150 - (int)device;
+        }
+    }
+    for (u32 source = 0; source < properties.device_count; source++) {
+        for (u32 target = 0; target < properties.device_count; target++) {
+            if (source == target) {
+                continue;
+            }
+            for (u32 reset_source = 0; reset_source < 2; reset_source++) {
+                if (run_transport_reset_case(source, target,
+                                             reset_source) != 0) {
+                    printf("TGPU TRANSPORT RESET FAIL source=%d target=%d "
+                           "reset_source=%d\n", source, target,
+                           reset_source);
+                    return -181 - (int)(source * 6 + target);
+                }
+            }
+        }
+    }
+    if (run_transport_fault_case(properties.device_count) != 0) {
+        return -220;
+    }
+    printf("TGPU HOST STAGED PASS pairs=%d transport=pinned-d2h-h2d "
+           "bytes=4 boundary=65537-allpairs invalid=allpairs "
+           "readonly=allpairs unmap=allpairs free=allpairs "
+           "cancel=verified pool=busy reset=both-stale-allpairs "
+           "fault=aborted\n",
+           pairs);
+    return 0;
+}
+
 int main(void)
 {
     int status = run_umd_test();
+
+    if (status == 0) {
+        status = run_host_staged_test();
+    }
 
     if (status != 0) {
         printf("GPU UMD FAIL status=%d\n", status);

@@ -3,7 +3,9 @@
 
 #include <rvos/os.h>
 
-#define MAX_SIZE 10000
+/* The recycled-frame container must hold every page in RVOS's 128 MiB
+ * managed physical range; DMA frees can otherwise silently lose frames. */
+#define MAX_SIZE ((PHYSTOP - KERNBASE) / PAGE_SIZE)
 
 typedef struct {
     u64 data[MAX_SIZE];

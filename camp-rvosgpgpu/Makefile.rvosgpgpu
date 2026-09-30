@@ -207,14 +207,16 @@ test-gpgpu-simt: build
 
 .PHONY: test-gpgpu-managed
 test-gpgpu-managed: build
-	@passed=0; total=0; \
+	@passed=0; total=0; tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
 	export QTEST_QEMU_BINARY=$(BUILD_DIR)/qemu-system-riscv64; \
 	for t in $(GPGPU_MANAGED_SUBTESTS); do \
 	    total=$$((total + 1)); \
 	    if $(BUILD_DIR)/tests/qtest/qos-test \
 	        -p /riscv64/virt/generic-pcihost/pci-bus-generic/pci-bus/gpgpu/gpgpu-tests/$$t \
-	        --tap -k 2>/dev/null | grep "^ok " >/dev/null; then \
+	        --tap -k >"$$tmp" 2>&1 && grep "^ok " "$$tmp" >/dev/null; then \
 	        passed=$$((passed + 1)); \
+	    else \
+	        echo "Managed qtest failed: $$t"; cat "$$tmp"; \
 	    fi; \
 	done; \
 	test $$passed -eq $$total || exit 1; \

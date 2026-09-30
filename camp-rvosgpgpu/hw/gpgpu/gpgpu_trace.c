@@ -14,7 +14,8 @@ QEMU_BUILD_BUG_ON(sizeof(GPGPUTraceRecord) != GPGPU_TRACE_RECORD_SIZE);
 static uint16_t gpgpu_trace_work_kind(const GPGPUCommand *command)
 {
     if (command->opcode == GPGPU_CMD_DMA ||
-        command->opcode == GPGPU_CMD_DMA_2D) {
+        command->opcode == GPGPU_CMD_DMA_2D ||
+        command->opcode == GPGPU_CMD_D2D) {
         return GPGPU_TRACE_WORK_COPY;
     }
     if (command->opcode == GPGPU_CMD_EVENT_RECORD) {
@@ -257,7 +258,8 @@ void gpgpu_trace_emit_command(GPGPUState *s, uint16_t stage,
         return;
     }
     record.engine_id = (command->opcode == GPGPU_CMD_DMA ||
-                        command->opcode == GPGPU_CMD_DMA_2D)
+                        command->opcode == GPGPU_CMD_DMA_2D ||
+                        command->opcode == GPGPU_CMD_D2D)
                      ? GPGPU_ENGINE_COPY : GPGPU_ENGINE_COMPUTE;
     if (s->continuation.active && s->continuation.trace_outer_valid &&
         s->continuation.outer.seqno == command->seqno) {

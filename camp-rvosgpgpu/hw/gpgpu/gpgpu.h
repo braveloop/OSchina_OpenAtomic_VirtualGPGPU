@@ -634,6 +634,8 @@ bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
                     size_t size);
 bool gpgpu_vm_probe(GPGPUState *s, uint32_t address, size_t size,
                     uint32_t access);
+bool gpgpu_vm_copy_chunk(GPGPUState *s, uint32_t context_id,
+                         uint32_t source, uint32_t target, size_t size);
 void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
                     uint32_t access);
 void gpgpu_vm_invalidate(GPGPUState *s, uint32_t context_id);

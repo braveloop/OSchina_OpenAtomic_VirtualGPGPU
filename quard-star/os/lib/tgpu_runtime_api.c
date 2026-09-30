@@ -1094,6 +1094,23 @@ tgpuError_t tgpuRuntimeMemcpy(void *destination, const void *source,
     if (status != tgpuSuccess) {
         return remember_error(status);
     }
+    if (runtime_resolve_memcpy_kind(destination, size, source, size,
+                                    kind) == tgpuMemcpyDeviceToDevice) {
+        TgpuRuntimeAllocation *target = find_allocation(
+            destination, size, false);
+        TgpuRuntimeAllocation *origin = find_allocation(
+            source, size, false);
+
+        if (!target || !origin || target->managed || origin->managed) {
+            return remember_error(tgpuErrorInvalidValue);
+        }
+        status = tgpuMemcpyD2DAsync(runtime_context, target->memory,
+                                     (u64)destination, origin->memory,
+                                     (u64)source, size, TGPU_STREAM_DEFAULT);
+        return remember_error(status == tgpuSuccess
+            ? tgpuStreamSynchronize(runtime_context, TGPU_STREAM_DEFAULT)
+            : status);
+    }
     status = runtime_memcpy_endpoints(destination, size, source, size,
                                       kind, &endpoints);
     if (status != tgpuSuccess) {
@@ -1123,6 +1140,24 @@ tgpuError_t tgpuRuntimeMemcpyAsync(void *destination, const void *source,
     status = ensure_context();
     if (status != tgpuSuccess) {
         return remember_error(status);
+    }
+    if (runtime_resolve_memcpy_kind(destination, size, source, size,
+                                    kind) == tgpuMemcpyDeviceToDevice) {
+        TgpuRuntimeAllocation *target = find_allocation(
+            destination, size, false);
+        TgpuRuntimeAllocation *origin = find_allocation(
+            source, size, false);
+
+        if (runtime_capture.active && capture_find_stream(stream)) {
+            capture_invalidate(tgpuErrorNotSupported);
+            return remember_error(tgpuErrorNotSupported);
+        }
+        if (!target || !origin || target->managed || origin->managed) {
+            return remember_error(tgpuErrorInvalidValue);
+        }
+        return remember_error(tgpuMemcpyD2DAsync(
+            runtime_context, target->memory, (u64)destination,
+            origin->memory, (u64)source, size, stream));
     }
     status = runtime_memcpy_endpoints(destination, size, source, size,
                                       kind, &endpoints);

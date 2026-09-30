@@ -119,7 +119,8 @@ void gpgpu_vm_access_unlock_all(GPGPUState *s)
     }
 }
 
-static void vm_fault(GPGPUState *s, uint32_t address, uint32_t access)
+static void vm_fault(GPGPUState *s, uint32_t context_id,
+                     uint32_t address, uint32_t access)
 {
     GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
 
@@ -137,7 +138,7 @@ static void vm_fault(GPGPUState *s, uint32_t address, uint32_t access)
         return;
     }
     s->vm_fault_addr = address;
-    s->vm_fault_context = s->kernel.context_id;
+    s->vm_fault_context = context_id;
     s->vm_fault_access = access;
     s->perf.vm_faults++;
     s->error_status |= GPGPU_ERR_PAGE_FAULT | GPGPU_ERR_VRAM_FAULT;
@@ -210,14 +211,13 @@ static bool read_pte(GPGPUState *s, uint64_t address, uint64_t *pte)
     return true;
 }
 
-static bool vm_translate_page(GPGPUState *s, uint32_t address,
+static bool vm_translate_page(GPGPUState *s, uint32_t context_id,
+                              uint32_t address,
                               uint32_t access, uint64_t *physical_page)
 {
     GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
     GPGPUTLBEntry *tlb = worker ? worker->vm.tlb : s->tlb;
     uint64_t *tlb_clock = worker ? &worker->vm.tlb_clock : &s->tlb_clock;
-    uint32_t context_id = worker ? s->warp_scheduler.dispatch.context_id
-                                 : s->kernel.context_id;
     GPGPUVMContext *context;
     uint32_t vpn = address >> GPGPU_VM_PAGE_SHIFT;
     uint64_t l1e, l2e, l2_base;
@@ -225,13 +225,13 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
 
     if (!access || (access & ~GPGPU_VM_ACCESS_MASK) ||
         context_id >= GPGPU_VM_MAX_CONTEXTS) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     context = &s->vm_contexts[context_id];
     if (!(context->control & GPGPU_VM_CONTROL_ENABLE) ||
         !context->generation || (context->root & (GPGPU_VM_TABLE_ALIGN - 1))) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     for (unsigned i = 0; i < GPGPU_TLB_ENTRIES; i++) {
@@ -240,7 +240,7 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
         if (entry->valid && entry->context_id == context_id &&
             entry->generation == context->generation && entry->vpn == vpn) {
             if ((entry->permissions & access) != access) {
-                vm_fault(s, address, access);
+                vm_fault(s, context_id, address, access);
                 return false;
             }
             entry->age = ++*tlb_clock;
@@ -268,13 +268,13 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
                      ((uint64_t)((address >> 24) & 0xff) * 8), &l1e) ||
         !(l1e & GPGPU_VM_PTE_VALID) ||
         (l1e & ~GPGPU_VM_PDE_ALLOWED)) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     l2_base = l1e & GPGPU_VM_PTE_ADDR_MASK;
     if (!read_pte(s, l2_base +
                      ((uint64_t)((address >> 16) & 0xff) * 8), &l2e)) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     if ((l2e & GPGPU_VM_PTE_MANAGED) &&
@@ -282,21 +282,21 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
         if (worker) {
             worker->vm.fault_replayable = true;
         }
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     if (!(l2e & GPGPU_VM_PTE_VALID) || !(l2e & GPGPU_VM_PTE_LEAF) ||
         (l2e & ~GPGPU_VM_PTE_ALLOWED) ||
         ((l2e & (GPGPU_VM_PTE_READ | GPGPU_VM_PTE_WRITE |
                  GPGPU_VM_PTE_EXEC)) & access) != access) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     *physical_page = l2e & GPGPU_VM_PTE_ADDR_MASK;
     if ((*physical_page & GPGPU_VM_PAGE_MASK) ||
         *physical_page > s->vram_size ||
         GPGPU_VM_PAGE_SIZE > s->vram_size - *physical_page) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     tlb[victim] = (GPGPUTLBEntry) {
@@ -312,7 +312,8 @@ static bool vm_translate_page(GPGPUState *s, uint32_t address,
     return true;
 }
 
-static bool vm_access_chunk(GPGPUState *s, uint32_t address, size_t size,
+static bool vm_access_chunk(GPGPUState *s, uint32_t context_id,
+                            uint32_t address, size_t size,
                             uint32_t access, uint8_t **host,
                             size_t *chunk)
 {
@@ -320,7 +321,7 @@ static bool vm_access_chunk(GPGPUState *s, uint32_t address, size_t size,
 
     *chunk = MIN(size, (size_t)(GPGPU_VM_PAGE_SIZE -
                                 (address & GPGPU_VM_PAGE_MASK)));
-    if (!vm_translate_page(s, address, access, &page)) {
+    if (!vm_translate_page(s, context_id, address, access, &page)) {
         return false;
     }
     if (host) {
@@ -333,9 +334,12 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
                    size_t size, uint32_t access)
 {
     uint8_t *out = destination;
+    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+    uint32_t context_id = worker ? s->warp_scheduler.dispatch.context_id
+                                 : s->kernel.context_id;
 
     if ((uint64_t)address + size > (1ULL << 32)) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
 
@@ -343,7 +347,8 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
         uint8_t *host;
         size_t chunk;
 
-        if (!vm_access_chunk(s, address, size, access, &host, &chunk)) {
+        if (!vm_access_chunk(s, context_id, address, size, access,
+                             &host, &chunk)) {
             return false;
         }
         if (gpgpu_vm_current_worker(s)) {
@@ -361,14 +366,18 @@ bool gpgpu_vm_read(GPGPUState *s, uint32_t address, void *destination,
 bool gpgpu_vm_probe(GPGPUState *s, uint32_t address, size_t size,
                     uint32_t access)
 {
+    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+    uint32_t context_id = worker ? s->warp_scheduler.dispatch.context_id
+                                 : s->kernel.context_id;
     if ((uint64_t)address + size > (1ULL << 32)) {
-        vm_fault(s, address, access);
+        vm_fault(s, context_id, address, access);
         return false;
     }
     while (size) {
         size_t chunk;
 
-        if (!vm_access_chunk(s, address, size, access, NULL, &chunk)) {
+        if (!vm_access_chunk(s, context_id, address, size, access,
+                             NULL, &chunk)) {
             return false;
         }
         address += chunk;
@@ -377,13 +386,78 @@ bool gpgpu_vm_probe(GPGPUState *s, uint32_t address, size_t size,
     return true;
 }
 
+/* Copy-engine transfers use the descriptor context, never the most recent
+ * compute dispatch context.  Probe both sides before writing so an invalid
+ * target cannot leave a partially copied chunk. */
+bool gpgpu_vm_copy_chunk(GPGPUState *s, uint32_t context_id,
+                         uint32_t source, uint32_t target, size_t size)
+{
+    uint32_t address;
+    size_t remaining;
+    size_t offset;
+
+    if (!size || size > GPGPU_VM_PAGE_SIZE ||
+        (uint64_t)source + size > (1ULL << 32) ||
+        (uint64_t)target + size > (1ULL << 32)) {
+        return false;
+    }
+    gpgpu_vm_access_lock_all(s);
+    for (unsigned side = 0; side < 2; side++) {
+        address = side ? target : source;
+        remaining = size;
+        while (remaining) {
+            size_t chunk;
+
+            if (!vm_access_chunk(s, context_id, address, remaining,
+                                 side ? GPGPU_VM_ACCESS_WRITE :
+                                        GPGPU_VM_ACCESS_READ,
+                                 NULL, &chunk)) {
+                gpgpu_vm_access_unlock_all(s);
+                return false;
+            }
+            address += chunk;
+            remaining -= chunk;
+        }
+    }
+    for (unsigned side = 0; side < 2; side++) {
+        address = side ? target : source;
+        remaining = size;
+        offset = 0;
+        while (remaining) {
+            uint8_t *host = NULL;
+            size_t chunk;
+
+            if (!vm_access_chunk(s, context_id, address, remaining,
+                                 side ? GPGPU_VM_ACCESS_WRITE :
+                                        GPGPU_VM_ACCESS_READ,
+                                 &host, &chunk)) {
+                gpgpu_vm_access_unlock_all(s);
+                return false;
+            }
+            if (side) {
+                memcpy(host, s->copy_buffer + offset, chunk);
+            } else {
+                memcpy(s->copy_buffer + offset, host, chunk);
+            }
+            address += chunk;
+            offset += chunk;
+            remaining -= chunk;
+        }
+    }
+    gpgpu_vm_access_unlock_all(s);
+    return true;
+}
+
 bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
                     size_t size)
 {
     const uint8_t *in = source;
+    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+    uint32_t context_id = worker ? s->warp_scheduler.dispatch.context_id
+                                 : s->kernel.context_id;
 
     if ((uint64_t)address + size > (1ULL << 32)) {
-        vm_fault(s, address, GPGPU_VM_ACCESS_WRITE);
+        vm_fault(s, context_id, address, GPGPU_VM_ACCESS_WRITE);
         return false;
     }
 
@@ -391,7 +465,8 @@ bool gpgpu_vm_write(GPGPUState *s, uint32_t address, const void *source,
         uint8_t *host;
         size_t chunk;
 
-        if (!vm_access_chunk(s, address, size, GPGPU_VM_ACCESS_WRITE,
+        if (!vm_access_chunk(s, context_id, address, size,
+                             GPGPU_VM_ACCESS_WRITE,
                              &host, &chunk)) {
             return false;
         }
@@ -413,15 +488,18 @@ void *gpgpu_vm_span(GPGPUState *s, uint32_t address, uint64_t size,
     uint64_t first, current;
     uint64_t offset = address & GPGPU_VM_PAGE_MASK;
     uint64_t checked;
+    GPGPUWarpWorker *worker = gpgpu_vm_current_worker(s);
+    uint32_t context_id = worker ? s->warp_scheduler.dispatch.context_id
+                                 : s->kernel.context_id;
 
     if (!size || size > UINT32_MAX || address + size > (1ULL << 32) ||
-        !vm_translate_page(s, address, access, &first)) {
+        !vm_translate_page(s, context_id, address, access, &first)) {
         return NULL;
     }
     checked = MIN(size, GPGPU_VM_PAGE_SIZE - offset);
     while (checked < size) {
         uint32_t va = address + checked;
-        if (!vm_translate_page(s, va, access, &current) ||
+        if (!vm_translate_page(s, context_id, va, access, &current) ||
             current != first + ((offset + checked) & ~GPGPU_VM_PAGE_MASK)) {
             return NULL;
         }

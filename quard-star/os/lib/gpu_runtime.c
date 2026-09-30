@@ -1,4 +1,5 @@
 #include <rvos/gpu_runtime.h>
+#include <rvos/gpgpu_abi.h>
 #include <rvos/gpu_kernels.h>
 #include <rvos/syscall.h>
 #include <rvos/string.h>
@@ -7,6 +8,7 @@ static bool trace_marker_enabled;
 static bool trace_work_operation(TgpuOperation operation)
 {
     return operation == TGPU_OP_MEMCPY_ASYNC ||
+           operation == TGPU_OP_MEMCPY_D2D_ASYNC ||
            operation == TGPU_OP_MEMCPY_2D_ASYNC ||
            operation == TGPU_OP_KERNEL_LAUNCH ||
            operation == TGPU_OP_EVENT_RECORD ||
@@ -441,6 +443,23 @@ int tgpuMemcpyAsync(TgpuContext context, TgpuMemory memory,
         return TGPU_ERROR_INVALID;
     }
     return call_gpu(TGPU_OP_MEMCPY_ASYNC, &request, sizeof(request));
+}
+int tgpuMemcpyD2DAsync(TgpuContext context, TgpuMemory target_memory,
+                       u64 target_va, TgpuMemory source_memory,
+                       u64 source_va, size_t size, TgpuStream stream)
+{
+    TgpuMemcpyD2DAsyncRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .source_memory = source_memory,
+        .target_memory = target_memory,
+        .stream = stream,
+        .source_va = source_va,
+        .target_va = target_va,
+        .size = size,
+    };
+
+    return call_gpu(TGPU_OP_MEMCPY_D2D_ASYNC, &request, sizeof(request));
 }
 int tgpuMemcpy2DAsync(TgpuContext context, TgpuMemory memory,
                       size_t memory_offset, size_t memory_pitch,
@@ -949,4 +968,426 @@ int tgpuVmGetStats(TgpuContext context, TgpuVmStats *stats)
     stats->version = TGPU_UAPI_VERSION;
     stats->context = context;
     return call_gpu(TGPU_OP_VM_STATS, stats, sizeof(*stats));
+}
+
+#define TGPU_TRANSPORT_SLOTS 4U
+#define TGPU_TRANSPORT_CHUNK_BYTES 65536U
+typedef struct {
+    u32 active;
+    TgpuHostMemory host;
+    void *buffer;
+} TgpuTransportSlot;
+static TgpuTransportSlot transport_slots[TGPU_TRANSPORT_SLOTS];
+static TgpuContext transport_staging_context;
+
+/* The slots' pinned pages belong to one separate, process-lifetime Context.
+ * Neither endpoint reset may release them while a transfer is aborting. */
+static int transport_slot_prepare(TgpuTransportSlot *slot)
+{
+    int status;
+
+    if (slot->buffer) {
+        return TGPU_SUCCESS;
+    }
+    if (!transport_staging_context) {
+        status = tgpuContextCreateOnDevice(&transport_staging_context, 0);
+        if (status != TGPU_SUCCESS) {
+            return status;
+        }
+    }
+    status = tgpuHostAlloc(transport_staging_context, &slot->host,
+                           &slot->buffer,
+                           TGPU_TRANSPORT_CHUNK_BYTES, 0);
+    return status;
+}
+
+static int transport_endpoint(TgpuContext context,
+                              TgpuTransportEndpointRequest *endpoint)
+{
+    *endpoint = (TgpuTransportEndpointRequest) {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+    };
+    return call_gpu(TGPU_OP_TRANSPORT_ENDPOINT, endpoint,
+                    sizeof(*endpoint));
+}
+
+static int transport_generations_valid(const TgpuTransport *transport)
+{
+    TgpuTransportEndpointRequest source;
+    TgpuTransportEndpointRequest target;
+
+    if (transport_endpoint(transport->source_context, &source) !=
+            TGPU_SUCCESS ||
+        transport_endpoint(transport->target_context, &target) !=
+            TGPU_SUCCESS ||
+        !source.resources_active || !target.resources_active ||
+        source.device != transport->source_device ||
+        target.device != transport->target_device ||
+        source.reset_generation != transport->source_reset_generation ||
+        target.reset_generation != transport->target_reset_generation ||
+        source.resource_epoch != transport->source_resource_epoch ||
+        target.resource_epoch != transport->target_resource_epoch) {
+        return TGPU_ERROR_STALE;
+    }
+    return TGPU_SUCCESS;
+}
+
+static int transport_window(TgpuContext context, TgpuMemory memory,
+                            u64 gpu_va, u64 size, u32 permissions,
+                            u64 *offset)
+{
+    TgpuTransportWindowRequest request = {
+        .version = TGPU_UAPI_VERSION,
+        .context = context,
+        .memory = memory,
+        .permissions = permissions,
+        .gpu_va = gpu_va,
+        .size = size,
+    };
+    int status = call_gpu(TGPU_OP_TRANSPORT_WINDOW, &request,
+                          sizeof(request));
+
+    if (status == TGPU_SUCCESS) {
+        *offset = request.memory_offset;
+    }
+    return status;
+}
+
+static void transport_release(TgpuTransport *transport)
+{
+    if (transport->target_host) {
+        (void)tgpuHostUnregister(transport->target_context,
+                                 transport->target_host,
+                                 transport->staging);
+        transport->target_host = 0;
+    }
+    if (transport->source_host) {
+        (void)tgpuHostUnregister(transport->source_context,
+                                 transport->source_host,
+                                 transport->staging);
+        transport->source_host = 0;
+    }
+    transport->staging = NULL;
+    if (transport->slot < TGPU_TRANSPORT_SLOTS) {
+        __atomic_store_n(&transport_slots[transport->slot].active, 0,
+                         __ATOMIC_RELEASE);
+        transport->slot = TGPU_TRANSPORT_SLOTS;
+    }
+}
+
+int tgpuTransportCapability(TgpuContext source, TgpuContext target,
+                            u32 *capabilities)
+{
+    TgpuTransportEndpointRequest source_info;
+    TgpuTransportEndpointRequest target_info;
+
+    if (!capabilities) {
+        return TGPU_ERROR_INVALID;
+    }
+    *capabilities = 0;
+    if (transport_endpoint(source, &source_info) != TGPU_SUCCESS ||
+        transport_endpoint(target, &target_info) != TGPU_SUCCESS ||
+        !source_info.resources_active || !target_info.resources_active) {
+        return TGPU_ERROR_INVALID;
+    }
+    if (source_info.device != target_info.device) {
+        *capabilities = TGPU_CAP_HOST_STAGED;
+    }
+    return TGPU_SUCCESS;
+}
+
+int tgpuTransportConnect(TgpuTransport *transport,
+                         TgpuContext source, TgpuContext target)
+{
+    TgpuTransportEndpointRequest source_info;
+    TgpuTransportEndpointRequest target_info;
+
+    if (!transport || transport_endpoint(source, &source_info) !=
+            TGPU_SUCCESS ||
+        transport_endpoint(target, &target_info) != TGPU_SUCCESS ||
+        !source_info.resources_active || !target_info.resources_active ||
+        source_info.device == target_info.device) {
+        return TGPU_ERROR_INVALID;
+    }
+    *transport = (TgpuTransport) {
+        .state = TGPU_TRANSPORT_CONNECTED,
+        .slot = TGPU_TRANSPORT_SLOTS,
+        .source_context = source,
+        .target_context = target,
+        .source_device = source_info.device,
+        .target_device = target_info.device,
+        .source_reset_generation = source_info.reset_generation,
+        .target_reset_generation = target_info.reset_generation,
+        .source_resource_epoch = source_info.resource_epoch,
+        .target_resource_epoch = target_info.resource_epoch,
+    };
+    return TGPU_SUCCESS;
+}
+
+int tgpuTransportRegisterWindow(TgpuTransport *transport,
+                                TgpuMemory source_memory, u64 source_va,
+                                TgpuMemory target_memory, u64 target_va,
+                                size_t size)
+{
+    u64 source_offset;
+    u64 target_offset;
+    int status;
+
+    if (!transport || (transport->state != TGPU_TRANSPORT_CONNECTED &&
+                       transport->state != TGPU_TRANSPORT_COMPLETE) ||
+        !size || size > GPGPU_DMA_MAX_BYTES) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = transport_generations_valid(transport);
+    if (status != TGPU_SUCCESS) {
+        return status;
+    }
+    status = transport_window(transport->source_context, source_memory,
+                              source_va, size, TGPU_VM_READ,
+                              &source_offset);
+    if (status != TGPU_SUCCESS) {
+        return status;
+    }
+    status = transport_window(transport->target_context, target_memory,
+                              target_va, size, TGPU_VM_WRITE,
+                              &target_offset);
+    if (status != TGPU_SUCCESS) {
+        return status;
+    }
+    transport->source_memory = source_memory;
+    transport->target_memory = target_memory;
+    transport->source_va = source_va;
+    transport->target_va = target_va;
+    transport->source_offset = source_offset;
+    transport->target_offset = target_offset;
+    transport->size = size;
+    transport->completed_bytes = 0;
+    transport->terminal_status = TGPU_ERROR_NOT_READY;
+    transport->state = TGPU_TRANSPORT_WINDOW_READY;
+    return TGPU_SUCCESS;
+}
+
+int tgpuTransportPost(TgpuTransport *transport, u64 request_id,
+                      TgpuStream source_stream, TgpuStream target_stream)
+{
+    u32 chunk;
+    int status;
+
+    if (!transport || transport->state != TGPU_TRANSPORT_WINDOW_READY ||
+        !request_id) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = transport_generations_valid(transport);
+    if (status != TGPU_SUCCESS) {
+        return status;
+    }
+    if (transport_window(transport->source_context,
+                         transport->source_memory,
+                         transport->source_va, transport->size,
+                         TGPU_VM_READ, &transport->source_offset) !=
+            TGPU_SUCCESS ||
+        transport_window(transport->target_context,
+                         transport->target_memory,
+                         transport->target_va, transport->size,
+                         TGPU_VM_WRITE, &transport->target_offset) !=
+            TGPU_SUCCESS) {
+        return TGPU_ERROR_INVALID;
+    }
+    for (u32 slot = 0; slot < TGPU_TRANSPORT_SLOTS; slot++) {
+        u32 expected = 0;
+
+        if (__atomic_compare_exchange_n(&transport_slots[slot].active,
+                                        &expected,
+                                        1, false, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED)) {
+            transport->slot = slot;
+            break;
+        }
+    }
+    if (transport->slot == TGPU_TRANSPORT_SLOTS) {
+        return TGPU_ERROR_BUSY;
+    }
+    chunk = transport->size < TGPU_TRANSPORT_CHUNK_BYTES
+          ? (u32)transport->size : TGPU_TRANSPORT_CHUNK_BYTES;
+    status = transport_slot_prepare(&transport_slots[transport->slot]);
+    if (status != TGPU_SUCCESS) {
+        transport_release(transport);
+        return status;
+    }
+    transport->staging = transport_slots[transport->slot].buffer;
+    status = tgpuHostRegister(transport->source_context,
+                              &transport->source_host,
+                              transport->staging, chunk, 0);
+    if (status != TGPU_SUCCESS) {
+        transport_release(transport);
+        return status;
+    }
+    status = tgpuHostRegister(transport->target_context,
+                              &transport->target_host,
+                              transport->staging, chunk, 0);
+    if (status != TGPU_SUCCESS) {
+        transport_release(transport);
+        return status;
+    }
+    transport->source_stream = source_stream;
+    transport->target_stream = target_stream;
+    transport->request_id = request_id;
+    transport->chunk_bytes = chunk;
+    status = tgpuMemcpyAsync(transport->source_context,
+                             transport->source_memory,
+                             transport->source_offset,
+                             transport->staging, chunk,
+                             TGPU_MEMCPY_DEVICE_TO_HOST, source_stream);
+    if (status != TGPU_SUCCESS) {
+        transport_release(transport);
+        return status;
+    }
+    transport->state = TGPU_TRANSPORT_SOURCE_PENDING;
+    return TGPU_SUCCESS;
+}
+
+int tgpuTransportAbort(TgpuTransport *transport)
+{
+    if (!transport || transport->state == TGPU_TRANSPORT_DISCONNECTED) {
+        return TGPU_ERROR_INVALID;
+    }
+    if (transport->state == TGPU_TRANSPORT_SOURCE_PENDING) {
+        (void)tgpuStreamSynchronize(transport->source_context,
+                                     transport->source_stream);
+    } else if (transport->state == TGPU_TRANSPORT_TARGET_PENDING) {
+        (void)tgpuStreamSynchronize(transport->target_context,
+                                     transport->target_stream);
+    }
+    transport_release(transport);
+    transport->state = TGPU_TRANSPORT_ABORTED;
+    if (transport->terminal_status == TGPU_ERROR_NOT_READY) {
+        transport->terminal_status = TGPU_ERROR_EXECUTION;
+    }
+    return TGPU_SUCCESS;
+}
+
+int tgpuTransportProgress(TgpuTransport *transport)
+{
+    int status;
+    u64 offset;
+
+    if (!transport) {
+        return TGPU_ERROR_INVALID;
+    }
+    if (transport->state == TGPU_TRANSPORT_COMPLETE ||
+        transport->state == TGPU_TRANSPORT_ABORTED) {
+        return transport->terminal_status;
+    }
+    if (transport->state != TGPU_TRANSPORT_SOURCE_PENDING &&
+        transport->state != TGPU_TRANSPORT_TARGET_PENDING) {
+        return TGPU_ERROR_INVALID;
+    }
+    status = transport_generations_valid(transport);
+    if (status != TGPU_SUCCESS) {
+        transport->terminal_status = status;
+        (void)tgpuTransportAbort(transport);
+        return status;
+    }
+    status = transport->state == TGPU_TRANSPORT_SOURCE_PENDING
+           ? tgpuStreamQuery(transport->source_context,
+                             transport->source_stream)
+           : tgpuStreamQuery(transport->target_context,
+                             transport->target_stream);
+    if (status == TGPU_ERROR_NOT_READY) {
+        return status;
+    }
+    if (status != TGPU_SUCCESS) {
+        transport->terminal_status = status;
+        (void)tgpuTransportAbort(transport);
+        return status;
+    }
+    if (transport->state == TGPU_TRANSPORT_SOURCE_PENDING) {
+        status = transport_window(transport->source_context,
+                                  transport->source_memory,
+                                  transport->source_va +
+                                      transport->completed_bytes,
+                                  transport->chunk_bytes,
+                                  TGPU_VM_READ, &offset);
+        if (status == TGPU_SUCCESS) {
+            status = transport_window(transport->target_context,
+                                  transport->target_memory,
+                                  transport->target_va +
+                                      transport->completed_bytes,
+                                  transport->chunk_bytes,
+                                  TGPU_VM_WRITE, &offset);
+        }
+        if (status == TGPU_SUCCESS) {
+            status = tgpuMemcpyAsync(transport->target_context,
+                                     transport->target_memory, offset,
+                                     transport->staging,
+                                     transport->chunk_bytes,
+                                     TGPU_MEMCPY_HOST_TO_DEVICE,
+                                     transport->target_stream);
+        }
+        if (status == TGPU_SUCCESS) {
+            transport->state = TGPU_TRANSPORT_TARGET_PENDING;
+            return TGPU_ERROR_NOT_READY;
+        }
+    } else {
+        status = transport_window(transport->source_context,
+                                  transport->source_memory,
+                                  transport->source_va +
+                                      transport->completed_bytes,
+                                  transport->chunk_bytes,
+                                  TGPU_VM_READ, &offset);
+        if (status == TGPU_SUCCESS) {
+            status = transport_window(transport->target_context,
+                                  transport->target_memory,
+                                  transport->target_va +
+                                      transport->completed_bytes,
+                                  transport->chunk_bytes,
+                                  TGPU_VM_WRITE, &offset);
+        }
+        if (status == TGPU_SUCCESS) {
+            transport->completed_bytes += transport->chunk_bytes;
+            if (transport->completed_bytes == transport->size) {
+                transport_release(transport);
+                transport->state = TGPU_TRANSPORT_COMPLETE;
+                transport->terminal_status = TGPU_SUCCESS;
+                return TGPU_SUCCESS;
+            }
+            transport->chunk_bytes =
+                transport->size - transport->completed_bytes <
+                    TGPU_TRANSPORT_CHUNK_BYTES
+                ? (u32)(transport->size - transport->completed_bytes)
+                : TGPU_TRANSPORT_CHUNK_BYTES;
+            status = transport_window(transport->source_context,
+                                      transport->source_memory,
+                                      transport->source_va +
+                                          transport->completed_bytes,
+                                      transport->chunk_bytes,
+                                      TGPU_VM_READ, &offset);
+            if (status == TGPU_SUCCESS) {
+                status = tgpuMemcpyAsync(transport->source_context,
+                                         transport->source_memory, offset,
+                                         transport->staging,
+                                         transport->chunk_bytes,
+                                         TGPU_MEMCPY_DEVICE_TO_HOST,
+                                         transport->source_stream);
+            }
+            if (status == TGPU_SUCCESS) {
+                transport->state = TGPU_TRANSPORT_SOURCE_PENDING;
+                return TGPU_ERROR_NOT_READY;
+            }
+        }
+    }
+    transport->terminal_status = status;
+    (void)tgpuTransportAbort(transport);
+    return status;
+}
+
+int tgpuTransportCompletion(TgpuTransport *transport, u64 *completed_bytes)
+{
+    int status = tgpuTransportProgress(transport);
+
+    if (completed_bytes && transport) {
+        *completed_bytes = transport->completed_bytes;
+    }
+    return status;
 }

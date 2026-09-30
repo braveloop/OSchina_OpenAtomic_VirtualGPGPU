@@ -13,7 +13,7 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![Platform: RISC-V RV64](https://img.shields.io/badge/Platform-RISC--V%20RV64-orange.svg)](https://riscv.org/)
 [![Device: QEMU 10.2.50](https://img.shields.io/badge/Device-QEMU%2010.2.50-ffcc00.svg)](https://www.qemu.org/)
-[![ABI: UAPI 16 / Wire 13](https://img.shields.io/badge/ABI-UAPI%2016%20%7C%20Wire%2013-6f42c1.svg)](#接口与版本)
+[![ABI: UAPI 17 / Wire 14](https://img.shields.io/badge/ABI-UAPI%2017%20%7C%20Wire%2014-6f42c1.svg)](#接口与版本)
 
 </div>
 
@@ -54,7 +54,7 @@ Graph 面向需要重复执行的有向无环任务图。实例化阶段会校�
 
 图中区分了 MMIO 控制、设备取命令和数据传输。KMD 通过 BAR 窗口配置设备状态并敲 doorbell；INDIRECT 描述符让设备用 `pci_dma_read` 从 guest RAM 读取 KMD 拥有的 IB。H2D 与 D2H 命令分别通过 QEMU PCI DMA API 在 guest RAM 和设备 VRAM 间传输数据，完成通知再沿 INTx、PLIC 和 RVOS 中断处理返回。
 
-多设备测试覆盖枚举、设备选择、资源归属、共享中断分发和定向 reset 后其他设备继续工作。它表达的是多设备模型与隔离，不是 vGPU、SR-IOV，也不是六个设备协作完成一次推理。当前没有 D2D、P2P、NCCL、RDMA 或跨设备 Managed 一致性机制。
+多设备测试覆盖枚举、设备选择、资源归属、共享中断分发和定向 reset 后其他设备继续工作。卡内 D2D 走 Copy Engine，跨卡 host-staged transport 经源 D2H、页锁定主机缓冲和目标 H2D 完成；这仍不是六卡协作推理，也不是 vGPU、SR-IOV、Peer、NCCL、RDMA 或跨设备 Managed 一致性。
 
 ## HMM软件一致性
 
@@ -82,7 +82,7 @@ RVOS 用户态包含 Qwen2-0.5B 的 FP32 推理应用，模型配置为 24 层�
 
 每个 token 的解码包含 219 个纯计算 Graph 节点，其中每层有 9 个计算节点；输入 H2D 与输出 D2H 是同一 Stream 上 Graph 前后的两个 Copy 工作。纯计算图按每块最多 64 条命令拆成 4 块常驻 IB，重复解码复用 GraphExec；Stream ticket 保证前置 Copy 完成后才发布 Compute，并在 Compute 完成后发布回读。该组织方式验证的是 RVOS 用户态、KMD 和 QEMU 设备之间的完整执行链，并不表示 6 个设备会联合推理一个 token。
 
-运行脚本包含固定 token 回归、无 oracle 的 challenge 生成、Graph 统计以及 KMD/UMD、多设备、GPUVA 和 VM_BIND 检查。脚本只有在全部检查满足后才打印 `RVOSGPGPU_RUN_PASS`，构建脚本通过后则打印 `RVOSGPGPU_BUILD_PASS`。本轮唯一服务器门禁已通过：build 日志为`build-20260928T183049Z.118328.log`，Trace-on run 日志为`run-20260928T183719Z.120505.log`，并输出`RVOSGPGPU_RUN_PASS devices=6`。
+运行脚本包含固定 token 回归、无 oracle 的 challenge 生成、Graph 统计以及 KMD/UMD、多设备、GPUVA 和 VM_BIND 检查；全部通过后才打印 `RVOSGPGPU_RUN_PASS`。阶段 3 的六卡逐对 host-staged 与双引擎 Trace 门禁见 [优化路线](Items_tobe_optimized.md)；完整构建和两次 Trace-on 运行记录于 `build-20260929T211038Z.779621.log`、`run-20260929T211038Z.779621.log`、`run-20260929T211423Z.782309.log`。
 
 ## 构建与运行
 
@@ -112,13 +112,13 @@ RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
 
 ### 接口与版本
 
-用户态 UAPI 当前版本为 16，覆盖 Runtime/UMD 到 KMD 的请求结构、对象句柄和错误返回。设备 wire ABI 当前版本为 13，覆盖 KMD 与 QEMU 设备共享的寄存器、命令描述符和页表格式。两者属于不同边界，版本号不应互换，也不能由此推断 CUDA、ROCm 或其他厂商 ABI 兼容性。
+用户态 UAPI 当前版本为 17，覆盖 Runtime/UMD 到 KMD 的请求结构、对象句柄和错误返回。设备 wire ABI 当前版本为 14，覆盖 KMD 与 QEMU 设备共享的寄存器、命令描述符和页表格式。两者属于不同边界，版本号不应互换，也不能由此推断 CUDA、ROCm 或其他厂商 ABI 兼容性。
 
 | 接口组 | 当前范围 |
 |---|---|
 | 设备与 context | Runtime 隐式 primary；Driver 的 Create/Destroy、Get/Set/Push/Pop current 与 Primary Retain/Release/Reset |
 | 内存与映射 | BO 分配/释放、32 位 GPUVA、只读预加载导入、Host pin、单设备 Managed |
-| 数据传输 | H2D、D2H、2D 异步复制；H2H 由 CPU 同步完成；D2D 返回不支持 |
+| 数据传输 | H2D、D2H、2D 与卡内 D2D 由 Copy Engine 执行；H2H 由 CPU 同步完成；跨卡提供显式 host-staged transport |
 | Stream、Event、内存池 | Stream 队内有序、Event 记录/等待、按 Stream 排序的异步分配与释放 |
 | Graph 与 kernel | 捕获、实例化、GraphExec/IB 重放，以及显式 grid/block/shared-memory 启动参数 |
 | 错误与可观测性 | 异步错误在查询或同步点返回，另有 fence、性能计数器和可选 Trace |
@@ -150,7 +150,7 @@ tgpuContextDestroy(context);
 
 | 路径 | 阅读重点 |
 |---|---|
-| `shared/gpgpu_abi.h` | wire ABI 13、双引擎寄存器、命令、32 位 GPU 页表和 IB 上限 |
+| `shared/gpgpu_abi.h` | wire ABI 14、双引擎寄存器、命令、32 位 GPU 页表和 IB 上限 |
 | `camp-rvosgpgpu/hw/gpgpu/` | QEMU PCI 设备、GPUVM、command ring、SIMT、Host Fast、fault 与 Trace |
 | `quard-star/os/src/gpgpu_runtime.c` | RVOS KMD 的设备初始化、提交、fence、IRQ 与 reset 路径 |
 | `quard-star/os/src/gpgpu_umd.c` | UAPI 对象、BO/GPUVA、Stream/Event/Graph 与 Managed 管理 |
@@ -167,7 +167,7 @@ tgpuContextDestroy(context);
 
 Stream 工作按命令类型进入独立的 Compute 和 Copy ring；两者有独立 fence 身份与完成时间线，显式 Event/Stream 依赖会在前序完成后才发布后继。当前仍没有跨 context 抢占或时间片保证。性能计数与 Trace 用于分析当前软件模型；仓库不承诺固定 tokens/s、加速倍数或稳定吞吐，README 也不记录缺少复现实验上下文的性能数字。
 
-设备复制范围是 H2D、D2H 和 2D，H2H 由 CPU 同步执行。D2D、P2P、NCCL、RDMA、跨设备 Managed 和六设备联合推理均不在当前能力范围内。多设备隔离、共享中断分发和定向 reset 是回归场景，不应描述为 vGPU、SR-IOV 或生产级多租户虚拟化。
+设备复制支持 H2D、D2H、2D 与同 Context 的卡内 D2D，H2H 由 CPU 同步执行。跨卡首版只提供有界 pinned host-staged transport；调用者必须在 `tgpuTransportCompletion` 成功后提交目标消费任务，它不会自动建立跨设备 Event。P2P、NCCL、RDMA、跨设备 Managed 和六设备联合推理仍未实现；多设备隔离不应描述为 vGPU、SR-IOV 或生产级多租户虚拟化。
 
 ## 官方参考
 

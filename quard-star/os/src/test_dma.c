@@ -52,5 +52,23 @@ void test_gpu_dma(void)
     }
     dma_free_pages(&destination);
     dma_free_pages(&source);
+    {
+        DmaBuffer control;
+        u64 physical;
+
+        if (dma_alloc_pages(5, &control) != 0) {
+            panic("GPU DMA control allocation failed");
+        }
+        physical = control.phys_addr;
+        *(u64 *)control.cpu_addr = ~(u64)0;
+        dma_free_pages(&control);
+        if (dma_alloc_pages(5, &control) != 0 ||
+            control.phys_addr != physical ||
+            *(u64 *)control.cpu_addr != 0) {
+            panic("GPU DMA control recycle failed");
+        }
+        dma_free_pages(&control);
+        printk("GPU DMA RECYCLE PASS order=5 zeroed=1\n");
+    }
     gpu_dump_stats(gpu_device_get(0));
 }

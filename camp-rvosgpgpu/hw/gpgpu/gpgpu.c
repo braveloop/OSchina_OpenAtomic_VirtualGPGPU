@@ -88,6 +88,19 @@ static int gpgpu_copy_step(GPGPUState *s, GPGPUCopyContinuation *copy)
         (uint64_t)copy->row * vram_pitch + copy->row_offset;
     MemTxResult tx_result;
 
+    if (command->opcode == GPGPU_CMD_D2D) {
+        uint64_t source = command->kernel_addr + copy->row_offset;
+        uint64_t target = command->kernel_args + copy->row_offset;
+
+        if (copy->reset_generation != s->reset_generation || !bytes ||
+            !gpgpu_vm_copy_chunk(s, command->flags & GPGPU_CMD_CONTEXT_MASK,
+                                 source, target, bytes)) {
+            return -1;
+        }
+        copy->row_offset += bytes;
+        return copy->row_offset == width ? 1 : 0;
+    }
+
     if (copy->reset_generation != s->reset_generation || !bytes ||
         copy->row >= height || guest + bytes < guest ||
         vram > s->vram_size || bytes > s->vram_size - vram) {
@@ -149,7 +162,8 @@ static void gpgpu_copy_ring_tick(void *opaque)
         gpgpu_command_from_le(&command);
         if (!gpgpu_command_valid(&command, false) ||
             (command.opcode != GPGPU_CMD_DMA &&
-             command.opcode != GPGPU_CMD_DMA_2D) ||
+             command.opcode != GPGPU_CMD_DMA_2D &&
+             command.opcode != GPGPU_CMD_D2D) ||
             command.seqno <= ring->last_seq) {
             ring->fault_seq = command.seqno;
             ring->head++;
@@ -299,7 +313,8 @@ static bool gpgpu_command_valid(const GPGPUCommand *command, bool embedded)
     bool is_event;
 
     is_dma = command->opcode == GPGPU_CMD_DMA ||
-             command->opcode == GPGPU_CMD_DMA_2D;
+             command->opcode == GPGPU_CMD_DMA_2D ||
+             command->opcode == GPGPU_CMD_D2D;
     is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
     if (command->version != GPGPU_CMD_VERSION ||
         (command->opcode != GPGPU_CMD_DISPATCH && !is_dma && !is_event) ||
@@ -317,6 +332,21 @@ static bool gpgpu_command_valid(const GPGPUCommand *command, bool embedded)
           command->grid_dim[0] > command->block_dim[0] ||
           (uint64_t)command->grid_dim[0] * command->grid_dim[1] >
               GPGPU_DMA_MAX_BYTES)) ||
+        (command->opcode == GPGPU_CMD_D2D &&
+         (!command->grid_dim[0] ||
+          command->grid_dim[0] > GPGPU_DMA_MAX_BYTES ||
+          command->kernel_addr > UINT32_MAX ||
+          command->kernel_args > UINT32_MAX ||
+          command->grid_dim[1] || command->grid_dim[2] ||
+          command->block_dim[0] || command->block_dim[1] ||
+          command->block_dim[2] || command->shared_mem_size ||
+          (command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
+          command->kernel_addr + command->grid_dim[0] > (1ULL << 32) ||
+          command->kernel_args + command->grid_dim[0] > (1ULL << 32) ||
+          (command->kernel_addr <
+               command->kernel_args + command->grid_dim[0] &&
+           command->kernel_args <
+               command->kernel_addr + command->grid_dim[0]))) ||
         (is_event &&
          (!command->kernel_addr || (command->kernel_addr & 7) ||
           command->kernel_args || command->grid_dim[0] ||
@@ -351,7 +381,8 @@ static int gpgpu_execute_command(GPGPUState *s,
                                  bool *used_dma, bool started)
 {
     bool is_dma = command->opcode == GPGPU_CMD_DMA ||
-                  command->opcode == GPGPU_CMD_DMA_2D;
+                  command->opcode == GPGPU_CMD_DMA_2D ||
+                  command->opcode == GPGPU_CMD_D2D;
     bool is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
 
     if (used_dma && is_dma) {
@@ -388,6 +419,20 @@ static int gpgpu_execute_command(GPGPUState *s,
         s->perf.commands++;
         return result;
     }
+    if (command->opcode == GPGPU_CMD_D2D) {
+        GPGPUCopyContinuation copy = {
+            .active = true,
+            .reset_generation = s->reset_generation,
+            .command = *command,
+        };
+        int result;
+
+        do {
+            result = gpgpu_copy_step(s, &copy);
+        } while (result == 0);
+        s->perf.commands++;
+        return result > 0 ? 0 : -1;
+    }
     s->perf.commands++;
     return gpgpu_event_record_timestamp(s, command->kernel_addr) ? 0 : -1;
 }
@@ -400,6 +445,7 @@ static uint32_t gpgpu_command_fault_bits(const GPGPUCommand *command,
     }
     return used_dma || command->opcode == GPGPU_CMD_DMA ||
            command->opcode == GPGPU_CMD_DMA_2D ||
+           command->opcode == GPGPU_CMD_D2D ||
            command->opcode == GPGPU_CMD_EVENT_RECORD
          ? GPGPU_ERR_DMA_FAULT : GPGPU_ERR_KERNEL_FAULT;
 }

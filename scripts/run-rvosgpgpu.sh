@@ -91,6 +91,8 @@ done
 printf 'QWEN_MARKER=%s\n' "$marker"
 test "$marker" = "$PASS_MARKER"
 ! grep -aq 'panic:' "$SERIAL"
+! grep -aq 'Stack overflow' "$SERIAL"
+serial_text | grep -Eq '^GPU DMA RECYCLE PASS order=5 zeroed=1$'
 if [ "$TRACE_INTERRUPTS" = 1 ]; then
     ! grep -Eq 'desc=[a-z_]*(page|access)_fault' "$TRACE"
 fi
@@ -156,7 +158,7 @@ until serial_text |
 done
 umd_deadline=$((SECONDS + 15))
 until serial_text |
-    grep -Eq '^GPU UMD PASS abi=13 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
+    grep -Eq '^GPU UMD PASS abi=14 vram=0*100000000 stream=[0-9a-f]+ event_query=(0|1) elements=32 value=32$'; do
     if grep -aq '^GPU UMD FAIL' "$SERIAL"; then
         echo 'ERROR: RVOS UMD end-to-end test failed' >&2
         exit 1
@@ -167,6 +169,10 @@ until serial_text |
     fi
     sleep 1
 done
+if [ "$DEVICE_COUNT" -gt 1 ]; then
+    serial_text |
+        grep -Eq "^TGPU HOST STAGED PASS pairs=$((DEVICE_COUNT * (DEVICE_COUNT - 1))) transport=pinned-d2h-h2d bytes=4 boundary=65537-allpairs invalid=allpairs readonly=allpairs unmap=allpairs free=allpairs cancel=verified pool=busy reset=both-stale-allpairs fault=aborted$"
+fi
 cuda_facade_deadline=$((SECONDS + 60))
 until serial_text |
     grep -Eq '^TGPU CONTEXT PASS cold=0 regular=stack-set-push-pop runtime=adopts-driver-current-revives-primary primary=same-handle-no-push-release-no-pop-reset epoch=[1-9][0-9]*$'; do
@@ -193,7 +199,7 @@ until serial_text |
     sleep 1
 done
 until serial_text |
-    grep -Eq '^TGPU HOST FAST WORKLOAD PASS inner=1024 columns=2048 copy_bytes=8388608 values=verified$'; do
+    grep -Eq '^TGPU HOST FAST WORKLOAD PASS rows=32 inner=1024 columns=2048 copy_bytes=8388608 values=verified$'; do
     if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu Host Fast/Copy workload failed' >&2
         exit 1
@@ -205,7 +211,7 @@ until serial_text |
     sleep 1
 done
 until serial_text |
-    grep -Eq '^TGPU CUDA FACADE PASS uapi=16 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
+    grep -Eq '^TGPU CUDA FACADE PASS uapi=17 streams=1 vm_fence=[0-9a-f]+ generation=[1-9][0-9]* async_bytes=280 async_query=(0|1) 2d=13x4 grid=1x1x1 block=32x1x1 event_ms_bits=[1-9a-f][0-9a-f]* graph=6x2 value=32 managed_faults=2/3 migrations=2/2$'; do
     if grep -aq '^TGPU CUDA FACADE FAIL' "$SERIAL"; then
         echo 'ERROR: tgpu CUDA-style facade test failed' >&2
         exit 1

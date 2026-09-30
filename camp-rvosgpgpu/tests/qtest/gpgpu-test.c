@@ -1785,6 +1785,30 @@ static void gpgpu_test_fast_fusion(void *obj, void *data,
     g_free(gemv_b);
     g_free(gemv_bias);
 
+    /* Reset retains the per-card Fast execution view but invalidates its
+     * previous VM/cache generation.  A new valid dispatch must still run. */
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+    qtest_vm_bootstrap_bars(pdev, bar0, bar2);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_PERF_CTRL, GPGPU_PERF_RESET);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    fast_test_write(pdev, bar2, input_offset, input, sizeof(input));
+    fast_test_write(pdev, bar2, qw_offset, qw, sizeof(qw));
+    fast_test_write(pdev, bar2, qb_offset, qb, sizeof(qb));
+    fast_test_write(pdev, bar2, kw_offset, kw, sizeof(kw));
+    fast_test_write(pdev, bar2, kb_offset, kb, sizeof(kb));
+    fast_test_write(pdev, bar2, vw_offset, vw, sizeof(vw));
+    fast_test_write(pdev, bar2, vb_offset, vb, sizeof(vb));
+    fast_test_write(pdev, bar2, args_offset, &qkv, sizeof(qkv));
+    fast_test_dispatch(pdev, bar0, args_offset, GPGPU_FAST_QKV_PROJ, 1);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2, qo_offset)),
+                      ==, 7.5f);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2, ko_offset)),
+                      ==, 18.0f);
+    g_assert_cmpfloat(test_bits_f32(qpci_io_readl(pdev, bar2, vo_offset)),
+                      ==, 25.0f);
+    g_assert_cmpuint(perf_read(pdev, bar0, GPGPU_REG_PERF_FAST_LO), ==, 1);
+    g_assert_cmphex(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS), ==, 0);
+
     qpci_iounmap(pdev, bar0);
     qpci_iounmap(pdev, bar2);
 }

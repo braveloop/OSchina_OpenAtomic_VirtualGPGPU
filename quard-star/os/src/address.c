@@ -1,5 +1,6 @@
 #include <rvos/os.h>
 #include <rvos/gpgpu.h>
+#include <rvos/spinlock.h>
 
 PhysAddr phys_addr_from_size_t(uint64_t v) {
     PhysAddr addr;
@@ -101,17 +102,21 @@ PageTableEntry* get_pte_array(PhysPageNum ppn)
 
 
 /* 内存分配器 */
+#define FRAME_RECYCLE_PAGES ((PHYSTOP - KERNBASE) / PAGE_SIZE)
 typedef struct 
 {
     uint64_t current;   //空闲内存的起始物理页号
     uint64_t  end;      //空闲内存的结束物理页号
     Stack recycled;     // 
+    u64 recycled_bits[(FRAME_RECYCLE_PAGES + 63U) / 64U];
 }StackFrameAllocator;
+static RvosSpinLock frame_allocator_lock = RVOS_SPINLOCK_INITIALIZER;
 
 void StackFrameAllocator_new(StackFrameAllocator* allocator) {
     allocator->current = 0;
     allocator->end = 0;
     initStack(&allocator->recycled);
+    memset(allocator->recycled_bits, 0, sizeof(allocator->recycled_bits));
 }
 
 void StackFrameAllocator_init(StackFrameAllocator *allocator, PhysPageNum l, PhysPageNum r) {
@@ -121,14 +126,22 @@ void StackFrameAllocator_init(StackFrameAllocator *allocator, PhysPageNum l, Phy
 
 PhysPageNum StackFrameAllocator_alloc(StackFrameAllocator *allocator) {
     PhysPageNum ppn;
+    reg_t flags = spin_lock_irqsave(&frame_allocator_lock);
     if (allocator->recycled.top >= 0) {
         ppn.value = pop(&(allocator->recycled));
+        u64 index = ppn.value - (KERNBASE >> PAGE_SIZE_BITS);
+
+        allocator->recycled_bits[index / 64U] &= ~(1ULL << (index % 64U));
     } else {
         if (allocator->current == allocator->end) {
             ppn.value = 0; // Return 0 as None
         } else {
             ppn.value = allocator->current++;
         }
+    }
+    spin_unlock_irqrestore(&frame_allocator_lock, flags);
+    if (!ppn.value) {
+        return ppn;
     }
     /* 清空此页内存 ： 注意不能覆盖内核代码区，分配的内存只能是未使用部分*/
     PhysAddr addr = phys_addr_from_phys_page_num(ppn);
@@ -138,29 +151,35 @@ PhysPageNum StackFrameAllocator_alloc(StackFrameAllocator *allocator) {
 
 void StackFrameAllocator_dealloc(StackFrameAllocator *allocator, PhysPageNum ppn) {
     uint64_t ppnValue = ppn.value;
+    reg_t flags = spin_lock_irqsave(&frame_allocator_lock);
+    u64 index;
+    u64 mask;
     // 检查回收的页面之前一定被分配出去过
-    if (ppnValue >= allocator->current) {
+    if (ppnValue < (KERNBASE >> PAGE_SIZE_BITS) ||
+        ppnValue >= allocator->current) {
+        spin_unlock_irqrestore(&frame_allocator_lock, flags);
         printk("Frame ppn=%lx has not been allocated!\n", ppnValue);
         return;
     }
-    // 检查未在回收列表中
-    if(allocator->recycled.top>=0)
-    {
-        for (size_t i = 0; i <= allocator->recycled.top; i++)
-        {
-            if(ppnValue ==allocator->recycled.data[i] )
-            return;
-        }
+    index = ppnValue - (KERNBASE >> PAGE_SIZE_BITS);
+    mask = 1ULL << (index % 64U);
+    if (allocator->recycled_bits[index / 64U] & mask) {
+        spin_unlock_irqrestore(&frame_allocator_lock, flags);
+        return;
     }
     // 回收物理内存页号
+    allocator->recycled_bits[index / 64U] |= mask;
     push(&(allocator->recycled), ppnValue);
+    spin_unlock_irqrestore(&frame_allocator_lock, flags);
 }
 
 
 
 
 
+#define DMA_REUSE_MAX_ORDER 5U
 StackFrameAllocator FrameAllocatorImpl;
+static u64 dma_free_head[DMA_REUSE_MAX_ORDER + 1U];
 extern char kernelend[];
 void frame_alloctor_init()
 {
@@ -175,18 +194,27 @@ int dma_alloc_pages(u32 order, DmaBuffer *buffer)
 {
     u64 pages;
     u64 first;
+    reg_t flags;
 
     if (!buffer || order > 12) {
         return -1;
     }
     pages = 1ULL << order;
-    first = (FrameAllocatorImpl.current + pages - 1) & ~(pages - 1);
-    if (first > FrameAllocatorImpl.end ||
-        pages > FrameAllocatorImpl.end - first) {
-        return -1;
+    flags = spin_lock_irqsave(&frame_allocator_lock);
+    if (order <= DMA_REUSE_MAX_ORDER && dma_free_head[order]) {
+        buffer->phys_addr = dma_free_head[order];
+        dma_free_head[order] = *(u64 *)buffer->phys_addr;
+    } else {
+        first = (FrameAllocatorImpl.current + pages - 1) & ~(pages - 1);
+        if (first > FrameAllocatorImpl.end ||
+            pages > FrameAllocatorImpl.end - first) {
+            spin_unlock_irqrestore(&frame_allocator_lock, flags);
+            return -1;
+        }
+        FrameAllocatorImpl.current = first + pages;
+        buffer->phys_addr = first << PAGE_SIZE_BITS;
     }
-    FrameAllocatorImpl.current = first + pages;
-    buffer->phys_addr = first << PAGE_SIZE_BITS;
+    spin_unlock_irqrestore(&frame_allocator_lock, flags);
     buffer->cpu_addr = (void *)buffer->phys_addr;
     buffer->size = pages << PAGE_SIZE_BITS;
     buffer->order = order;
@@ -199,12 +227,22 @@ void dma_free_pages(DmaBuffer *buffer)
     if (!buffer || !buffer->cpu_addr || buffer->order > 12) {
         return;
     }
-    u64 first = buffer->phys_addr >> PAGE_SIZE_BITS;
-    u64 pages = 1ULL << buffer->order;
+    if (buffer->order <= DMA_REUSE_MAX_ORDER) {
+        /* A recycled 4 KiB page cannot satisfy a later contiguous DMA
+         * request. Keep small blocks intact for Context reinitialization. */
+        reg_t flags = spin_lock_irqsave(&frame_allocator_lock);
 
-    for (u64 page = 0; page < pages; page++) {
-        StackFrameAllocator_dealloc(&FrameAllocatorImpl,
-                                    (PhysPageNum){ .value = first + page });
+        *(u64 *)buffer->cpu_addr = dma_free_head[buffer->order];
+        dma_free_head[buffer->order] = buffer->phys_addr;
+        spin_unlock_irqrestore(&frame_allocator_lock, flags);
+    } else {
+        u64 first = buffer->phys_addr >> PAGE_SIZE_BITS;
+        u64 pages = 1ULL << buffer->order;
+
+        for (u64 page = 0; page < pages; page++) {
+            StackFrameAllocator_dealloc(&FrameAllocatorImpl,
+                                        (PhysPageNum){ .value = first + page });
+        }
     }
     buffer->cpu_addr = NULL;
     buffer->phys_addr = 0;

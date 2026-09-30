@@ -116,7 +116,8 @@ static void mmio_write_pair(GpuDevice *gpu, u64 low_register, u64 value)
 static u16 gpu_trace_work_kind(const GPGPUCommand *command)
 {
     if (command->opcode == GPGPU_CMD_DMA ||
-        command->opcode == GPGPU_CMD_DMA_2D) {
+        command->opcode == GPGPU_CMD_DMA_2D ||
+        command->opcode == GPGPU_CMD_D2D) {
         return GPGPU_TRACE_WORK_COPY;
     }
     if (command->opcode == GPGPU_CMD_EVENT_RECORD) {
@@ -900,7 +901,8 @@ static int validate_command(const GPGPUCommand *command)
                 GPGPU_VM_MAX_CONTEXTS) ? -1 : 0;
     }
     is_dma = command->opcode == GPGPU_CMD_DMA ||
-             command->opcode == GPGPU_CMD_DMA_2D;
+             command->opcode == GPGPU_CMD_DMA_2D ||
+             command->opcode == GPGPU_CMD_D2D;
     is_event = command->opcode == GPGPU_CMD_EVENT_RECORD;
     if (command->version != GPGPU_CMD_VERSION ||
         (command->opcode != GPGPU_CMD_DISPATCH && !is_dma && !is_event) ||
@@ -918,6 +920,25 @@ static int validate_command(const GPGPUCommand *command)
                (command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) ? -1 : 0;
     }
     if (is_dma) {
+        if (command->opcode == GPGPU_CMD_D2D) {
+            return !command->grid_dim[0] ||
+                   command->grid_dim[0] > GPGPU_DMA_MAX_BYTES ||
+                   command->kernel_addr > 0xffffffffULL ||
+                   command->kernel_args > 0xffffffffULL ||
+                   command->grid_dim[1] || command->grid_dim[2] ||
+                   command->block_dim[0] || command->block_dim[1] ||
+                   command->block_dim[2] || command->shared_mem_size ||
+                   command->kernel_addr + command->grid_dim[0] >
+                       (1ULL << 32) ||
+                   command->kernel_args + command->grid_dim[0] >
+                       (1ULL << 32) ||
+                   (command->kernel_addr <
+                        command->kernel_args + command->grid_dim[0] &&
+                    command->kernel_args <
+                        command->kernel_addr + command->grid_dim[0]) ||
+                   (command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM)
+                 ? -1 : 0;
+        }
         if (command->opcode == GPGPU_CMD_DMA) {
             return !command->grid_dim[0] ||
                    command->grid_dim[0] > GPGPU_DMA_MAX_BYTES ? -1 : 0;
@@ -973,10 +994,12 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
     }
 
     copy_engine = commands[0].opcode == GPGPU_CMD_DMA ||
-                  commands[0].opcode == GPGPU_CMD_DMA_2D;
+                  commands[0].opcode == GPGPU_CMD_DMA_2D ||
+                  commands[0].opcode == GPGPU_CMD_D2D;
     for (u32 index = 1; index < count; index++) {
         bool current_copy = commands[index].opcode == GPGPU_CMD_DMA ||
-                            commands[index].opcode == GPGPU_CMD_DMA_2D;
+                            commands[index].opcode == GPGPU_CMD_DMA_2D ||
+                            commands[index].opcode == GPGPU_CMD_D2D;
         if (current_copy != copy_engine) {
             return -1;
         }

@@ -216,7 +216,7 @@ bool task_block_current(void)
 void task_exit_current(void)
 {
     int exited;
-    int next = -1;
+    int next;
 
     if (!_started || _top <= 0 || tasks[_current].task_state != Running) {
         panic("invalid task exit");
@@ -224,29 +224,33 @@ void task_exit_current(void)
     exited = _current;
     gpu_umd_task_exit(&tasks[exited]);
     tasks[exited].task_state = Exited;
-    for (int offset = 1; offset < _top; offset++) {
-        int candidate = (exited + offset) % _top;
-
-        if (tasks[candidate].task_state == Ready) {
-            next = candidate;
-            break;
-        }
-    }
-    if (next < 0) {
-        /* The final task has completed.  Keep interrupts enabled so the
-         * platform remains debuggable, but never re-enter the run queue. */
-        for (;;) {
-            asm volatile("wfi" ::: "memory");
-        }
-    }
-
-    tasks[next].task_state = Running;
-    _current = next;
-    _switches++;
-    __switch(&tasks[exited].task_context, &tasks[next].task_context);
-    panic("exited task resumed");
     for (;;) {
+        next = -1;
+        for (int offset = 1; offset < _top; offset++) {
+            int candidate = (exited + offset) % _top;
+
+            if (tasks[candidate].task_state == Ready) {
+                next = candidate;
+                break;
+            }
+        }
+        if (next >= 0) {
+            tasks[next].task_state = Running;
+            _current = next;
+            _switches++;
+            __switch(&tasks[exited].task_context,
+                     &tasks[next].task_context);
+            panic("exited task resumed");
+        }
+        /* A GPU waiter may still be Blocked when the last Ready task exits.
+         * An ecall leaves SIE clear, so the old unconditional WFI could
+         * neither service its completion IRQ nor schedule it after wakeup. */
+        reg_t old_sstatus = r_sstatus();
+
+        set_next_trigger();
+        w_sstatus(old_sstatus | SSTATUS_SIE);
         asm volatile("wfi" ::: "memory");
+        w_sstatus(old_sstatus);
     }
 }
 

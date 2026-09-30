@@ -9,7 +9,7 @@
  * Handles are opaque and scoped to the calling task's context.  User mode
  * never receives a BAR address and cannot submit a raw command descriptor.
  */
-#define TGPU_UAPI_VERSION          16U
+#define TGPU_UAPI_VERSION          17U
 #define TGPU_CONTEXT_STACK_DEPTH   16U
 #define TGPU_TIMEOUT_DEFAULT       100000000ULL
 #define TGPU_STREAM_DEFAULT        0U
@@ -98,6 +98,9 @@ typedef enum {
     TGPU_OP_PRIMARY_CONTEXT_RESET,
     TGPU_OP_PRIMARY_CONTEXT_GET_STATE,
     TGPU_OP_TRACE_BEGIN,
+    TGPU_OP_MEMCPY_D2D_ASYNC,
+    TGPU_OP_TRANSPORT_ENDPOINT,
+    TGPU_OP_TRANSPORT_WINDOW,
     TGPU_OP_COUNT,
 } TgpuOperation;
 
@@ -121,6 +124,8 @@ typedef enum {
 #define TGPU_CAP_TRACE_MARKER      (1U << 17)
 #define TGPU_CAP_CONTEXT_CURRENT   (1U << 18)
 #define TGPU_CAP_PRIMARY_CONTEXT   (1U << 19)
+#define TGPU_CAP_D2D_COPY          (1U << 20)
+#define TGPU_CAP_HOST_STAGED       (1U << 21)
 #define TGPU_CONTEXT_KIND_REGULAR  1U
 #define TGPU_CONTEXT_KIND_PRIMARY  2U
 #define TGPU_MANAGED_VA_START      0xc0000000ULL
@@ -169,6 +174,7 @@ typedef enum {
 typedef enum {
     TGPU_MEMCPY_HOST_TO_DEVICE = 1,
     TGPU_MEMCPY_DEVICE_TO_HOST = 2,
+    TGPU_MEMCPY_DEVICE_TO_DEVICE = 3,
 } TgpuMemcpyKind;
 
 typedef enum {
@@ -339,6 +345,40 @@ typedef struct {
     u64 size;
     u64 fence_seqno;
 } TgpuMemcpyAsyncRequest;
+
+/* Both VAs are interpreted in context; the handles pin their BOs until the
+ * Copy Engine fence retires.  Cross-device copies use transport instead. */
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuMemory source_memory;
+    TgpuMemory target_memory;
+    TgpuStream stream;
+    u32 reserved;
+    u64 source_va;
+    u64 target_va;
+    u64 size;
+    u64 fence_seqno;
+} TgpuMemcpyD2DAsyncRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    u32 device;
+    u32 reset_generation;
+    u32 resource_epoch;
+    u32 resources_active;
+} TgpuTransportEndpointRequest;
+
+typedef struct {
+    u32 version;
+    TgpuContext context;
+    TgpuMemory memory;
+    u32 permissions;
+    u64 gpu_va;
+    u64 size;
+    u64 memory_offset;
+} TgpuTransportWindowRequest;
 
 /* One stream ticket describes the complete rectangle.  The device side is
  * selected by memory+memory_offset; user_ptr always names the host side. */
@@ -596,6 +636,12 @@ _Static_assert(sizeof(TgpuMemcpyRequest) == 40,
                "TgpuMemcpyRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpyAsyncRequest) == 56,
                "TgpuMemcpyAsyncRequest UAPI size changed");
+_Static_assert(sizeof(TgpuMemcpyD2DAsyncRequest) == 56,
+               "TgpuMemcpyD2DAsyncRequest UAPI size changed");
+_Static_assert(sizeof(TgpuTransportEndpointRequest) == 24,
+               "TgpuTransportEndpointRequest UAPI size changed");
+_Static_assert(sizeof(TgpuTransportWindowRequest) == 40,
+               "TgpuTransportWindowRequest UAPI size changed");
 _Static_assert(sizeof(TgpuMemcpy2DAsyncRequest) == 80,
                "TgpuMemcpy2DAsyncRequest UAPI size changed");
 _Static_assert(sizeof(TgpuHostMemoryRequest) == 32,

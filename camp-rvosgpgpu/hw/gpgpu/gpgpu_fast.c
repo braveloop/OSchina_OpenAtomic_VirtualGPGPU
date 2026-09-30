@@ -75,12 +75,6 @@ static gpointer fast_async_worker(gpointer opaque)
         async->done = true;
         g_cond_broadcast(&async->idle_cond);
         qemu_bh_schedule(async->device->ring_bh);
-        if (async->device->copy_continuation.active ||
-            ((async->device->copy_ring.ctrl & GPGPU_RING_ENABLE) &&
-             async->device->copy_ring.head !=
-                 async->device->copy_ring.tail)) {
-            qemu_bh_schedule(async->device->copy_ring_bh);
-        }
     }
     g_mutex_unlock(&async->lock);
     return NULL;
@@ -105,12 +99,24 @@ bool gpgpu_fast_init(GPGPUState *s)
     g_cond_init(&s->fast_async.work_cond);
     g_cond_init(&s->fast_async.idle_cond);
     s->fast_async.device = s;
+    s->fast_async.shadow = g_try_malloc0(sizeof(*s));
+    if (!s->fast_async.shadow) {
+        g_cond_clear(&s->fast_async.idle_cond);
+        g_cond_clear(&s->fast_async.work_cond);
+        g_mutex_clear(&s->fast_async.lock);
+        g_thread_pool_free(s->fast_pool, FALSE, TRUE);
+        s->fast_pool = NULL;
+        error_report("gpgpu: cannot allocate Fast execution view");
+        return false;
+    }
     s->fast_async.initialized = true;
     s->fast_async.thread = g_thread_new("gpgpu-fast-command",
                                         fast_async_worker,
                                         &s->fast_async);
     if (!s->fast_async.thread) {
         s->fast_async.initialized = false;
+        g_free(s->fast_async.shadow);
+        s->fast_async.shadow = NULL;
         g_cond_clear(&s->fast_async.idle_cond);
         g_cond_clear(&s->fast_async.work_cond);
         g_mutex_clear(&s->fast_async.lock);
@@ -125,7 +131,6 @@ bool gpgpu_fast_init(GPGPUState *s)
 void gpgpu_fast_async_reset(GPGPUState *s)
 {
     GPGPUFastAsync *async = &s->fast_async;
-    GPGPUState *shadow;
 
     if (!async->initialized) {
         return;
@@ -134,13 +139,10 @@ void gpgpu_fast_async_reset(GPGPUState *s)
     while (async->pending || async->running) {
         g_cond_wait(&async->idle_cond, &async->lock);
     }
-    shadow = async->shadow;
-    async->shadow = NULL;
     async->done = false;
     async->result = 0;
     async->range_count = 0;
     g_mutex_unlock(&async->lock);
-    g_free(shadow);
 }
 
 void gpgpu_fast_cleanup(GPGPUState *s)
@@ -159,6 +161,11 @@ void gpgpu_fast_cleanup(GPGPUState *s)
         g_cond_clear(&async->idle_cond);
         g_cond_clear(&async->work_cond);
         g_mutex_clear(&async->lock);
+    }
+    if (async->shadow) {
+        qemu_vfree(async->shadow->fast_scratch);
+        g_free(async->shadow);
+        async->shadow = NULL;
     }
     if (s->fast_pool) {
         g_thread_pool_free(s->fast_pool, FALSE, TRUE);
@@ -2246,7 +2253,7 @@ static bool fast_prepare_kernel(GPGPUState *s)
                          GPGPU_VM_ACCESS_READ) &&
             fast_map(s, lm->token_output, sizeof(uint32_t),
                      GPGPU_VM_ACCESS_WRITE) &&
-            fast_scratch_reserve(s, lm->columns);
+            fast_scratch_reserve(s->fast_async.shadow, lm->columns);
         break;
     }
     case GPGPU_FAST_MLP_DOWN_RESIDUAL: {
@@ -2269,7 +2276,8 @@ static bool fast_prepare_kernel(GPGPUState *s)
                          GPGPU_VM_ACCESS_READ) &&
             fast_f32_map(s, mlp->output, mlp->output_size,
                          GPGPU_VM_ACCESS_WRITE) &&
-            fast_scratch_reserve(s, 3ULL * mlp->intermediate_size);
+            fast_scratch_reserve(s->fast_async.shadow,
+                                 3ULL * mlp->intermediate_size);
         break;
     }
     default:
@@ -2295,30 +2303,57 @@ int gpgpu_fast_start_kernel(GPGPUState *s)
 {
     GPGPUFastAsync *async = &s->fast_async;
     GPGPUState *shadow;
+    uint32_t context_id;
+    uint32_t mapping_count = 0;
 
+    g_mutex_lock(&async->lock);
+    if (async->pending || async->running || async->done) {
+        g_mutex_unlock(&async->lock);
+        return GPGPU_EXEC_FAILED;
+    }
+    g_mutex_unlock(&async->lock);
     if (!fast_prepare_kernel(s)) {
         int result = gpgpu_fast_exec_kernel(s);
         return result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
     }
-    shadow = g_try_malloc(sizeof(*shadow));
-    if (!shadow) {
+    g_mutex_lock(&async->lock);
+    if (async->pending || async->running || async->done) {
+        g_mutex_unlock(&async->lock);
         async->range_count = 0;
         return GPGPU_EXEC_FAILED;
     }
-    memcpy(shadow, s, sizeof(*shadow));
-    memset(&shadow->perf, 0, sizeof(shadow->perf));
+    shadow = async->shadow;
+    context_id = s->kernel.context_id;
+    /* The worker may only hit mappings validated by prepare.  Its cache is
+     * private, so VM invalidation on the device thread cannot race it. */
+    for (uint32_t index = 0; index < shadow->fast_mapping_entries; index++) {
+        shadow->fast_mappings[index].valid = false;
+    }
+    for (uint32_t index = 0; index < GPGPU_FAST_MAPPING_ENTRIES; index++) {
+        const GPGPUFastMapping *mapping = &s->fast_mappings[index];
+
+        if (mapping->valid && mapping->context_id == context_id &&
+            mapping->vm_generation ==
+                s->vm_contexts[context_id].generation &&
+            mapping->reset_generation == s->reset_generation) {
+            shadow->fast_mappings[mapping_count++] = *mapping;
+        }
+    }
+    shadow->fast_mapping_entries = mapping_count;
+    shadow->fast_mapping_clock = s->fast_mapping_clock;
+    shadow->kernel = s->kernel;
+    shadow->vm_contexts[context_id] = s->vm_contexts[context_id];
+    shadow->vram_ptr = s->vram_ptr;
+    shadow->vram_size = s->vram_size;
+    shadow->reset_generation = s->reset_generation;
+    shadow->fast_pool = s->fast_pool;
+    shadow->fast_threads = s->fast_threads;
+    shadow->fast_active_op = GPGPU_FAST_OP_NONE;
     shadow->fast_prepare_active = false;
     shadow->fast_worker_only = true;
     shadow->fast_pending_vm_check_ns = 0;
-
-    g_mutex_lock(&async->lock);
-    if (async->pending || async->running || async->done || async->shadow) {
-        g_mutex_unlock(&async->lock);
-        g_free(shadow);
-        async->range_count = 0;
-        return GPGPU_EXEC_FAILED;
-    }
-    async->shadow = shadow;
+    shadow->error_status = 0;
+    memset(&shadow->perf, 0, sizeof(shadow->perf));
     async->reset_generation = s->reset_generation;
     async->pending = true;
     g_cond_signal(&async->work_cond);
@@ -2337,13 +2372,12 @@ int gpgpu_fast_poll_kernel(GPGPUState *s)
         g_mutex_unlock(&async->lock);
         return GPGPU_EXEC_RUNNING;
     }
-    if (!async->done || !async->shadow) {
+    if (!async->done) {
         g_mutex_unlock(&async->lock);
         return GPGPU_EXEC_FAILED;
     }
     shadow = async->shadow;
     result = async->result;
-    async->shadow = NULL;
     async->done = false;
     async->range_count = 0;
     g_mutex_unlock(&async->lock);
@@ -2367,7 +2401,11 @@ int gpgpu_fast_poll_kernel(GPGPUState *s)
     s->perf.mlp_fused += shadow->perf.mlp_fused;
     s->perf.vram_bytes_saved += shadow->perf.vram_bytes_saved;
     s->error_status |= shadow->error_status;
-    g_free(shadow);
+    if (s->copy_continuation.active ||
+        ((s->copy_ring.ctrl & GPGPU_RING_ENABLE) &&
+         s->copy_ring.head != s->copy_ring.tail)) {
+        qemu_bh_schedule(s->copy_ring_bh);
+    }
     return result > 0 ? GPGPU_EXEC_DONE : GPGPU_EXEC_FAILED;
 }
 

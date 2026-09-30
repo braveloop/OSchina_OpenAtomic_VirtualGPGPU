@@ -7,7 +7,7 @@
 #ifndef SHARED_GPGPU_ABI_H
 #define SHARED_GPGPU_ABI_H
 
-#define GPGPU_ABI_VERSION           13U
+#define GPGPU_ABI_VERSION           14U
 
 #define GPGPU_VENDOR_ID             0x1234
 #define GPGPU_DEVICE_ID             0x1337
@@ -279,6 +279,7 @@
 #define GPGPU_CMD_DMA_2D            3U
 #define GPGPU_CMD_EVENT_RECORD      4U
 #define GPGPU_CMD_INDIRECT          5U
+#define GPGPU_CMD_D2D               6U
 #define GPGPU_IB_MAX_COMMANDS       64U
 #define GPGPU_CMD_SIZE              64U
 #define GPGPU_CMD_FLAG_VM           (1U << 31)
@@ -390,6 +391,10 @@ typedef struct GPGPUCommand {
  * the physical VRAM offset, grid_dim[0] is the byte count, and
  * DMA_FROM_VRAM selects D2H instead of H2D.  Only the KMD can manufacture
  * this descriptor, so user mode never supplies a guest physical address. */
+
+/* D2D stays on the Copy Engine: kernel_addr/source and kernel_args/target
+ * are GPU virtual addresses in the context selected by flags, and
+ * grid_dim[0] is the byte count.  The device checks both page permissions. */
 
 /* GPGPU_CMD_EVENT_RECORD is an in-order marker.  kernel_addr is a KMD-owned,
  * 8-byte-aligned guest-physical destination for the device virtual-clock

@@ -53,6 +53,65 @@ int tgpuMemcpy(TgpuContext context, TgpuMemory memory,
 int tgpuMemcpyAsync(TgpuContext context, TgpuMemory memory,
                     size_t memory_offset, void *host, size_t size,
                     TgpuMemcpyKind kind, TgpuStream stream);
+int tgpuMemcpyD2DAsync(TgpuContext context, TgpuMemory target_memory,
+                       u64 target_va, TgpuMemory source_memory,
+                       u64 source_va, size_t size, TgpuStream stream);
+
+/* Host-staged cross-device transport.  A consumer may submit work using
+ * target_va only after Completion returns SUCCESS; Post does not inject an
+ * implicit cross-device Stream wait.  This is not Peer or RDMA. */
+typedef enum {
+    TGPU_TRANSPORT_DISCONNECTED = 0,
+    TGPU_TRANSPORT_CONNECTED,
+    TGPU_TRANSPORT_WINDOW_READY,
+    TGPU_TRANSPORT_SOURCE_PENDING,
+    TGPU_TRANSPORT_TARGET_PENDING,
+    TGPU_TRANSPORT_COMPLETE,
+    TGPU_TRANSPORT_ABORTED,
+} TgpuTransportState;
+
+typedef struct {
+    TgpuTransportState state;
+    u32 slot;
+    TgpuContext source_context;
+    TgpuContext target_context;
+    u32 source_device;
+    u32 target_device;
+    u32 source_reset_generation;
+    u32 target_reset_generation;
+    u32 source_resource_epoch;
+    u32 target_resource_epoch;
+    TgpuMemory source_memory;
+    TgpuMemory target_memory;
+    TgpuStream source_stream;
+    TgpuStream target_stream;
+    TgpuHostMemory source_host;
+    TgpuHostMemory target_host;
+    void *staging;
+    u64 source_va;
+    u64 target_va;
+    u64 source_offset;
+    u64 target_offset;
+    u64 size;
+    u64 completed_bytes;
+    u64 request_id;
+    u32 chunk_bytes;
+    int terminal_status;
+} TgpuTransport;
+
+int tgpuTransportCapability(TgpuContext source, TgpuContext target,
+                            u32 *capabilities);
+int tgpuTransportConnect(TgpuTransport *transport,
+                         TgpuContext source, TgpuContext target);
+int tgpuTransportRegisterWindow(TgpuTransport *transport,
+                                TgpuMemory source_memory, u64 source_va,
+                                TgpuMemory target_memory, u64 target_va,
+                                size_t size);
+int tgpuTransportPost(TgpuTransport *transport, u64 request_id,
+                      TgpuStream source_stream, TgpuStream target_stream);
+int tgpuTransportProgress(TgpuTransport *transport);
+int tgpuTransportCompletion(TgpuTransport *transport, u64 *completed_bytes);
+int tgpuTransportAbort(TgpuTransport *transport);
 int tgpuMemcpy2DAsync(TgpuContext context, TgpuMemory memory,
                       size_t memory_offset, size_t memory_pitch,
                       void *host, size_t host_pitch, size_t width,

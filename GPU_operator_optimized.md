@@ -85,58 +85,73 @@ close/cancel/reset 进入终态并唤醒等待者，迟到工作核对 generatio
 
 ### 阶段 4：`tgpu-ops` 分层、registry、契约与基线（待实施）
 
-采用 `Atom(Dot/MMA/Copy) → Tiled Copy/MMA → Collective mainloop/epilogue → Kernel → Device adapter`
-分层；这里的 Collective 是 Thread Block 内协作，不是 NCCL-style 跨卡 Collective。扩展现有
-`gpgpu_kernels` registry 作为唯一注册入口，不另建平行表；当前 Makefile 的 20 项只是基线，新增实现、
-生成变体和 Host Fast adapter 都进入同一 manifest。
-
-manifest 按 op、shape、layout、dtype、backend、capability 分派，并携带 alignment、tail、shared、register、
-stack 与 fallback 约束；资源或能力不足必须选择已验证的低阶实现。首批契约覆盖 GEMV、GEMM、Attention、
-RMSNorm、Softmax、SwiGLU、LM-head，记录参数/别名/NaN/Inf/tie、CPU oracle 和固定条件性能基线。
+1. 建立 `Atom(Dot/MMA/Copy) → Tiled Copy/MMA → Collective mainloop/epilogue → Kernel → Device adapter`
+   分层，明确 Collective 只表示 Thread Block 内协作，不表示 NCCL-style 跨卡 Collective。
+2. 扩展现有 `gpgpu_kernels` registry 作为唯一注册入口，不另建平行表；将当前 Makefile 的 20 项
+   作为基线，使新增实现、生成变体和 Host Fast adapter 都进入同一 manifest。
+3. 让 manifest 按 op、shape、layout、dtype、backend、capability 分派，同时携带 alignment、tail、
+   shared、register、stack 与 fallback 约束，供选择变体时核对。
+4. 对资源或能力不足的组合，从 manifest 选择已验证的低阶实现，并将这一回退纳入分派契约。
+5. 为 GEMV、GEMM、Attention、RMSNorm、Softmax、SwiGLU、LM-head 建立首批契约，记录参数、别名、
+   NaN/Inf、tie、CPU oracle 和固定条件性能基线。
 
 ### 阶段 5：Pointwise/Reduction 模板与融合 epilogue（待实施）
 
-借鉴 FlagGems 的后端中立注册、通用 pointwise 模板/生成与热点手调，但实现为本项目 RV32/Host Fast 代码。
-模板复用 broadcast、layout、tail 和 reduction 组件；bias、residual、activation、SwiGLU 可组合进 epilogue，
-每个融合都报告中间流量、shared/register/stack 和 occupancy 代价，不支持或超资源时回退非融合路径。
-
-同时修复 `pv_decode` 尾部，让 `argmax` 生产路径去掉分级 debug 写回但保留同值取最小下标；896 专用
-RMSNorm/Softmax 与通用形状分开注册。所有 shuffle 控制流继续接受 collective audit，ISA 测试 kernel
-不得因算子重构丢失测试职责。
+1. 借鉴 FlagGems 的后端中立注册、通用 pointwise 模板/生成与热点手调思路，将实现落在本项目
+   RV32/Host Fast 代码中，并让模板复用 broadcast、layout、tail 和 reduction 组件。
+2. 将 bias、residual、activation、SwiGLU 组合进 epilogue；对每个融合报告中间流量及
+   shared/register/stack、occupancy 代价，不支持或超资源时回退非融合路径。
+3. 修复 `pv_decode` 的尾部处理，覆盖非完整 tile；清理 `argmax` 生产路径的分级 debug 写回，
+   同时保留最大值相同时取最小下标的规则。
+4. 将 896 专用 RMSNorm/Softmax 与通用形状分开注册，让专用路径与通用路径均可被选择。
+5. 对所有 shuffle 控制流继续进行 collective audit，并保留 ISA 测试 kernel 的测试职责，
+   避免算子重构移除原有语义测试。
 
 ### 阶段 6：GEMV/LM-head 特化（待实施）
 
-为 decode `M=1` 注册 GEMV 和 LM-head 变体，让相邻 lane 处理相邻输出，并依据阶段 2 事务选择 tile。
-registry 按 shape、alignment 和 capability 选择 Dot Atom 或标量 mainloop，再组合 bias epilogue；覆盖
-hidden/intermediate/vocab、非 tile 倍数和 bias/no-bias。评估 GEMV+Argmax 融合时必须与未融合结果比较，
-保持最大值相同时选择最小词表下标的 tie 规则，并保留可诊断的 logits 回退。
+1. 为 decode `M=1` 注册 GEMV 与 LM-head 变体，让相邻 lane 处理相邻输出，并依据阶段 2 的
+   访存事务结果选择 tile。
+2. 由 registry 按 shape、alignment、capability 选择 Dot Atom 或标量 mainloop，再组合
+   bias epilogue，使选择与资源能力相符。
+3. 覆盖 hidden/intermediate/vocab、非 tile 倍数和 bias/no-bias 组合，核对各变体结果。
+4. 评估 GEMV+Argmax 融合时与未融合结果比较，保持最大值相同时取最小词表下标的 tie 规则，
+   并保留可诊断的 logits 回退。
 
 ### 阶段 7：Host Fast 与有限 autotune（待实施）
 
-复用 [`gpgpu_fast.c`](camp-rvosgpgpu/hw/gpgpu/gpgpu_fast.c) 的 AVX2、标量尾部、worker pool 和融合实现，
-通过 manifest 提供有限候选集。autotune 先跑 correctness 筛选，再测固定次数；cache key 包含 shape、layout、
-dtype、backend、capability、code ABI 和 config，记录所选 variant、测量条件及 fallback，任一版本变化使缓存失效。
-禁止热路径无限搜索或跨机器套用结果；Qwen `tok/s` 仅能在固定宿主配置和完整上下文下报告。
+1. 复用 [`gpgpu_fast.c`](camp-rvosgpgpu/hw/gpgpu/gpgpu_fast.c) 中的 AVX2、标量尾部、worker pool
+   和融合实现，通过 manifest 为 Host Fast 提供有限候选集。
+2. 对 autotune 候选先跑 correctness 筛选，再按固定次数测量；只在正确候选中选择 variant。
+3. 让 cache key 包含 shape、layout、dtype、backend、capability、code ABI 和 config，记录
+   所选 variant、测量条件及 fallback，任一版本变化时使缓存失效。
+4. 禁止热路径无限搜索或跨机器套用结果；Qwen `tok/s` 仅在固定宿主配置和完整上下文下报告。
 
 ### 阶段 8：Decode Attention（待实施）
 
-围绕 QK、Softmax、PV 比较 block/online softmax 及受控融合，明确 scores 是保留、分块还是完全消除，
-并记录求和顺序、中间字节与调试回退。按 sequence/head/head-dimension 做逐 token CPU 对照；交付只称
-本项目 decode Attention 变体，不冒充完整 FlashAttention，也不将单 token 结果外推 prefill。
+1. 围绕 QK、Softmax、PV 比较 block/online softmax 与受控融合，明确 scores 是保留、分块
+   还是完全消除，并记录求和顺序、中间字节及调试回退。
+2. 按 sequence、head、head-dimension 做逐 token CPU 对照，逐项核对 decode Attention 结果。
+3. 将交付限定为本项目 decode Attention 变体，不称作完整 FlashAttention，也不将单 token
+   结果外推到 prefill。
 
 ### 阶段 9：Tiled Copy/MMA GEMM（待实施）
 
-在真实 prefill/microbatch 形状组合 Tiled Copy、shared layout、Block barrier、多 stage mainloop、
-Dot/MMA Atom 与 fused epilogue。异步 copy 能力不存在时使用同步 Copy Atom 与显式 barrier，不能只改名为
-async；selector 根据 M/N/K、layout、alignment、tail、shared/register/stack 在 GEMV、朴素 GEMM、
-tiled 标量和 tiled MMA 间分派，资源不足明确 fallback。候选进入 manifest 和有限 autotune 后才可设为默认。
+1. 在真实 prefill/microbatch 形状下组合 Tiled Copy、shared layout、Block barrier、
+   多 stage mainloop、Dot/MMA Atom 与 fused epilogue。
+2. 异步 copy 能力不存在时使用同步 Copy Atom 和显式 barrier，不将同步实现仅改名为 async。
+3. 让 selector 按 M/N/K、layout、alignment、tail、shared/register/stack 在 GEMV、朴素 GEMM、
+   tiled 标量、tiled MMA 间分派，并在资源不足时明确 fallback。
+4. 将候选纳入 manifest 和有限 autotune 后，再把通过选择的变体设为默认。
 
 ### 阶段 10：suite、精度、Trace 与端到端收口（待实施）
 
-suite 覆盖现有 20 个 kernel 及所有新增 manifest 变体，以 FP32 CPU oracle 对照 RV32 与 Host Fast，并把
-近似指数、累加顺序、Atom 和融合误差设为可关闭实验。Trace 可追溯 registry variant、tile、epilogue、
-tune key、fallback、资源和流量；最终覆盖 prefill/decode、固定 prompt token/EOS、Fault/Reset、Linux async
-及重复性能矩阵。六卡组合可附加测试，但不能替代本路线门禁。
+1. 让 suite 覆盖现有 20 个 kernel 及所有新增 manifest 变体，以 FP32 CPU oracle 对照 RV32
+   与 Host Fast，核对两条 backend 的结果。
+2. 将近似指数、累加顺序、Atom 和融合误差设为可关闭实验，分别记录其精度影响。
+3. 使 Trace 能追溯 registry variant、tile、epilogue、tune key、fallback、资源与流量，
+   并以这些记录关联运行结果。
+4. 最终覆盖 prefill/decode、固定 prompt token/EOS、Fault/Reset、Linux async 与重复性能矩阵；
+   六卡组合可作为附加测试，但不能替代本路线门禁。
 
 ## 5. 统一验收矩阵
 

@@ -17,6 +17,7 @@
 #define TGPU_OVERLAP_GRID_BLOCKS 32768U
 #define TGPU_FAST_OVERLAP_INNER 1024U
 #define TGPU_FAST_OVERLAP_COLUMNS 2048U
+#define TGPU_FAST_OVERLAP_ROWS 32U
 #define TGPU_FAST_OVERLAP_WEIGHT_BYTES \
     (TGPU_FAST_OVERLAP_INNER * TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32))
 
@@ -264,20 +265,24 @@ static int run_dual_engine_workload(void)
         tgpuFree(b_device) != tgpuSuccess ||
         tgpuFree(a_device) != tgpuSuccess ||
         tgpuMalloc(&fast_input_device,
-                   TGPU_FAST_OVERLAP_INNER * sizeof(u32)) != tgpuSuccess ||
+                   TGPU_FAST_OVERLAP_ROWS * TGPU_FAST_OVERLAP_INNER *
+                       sizeof(u32)) != tgpuSuccess ||
         tgpuMalloc(&fast_weight_device,
                    TGPU_FAST_OVERLAP_WEIGHT_BYTES) != tgpuSuccess ||
         tgpuMalloc(&fast_bias_device,
                    TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess ||
         tgpuMalloc(&fast_output_device,
-                   TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess ||
+                   TGPU_FAST_OVERLAP_ROWS * TGPU_FAST_OVERLAP_COLUMNS *
+                       sizeof(u32)) != tgpuSuccess ||
         tgpuMalloc(&fast_args_device, sizeof(fast_args)) != tgpuSuccess ||
         tgpuMallocHost(&fast_input,
-                       TGPU_FAST_OVERLAP_INNER * sizeof(u32)) != tgpuSuccess ||
+                       TGPU_FAST_OVERLAP_ROWS * TGPU_FAST_OVERLAP_INNER *
+                           sizeof(u32)) != tgpuSuccess ||
         tgpuMallocHost(&fast_bias,
                        TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess ||
         tgpuMallocHost(&fast_output,
-                       TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32)) != tgpuSuccess) {
+                       TGPU_FAST_OVERLAP_ROWS * TGPU_FAST_OVERLAP_COLUMNS *
+                           sizeof(u32)) != tgpuSuccess) {
         return -5;
     }
 
@@ -285,16 +290,18 @@ static int run_dual_engine_workload(void)
      * weights.  Keeping a third 8 MiB physically-contiguous host allocation
      * alive is unnecessary and can exhaust the guest's bounded DMA pool. */
     fast_weight = (u32 *)copy_result;
-    memset(fast_input, 0, TGPU_FAST_OVERLAP_INNER * sizeof(u32));
+    memset(fast_input, 0, TGPU_FAST_OVERLAP_ROWS *
+                           TGPU_FAST_OVERLAP_INNER * sizeof(u32));
     memset(fast_weight, 0, TGPU_FAST_OVERLAP_WEIGHT_BYTES);
-    memset(fast_output, 0, TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32));
+    memset(fast_output, 0, TGPU_FAST_OVERLAP_ROWS *
+                            TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32));
     for (u32 column = 0; column < TGPU_FAST_OVERLAP_COLUMNS; column++) {
         fast_bias[column] = 0x3f800000U;
     }
     fast_args[0] = (u32)(u64)fast_input_device;
     fast_args[1] = (u32)(u64)fast_weight_device;
     fast_args[2] = (u32)(u64)fast_output_device;
-    fast_args[3] = 1;
+    fast_args[3] = TGPU_FAST_OVERLAP_ROWS;
     fast_args[4] = TGPU_FAST_OVERLAP_INNER;
     fast_args[5] = TGPU_FAST_OVERLAP_COLUMNS;
     fast_args[6] = (u32)(u64)fast_bias_device;
@@ -302,7 +309,8 @@ static int run_dual_engine_workload(void)
     memset(copy_source, 0x4f, TGPU_OVERLAP_COPY_BYTES);
     memset(copy_result, 0, TGPU_OVERLAP_COPY_BYTES);
     if (tgpuMemcpy(fast_input_device, fast_input,
-                   TGPU_FAST_OVERLAP_INNER * sizeof(u32),
+                   TGPU_FAST_OVERLAP_ROWS * TGPU_FAST_OVERLAP_INNER *
+                       sizeof(u32),
                    tgpuMemcpyHostToDevice) != tgpuSuccess ||
         tgpuMemcpy(fast_weight_device, fast_weight,
                    TGPU_FAST_OVERLAP_WEIGHT_BYTES,
@@ -311,26 +319,36 @@ static int run_dual_engine_workload(void)
                    TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32),
                    tgpuMemcpyHostToDevice) != tgpuSuccess ||
         tgpuMemcpy(fast_args_device, fast_args, sizeof(fast_args),
-                   tgpuMemcpyHostToDevice) != tgpuSuccess ||
-        tgpuLaunchKernelById(
+                   tgpuMemcpyHostToDevice) != tgpuSuccess) {
+        return -6;
+    }
+    /* Multiple rows reuse the same 8 MiB weight matrix and keep Compute
+     * active across the guest syscall gap before independent Copy arrives. */
+    if (tgpuLaunchKernelById(
             GPU_KERNEL_GEMM, fast_args_device,
-            TGPU_GRID(TGPU_FAST_OVERLAP_COLUMNS / 32U, 1, 1),
+            TGPU_GRID(TGPU_FAST_OVERLAP_COLUMNS / 32U,
+                      TGPU_FAST_OVERLAP_ROWS, 1),
             TGPU_BLOCK(32, 1, 1),
             GPGPU_FAST_KERNEL_MAGIC | GPGPU_FAST_GEMM_BIAS,
             compute_stream) != tgpuSuccess ||
-        tgpuMemcpyAsync(copy_device, copy_source, TGPU_OVERLAP_COPY_BYTES,
-                        tgpuMemcpyHostToDevice, copy_stream) != tgpuSuccess ||
-        tgpuStreamSynchronize(copy_stream) != tgpuSuccess ||
+        tgpuMemcpyAsync(copy_device, copy_source,
+                        TGPU_OVERLAP_COPY_BYTES,
+                        tgpuMemcpyHostToDevice, copy_stream) != tgpuSuccess) {
+        return -6;
+    }
+    if (tgpuStreamSynchronize(copy_stream) != tgpuSuccess ||
         tgpuStreamSynchronize(compute_stream) != tgpuSuccess ||
         tgpuMemcpy(fast_output, fast_output_device,
-                   TGPU_FAST_OVERLAP_COLUMNS * sizeof(u32),
+                   TGPU_FAST_OVERLAP_ROWS * TGPU_FAST_OVERLAP_COLUMNS *
+                       sizeof(u32),
                    tgpuMemcpyDeviceToHost) != tgpuSuccess ||
         tgpuMemcpyAsync(copy_result, copy_device, TGPU_OVERLAP_COPY_BYTES,
                         tgpuMemcpyDeviceToHost, copy_stream) != tgpuSuccess ||
         tgpuStreamSynchronize(copy_stream) != tgpuSuccess) {
         return -6;
     }
-    for (u32 column = 0; column < TGPU_FAST_OVERLAP_COLUMNS; column++) {
+    for (u32 column = 0; column < TGPU_FAST_OVERLAP_ROWS *
+                              TGPU_FAST_OVERLAP_COLUMNS; column++) {
         if (fast_output[column] != 0x3f800000U) {
             return -7;
         }
@@ -360,15 +378,17 @@ static int run_dual_engine_workload(void)
     printf("TGPU DUAL ENGINE WORKLOAD PASS rv32_grid=%d copy_bytes=%d "
            "values=verified\n", TGPU_OVERLAP_GRID_BLOCKS,
            TGPU_OVERLAP_COPY_BYTES);
-    printf("TGPU HOST FAST WORKLOAD PASS inner=%d columns=%d copy_bytes=%d "
-           "values=verified\n", TGPU_FAST_OVERLAP_INNER,
-           TGPU_FAST_OVERLAP_COLUMNS, TGPU_OVERLAP_COPY_BYTES);
+    printf("TGPU HOST FAST WORKLOAD PASS rows=%d inner=%d columns=%d "
+           "copy_bytes=%d values=verified\n", TGPU_FAST_OVERLAP_ROWS,
+           TGPU_FAST_OVERLAP_INNER, TGPU_FAST_OVERLAP_COLUMNS,
+           TGPU_OVERLAP_COPY_BYTES);
     return 0;
 }
 
 static int run_multigpu_test(int device_count)
 {
     void *pointers[TGPU_TEST_MAX_DEVICES] = { 0 };
+    void *targets[TGPU_TEST_MAX_DEVICES] = { 0 };
     void *managed[2] = { 0 };
     u32 *pinned[2] = { 0 };
     u32 inputs[TGPU_TEST_MAX_DEVICES] = { 0 };
@@ -428,6 +448,10 @@ static int run_multigpu_test(int device_count)
                    device, status);
             return -3 - device;
         }
+        status = tgpuMalloc(&targets[device], sizeof(inputs[device]));
+        if (status != tgpuSuccess) {
+            return -19 - device;
+        }
         status = tgpuMemcpyAsync(pointers[device], &inputs[device],
                                  sizeof(inputs[device]),
                                  tgpuMemcpyHostToDevice,
@@ -436,6 +460,19 @@ static int run_multigpu_test(int device_count)
             printf("TGPU MULTIGPU H2D FAIL device=%d status=%d\n",
                    device, status);
             return -3 - device;
+        }
+        status = tgpuMemcpyAsync(targets[device], pointers[device],
+                                 sizeof(inputs[device]),
+                                 tgpuMemcpyDeviceToDevice,
+                                 TGPU_STREAM_DEFAULT);
+        if (status != tgpuSuccess ||
+            tgpuMemcpyAsync(pointers[device], pointers[device],
+                            sizeof(inputs[device]),
+                            tgpuMemcpyDeviceToDevice,
+                            TGPU_STREAM_DEFAULT) != tgpuErrorInvalidValue) {
+            printf("TGPU MULTIGPU D2D FAIL device=%d status=%d\n",
+                   device, status);
+            return -20 - device;
         }
     }
     for (int device = 1; device < device_count; device++) {
@@ -450,6 +487,12 @@ static int run_multigpu_test(int device_count)
                        sizeof(outputs[device]), tgpuMemcpyDeviceToHost) !=
                 tgpuSuccess || outputs[device] != inputs[device]) {
             return -7 - device;
+        }
+        outputs[device] = 0;
+        if (tgpuMemcpy(&outputs[device], targets[device],
+                       sizeof(outputs[device]), tgpuMemcpyDeviceToHost) !=
+                tgpuSuccess || outputs[device] != inputs[device]) {
+            return -21 - device;
         }
     }
     if (tgpuSetDevice(0) != tgpuSuccess) {
@@ -531,6 +574,7 @@ static int run_multigpu_test(int device_count)
     }
     for (int device = 0; device < device_count; device++) {
         if (tgpuSetDevice(device) != tgpuSuccess ||
+            tgpuFree(targets[device]) != tgpuSuccess ||
             tgpuFree(pointers[device]) != tgpuSuccess) {
             return -11 - device;
         }
