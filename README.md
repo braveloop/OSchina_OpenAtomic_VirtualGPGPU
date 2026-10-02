@@ -1,14 +1,16 @@
 <div align="center">
 
-# RVOS GPGPU
+# RVOS GPGPU：自研 RISC-V 多 GPGPU 操作系统与驱动体系
 
-**面向 RISC-V RV64 自研操作系统的可观测 GPGPU 软件栈与 QEMU 设备模型**
+**RVOS、用户态 Runtime、内核驱动与六设备 QEMU GPGPU 的端到端实现**
 
 *从用户态提交到设备执行，再从中断返回任务调度。*
 
 <img src=".github/assets/rvos-gpgpu-crayon-banner.png" alt="蜡笔小新与芯片小助手在电路工作台前的蜡笔手绘横幅" width="100%">
 
 [项目概览](#项目概览) · [系统架构](#系统架构) · [HMM软件一致性](#hmm软件一致性) · [Qwen 应用](#qwen-应用) · [构建与运行](#构建与运行) · [接口范围](#接口范围)
+
+[OA2026 参赛行动计划](competition/oa2026/PLAN.md)
 
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![Platform: RISC-V RV64](https://img.shields.io/badge/Platform-RISC--V%20RV64-orange.svg)](https://riscv.org/)
@@ -19,7 +21,7 @@
 
 ## 项目概览
 
-本项目以 [2026 QEMU Camp（QEMU 训练营）专业阶段 GPGPU 方向实验](https://qemu.gevico.online/exercise/2026/stage2/gpu/gpu-exper-manual/) 为原型，并在此基础上持续扩展设备模型、RVOS 驱动和用户态计算软件栈。项目运行于 QEMU 的 RISC-V RV64 虚拟平台，由 RVOS 枚举并驱动自定义 PCI GPGPU。当前实现覆盖用户态请求、内核资源与命令管理、设备执行、完成通知和故障恢复。它的定位是软件与设备交互机制建模，而不是商业 GPU 完整微架构的实现。
+本项目构建了运行在 QEMU RISC-V RV64 虚拟平台上的 RVOS 多 GPGPU 系统。RVOS 枚举并管理 1–6 个自定义 PCI GPGPU，用户程序经 Runtime/UMD、系统调用和 KMD 提交工作，再由设备执行、fence/中断及任务唤醒完成闭环。每卡独立的 context、BO、GPUVA、页表、ring、fence 和 reset generation 提供资源归属与故障隔离；六卡 Qwen 与 Trace 用作这条系统链路的端到端验证。项目以 [2026 QEMU Camp GPGPU 方向实验](https://qemu.gevico.online/exercise/2026/stage2/gpu/gpu-exper-manual/) 为起点持续扩展，边界仍是软件设备模型与 RVOS 驱动体系。
 
 软件栈分为用户态和内核态两层。UMD（User-Mode Driver，用户态驱动）与 `tgpu` Runtime 把应用请求整理为受版本和句柄校验的 UAPI 调用；KMD（Kernel-Mode Driver，内核态驱动）拥有设备、内存对象、页表、命令队列和中断状态。KMD 再通过项目自定义的 wire ABI 与 QEMU 设备通信，因此运行 RVOS 路径不依赖 Linux GPU 驱动、`libcuda.so`、ROCm 或厂商固件。
 
@@ -48,13 +50,13 @@ Graph 面向需要重复执行的有向无环任务图。实例化阶段会校�
 
 ### 多GPGPU虚拟
 
-[![RVOS Runtime、KMD、PCIe BAR、六设备拓扑、执行分支与中断唤醒的动态演示](.github/assets/rvos-gpgpu-six-device-flow.gif)](.github/assets/rvos-gpgpu-six-device-flow.svg)
+![RVOS Runtime、KMD、双引擎与六设备拓扑](.github/assets/rvos-gpgpu-six-device-flow.svg)
 
 默认运行配置创建 6 个相互隔离的 QEMU GPGPU 设备，`RVOSGPGPU_DEVICE_COUNT` 可将数量设为 1–6。每个设备有独立 context、GPUVA、BO、fence、reset generation 和 4 GiB VRAM 地址空间，运行脚本同时为 RVOS guest 配置 1 GiB RAM。这里的 4 GiB 是设备地址空间配置，不能解释为启动时立即占用同等数量的宿主物理内存。
 
 图中区分了 MMIO 控制、设备取命令和数据传输。KMD 通过 BAR 窗口配置设备状态并敲 doorbell；INDIRECT 描述符让设备用 `pci_dma_read` 从 guest RAM 读取 KMD 拥有的 IB。H2D 与 D2H 命令分别通过 QEMU PCI DMA API 在 guest RAM 和设备 VRAM 间传输数据，完成通知再沿 INTx、PLIC 和 RVOS 中断处理返回。
 
-多设备测试覆盖枚举、设备选择、资源归属、共享中断分发和定向 reset 后其他设备继续工作。卡内 D2D 走 Copy Engine，跨卡 host-staged transport 经源 D2H、页锁定主机缓冲和目标 H2D 完成；这仍不是六卡协作推理，也不是 vGPU、SR-IOV、Peer、NCCL、RDMA 或跨设备 Managed 一致性。
+多设备测试覆盖枚举、设备选择、资源归属、共享中断分发和定向 reset 后其他设备继续工作。卡内 D2D 走 Copy Engine，跨卡 host-staged transport 经源 D2H、页锁定主机缓冲和目标 H2D 完成；六卡 Qwen 使用这条路径串行交接同一个请求的六段计算。当前没有多请求流水，也不是 vGPU、SR-IOV、Peer、NCCL、RDMA 或跨设备 Managed 一致性。
 
 ## HMM软件一致性
 
@@ -78,20 +80,23 @@ CPU 再次访问该块时会进入回迁处理。驱动等待有效的 GPU 租�
 
 ## Qwen 应用
 
-RVOS 用户态包含 Qwen2-0.5B 的 FP32 推理应用，模型配置为 24 层。权重文件由 QEMU 预加载到每个设备的 VRAM 范围，再以只读 imported BO 暴露给相应 context；正余弦表也使用独立的预加载资源。应用仍通过 `tgpu` Runtime 创建工作区、Stream 和 Graph，而不是直接读取宿主文件或调用 Linux GPU 接口。
+RVOS 用户态包含 [Qwen2-0.5B-Instruct](model-assets/README.md) 的 FP32 推理应用，模型配置为 24 层。单卡模式预加载完整权重，六卡模式把完整模型按字节范围制成六个实体分片，每卡只导入本段只读权重、正余弦表并保存四层 KV。应用通过 `tgpu` Runtime 创建每卡独立的工作区、Stream 和 GraphExec，按卡 0 的 Embedding 与层 0～3、卡 1～4 的中间层、卡 5 的末层和输出头执行。
 
-每个 token 的解码包含 219 个纯计算 Graph 节点，其中每层有 9 个计算节点；输入 H2D 与输出 D2H 是同一 Stream 上 Graph 前后的两个 Copy 工作。纯计算图按每块最多 64 条命令拆成 4 块常驻 IB，重复解码复用 GraphExec；Stream ticket 保证前置 Copy 完成后才发布 Compute，并在 Compute 完成后发布回读。该组织方式验证的是 RVOS 用户态、KMD 和 QEMU 设备之间的完整执行链，并不表示 6 个设备会联合推理一个 token。
+普通模式每 token 共执行 219 个纯计算 Graph 节点，六卡图的节点数依次为 37、36、36、36、36、38。每个 3584 字节 hidden 边界在源段完成后用 host-staged transport 做 D2H/H2D，五个边界合计 10 次 DMA 和 35840 字节；末卡把 4 字节 next token 送回首卡再用 2 次 DMA 和 8 字节。输入上传、输出读回、Fence 与控制命令另外计数，当前单请求阶段间没有重叠；诊断图额外插入 24 个快照节点，因而不用于性能测量。
 
-运行脚本包含固定 token 回归、无 oracle 的 challenge 生成、Graph 统计以及 KMD/UMD、多设备、GPUVA 和 VM_BIND 检查；全部通过后才打印 `RVOSGPGPU_RUN_PASS`。阶段 3 的六卡逐对 host-staged 与双引擎 Trace 门禁见 [优化路线](Items_tobe_optimized.md)；完整构建和两次 Trace-on 运行记录于 `build-20260929T211038Z.779621.log`、`run-20260929T211038Z.779621.log`、`run-20260929T211423Z.782309.log`。
+一次固定回归与一次开放 challenge 共运行 97 个完整 token 步；六卡边界合计 582 次 transport、1738628 字节载荷，两端 DMA 的数据量合计 3477256 字节。Qwen 在完成或失败时先中止在途传输，并在各卡所属设备上等待 Stream，再释放 GraphExec、Stream 与应用资源；等待失败会阻止可能仍在使用的资源被释放。运行门禁要求 `QWEN CLEANUP PASS` 先于最终 `QWEN USER PASS`，诊断模式还对 580608 个 hidden 和 165888 个当前槽 K/V FP32 值检查有限性、完整性与单卡/六卡位一致。
+
+运行脚本包含固定 token 回归、无 oracle 的 challenge 生成、Graph 统计以及 KMD/UMD、多设备、GPUVA 和 VM_BIND 检查；全部通过后才打印 `RVOSGPGPU_RUN_PASS`。2026-10-02 的诊断单卡与六卡运行对固定回归的 27 个位置、24 层逐位比较，hidden 580608 值与当前槽 K/V 165888 值完整、有限且一致，日志为 `run-stage4-final-diag1-20261002a.log` 与 `run-stage4-final-diag6-20261002a.log`。同次普通 Trace-off 样本在每卡 8 个 Host Fast threads、8 个 Warp workers、8 个 resident Warp slots、global latency 32 cycles、29-token challenge prompt、生成 42 token、纯 decode 41 token 下，单卡与六卡 decode 分别为 15.119 和 12.777 token/s；日志为 `run-stage4-final-normal1-20261002a.log` 与 `run-stage4-final-normal6-20261002a.log`。这只是各一次样本，不是稳定吞吐或加速结论；六卡 Trace-on 的 `run-stage4-final-trace6-20261002a.log` 有 90787 条记录且 dropped、errors、incomplete 均为零，并通过两项引擎重叠门禁。阶段 5 的多请求流水仍待实现；复现步骤与代码快照见 [优化路线](Items_tobe_optimized.md)。
 
 ## 构建与运行
 
 ### 本地前置条件
 
-推荐环境是 Ubuntu 24.04，WSL2 Ubuntu 24.04 也可使用。执行构建前，仓库必须已经存在 `model-assets/qwen2-0.5b-fp32.bin`、`model-assets/sincos.bin` 和完整的 `model-assets/tokenizer/`；脚本会检查或使用这些本地资源，但不会自动下载它们。运行脚本默认要求 `/proc/meminfo` 中至少有 4 GiB `MemAvailable`，实际宿主占用随设备数、映射和执行状态变化。
+推荐环境是 Ubuntu 24.04，WSL2 Ubuntu 24.04 也可使用。不下载模型可先运行 `./rvosgpgpu.sh smoke`，核对 QEMU 的 Device、KMD、Managed 与 SIMT 测试。完整构建需要 `model-assets/qwen2-0.5b-fp32.bin`、`model-assets/sincos.bin` 和完整 tokenizer；来源、离线快照和重建命令见 [模型资产说明](model-assets/README.md)。运行脚本默认要求 `/proc/meminfo` 中至少有 4 GiB `MemAvailable`，实际宿主占用随设备数、映射和执行状态变化。
 
 ```bash
 ./rvosgpgpu.sh deps
+./rvosgpgpu.sh smoke
 ./rvosgpgpu.sh build
 ./rvosgpgpu.sh run
 ```
@@ -151,11 +156,11 @@ tgpuContextDestroy(context);
 | 路径 | 阅读重点 |
 |---|---|
 | `shared/gpgpu_abi.h` | wire ABI 14、双引擎寄存器、命令、32 位 GPU 页表和 IB 上限 |
-| `camp-rvosgpgpu/hw/gpgpu/` | QEMU PCI 设备、GPUVM、command ring、SIMT、Host Fast、fault 与 Trace |
-| `quard-star/os/src/gpgpu_runtime.c` | RVOS KMD 的设备初始化、提交、fence、IRQ 与 reset 路径 |
-| `quard-star/os/src/gpgpu_umd.c` | UAPI 对象、BO/GPUVA、Stream/Event/Graph 与 Managed 管理 |
-| `quard-star/os/lib/`、`quard-star/os/user/` | 用户态 Runtime，以及 Qwen 和接口回归程序 |
-| `quard-star/os/gpu-kernels/*.S` | RVOS 当前实际构建的 RV32 设备 kernel 汇编 |
+| `tgpgpuos/hw/gpgpu/` | QEMU PCI 设备、GPUVM、command ring、SIMT、Host Fast、fault 与 Trace |
+| `rscvos/os/src/gpgpu_runtime.c` | RVOS KMD 的设备初始化、提交、fence、IRQ 与 reset 路径 |
+| `rscvos/os/src/gpgpu_umd.c` | UAPI 对象、BO/GPUVA、Stream/Event/Graph 与 Managed 管理 |
+| `rscvos/os/lib/`、`rscvos/os/user/` | 用户态 Runtime，以及 Qwen 和接口回归程序 |
+| `rscvos/os/gpu-kernels/*.S` | RVOS 当前实际构建的 RV32 设备 kernel 汇编 |
 | `scripts/`、`rvosgpgpu.sh` | 依赖安装、构建、运行、门禁、Trace 导出与同步入口 |
 | `linux-gpgpu-driver/` | 独立的 Linux 参考与数值验证路径，不是 RVOS 最终执行路径 |
 
@@ -167,7 +172,7 @@ tgpuContextDestroy(context);
 
 Stream 工作按命令类型进入独立的 Compute 和 Copy ring；两者有独立 fence 身份与完成时间线，显式 Event/Stream 依赖会在前序完成后才发布后继。当前仍没有跨 context 抢占或时间片保证。性能计数与 Trace 用于分析当前软件模型；仓库不承诺固定 tokens/s、加速倍数或稳定吞吐，README 也不记录缺少复现实验上下文的性能数字。
 
-设备复制支持 H2D、D2H、2D 与同 Context 的卡内 D2D，H2H 由 CPU 同步执行。跨卡首版只提供有界 pinned host-staged transport；调用者必须在 `tgpuTransportCompletion` 成功后提交目标消费任务，它不会自动建立跨设备 Event。P2P、NCCL、RDMA、跨设备 Managed 和六设备联合推理仍未实现；多设备隔离不应描述为 vGPU、SR-IOV 或生产级多租户虚拟化。
+设备复制支持 H2D、D2H、2D 与同 Context 的卡内 D2D，H2H 由 CPU 同步执行。跨卡首版提供有界 pinned host-staged transport；六卡 Qwen 在 `tgpuTransportCompletion` 核对字节数后才提交下一段，它不会自动建立跨设备 Event。P2P、NCCL、RDMA、跨设备 Managed 和多请求六阶段流水仍未实现；多设备隔离不应描述为 vGPU、SR-IOV 或生产级多租户虚拟化。
 
 ## 官方参考
 

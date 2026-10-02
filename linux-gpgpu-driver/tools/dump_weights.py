@@ -28,32 +28,31 @@ dump_weights.py — Qwen2-0.5B-Instruct → device-ready binary dump
 59649536  (TOTAL per-layer bytes)
 
 所有 *_proj.weight 已 transpose 成 device gemm 直吃的 [K, N] 形态。
-PyTorch .T 只改 stride; 必须 .contiguous() 真挪数据后再 tobytes(),
+NumPy .T 只改 stride; 必须复制为连续 row-major 后再 tobytes(),
 否则 dump 出来是原 row-major,3.7 时 gemm 全垃圾(钉死 7)。
 
-bf16 → fp32 用 torch 默认 cast,等价于"高 16 位填充、低 16 位填 0",
+bf16 → fp32 把 BF16 原始位移到 FP32 高 16 位，低 16 位填 0，
 与 HF 推理路径内部的 cast 语义 bit-exact(钉死 2)。
 """
 
 import argparse
 import hashlib
 import json
+import mmap
 import os
 import struct
 import sys
 from pathlib import Path
 
-# torch + transformers 是必需依赖
 try:
-    import torch
-    from safetensors import safe_open
-    from huggingface_hub import snapshot_download
+    import numpy as np
 except ImportError as e:
-    sys.exit(f"missing dep: {e}\n  pip install torch safetensors huggingface_hub")
+    sys.exit(f"missing dep: {e}\n  pip install numpy")
 
 
 # ─── 模型常量(Qwen2-0.5B-Instruct 实测,与 HF config.json 对照锁定) ──
 MODEL_ID         = "Qwen/Qwen2-0.5B-Instruct"
+MODEL_REVISION   = "c540970f9e29518b1d8f06ab8b24cba66ad77b6d"
 HIDDEN_SIZE      = 896      # d_model
 INTERMEDIATE     = 4864     # FFN 中间宽度
 NUM_LAYERS       = 24
@@ -97,16 +96,12 @@ NEEDS_TRANSPOSE = {
 
 # ─── 工具函数 ───────────────────────────────────────────────────
 
-def tensor_to_fp32_bytes(t: torch.Tensor) -> bytes:
+def tensor_to_fp32_bytes(t: np.ndarray) -> bytes:
     """bf16/fp16/fp32 → fp32 bytes, 已确保 contiguous."""
-    if not t.is_contiguous():
-        # 钉死 7: transpose 后必须 contiguous,否则 tobytes 拿到原内存
-        t = t.contiguous()
-    t = t.to(torch.float32).contiguous()
-    return t.numpy().tobytes()
+    return np.ascontiguousarray(t, dtype="<f4").tobytes()
 
 
-def assert_shape(name: str, t: torch.Tensor, expected: tuple):
+def assert_shape(name: str, t: np.ndarray, expected: tuple):
     if tuple(t.shape) != expected:
         sys.exit(f"FAIL shape mismatch: {name}\n"
                  f"  HF gave {tuple(t.shape)}, expected {expected}\n"
@@ -118,17 +113,17 @@ def sha256_first_n(data: bytes, n: int = 32) -> str:
     return hashlib.sha256(data[:n]).hexdigest()[:16]
 
 
-def stats(t: torch.Tensor) -> dict:
+def stats(t: np.ndarray) -> dict:
     """tensor 摘要,manifest 里留以供 HF reference 对照."""
-    t32 = t.to(torch.float32)
+    t32 = t.astype(np.float32, copy=False)
     return {
         "shape":  list(t.shape),
         "mean":   float(t32.mean()),
-        "std":    float(t32.std()),
+        "std":    float(t32.std(ddof=1)),
         "min":    float(t32.min()),
         "max":    float(t32.max()),
         # 前 8 个元素 ─ 与 HF 跑同一个 tensor 对比,bit-exact 应当全等
-        "first8": [float(x) for x in t32.flatten()[:8].tolist()],
+        "first8": [float(x) for x in t32.flat[:8]],
     }
 
 
@@ -140,6 +135,10 @@ def main():
                     help="output directory (default: ./weights)")
     ap.add_argument("--cache-dir", default=None,
                     help="HF cache dir (default: ~/.cache/huggingface)")
+    ap.add_argument("--revision", default=MODEL_REVISION,
+                    help="immutable Hugging Face model commit")
+    ap.add_argument("--snapshot", default=None,
+                    help="existing offline snapshot directory")
     ap.add_argument("--check-only", action="store_true",
                     help="don't dump, just print HF tensor stats")
     args = ap.parse_args()
@@ -148,12 +147,21 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Step 1: 拉权重(命中缓存秒回)
-    print(f"[1/5] Downloading {MODEL_ID} ...")
-    model_path = snapshot_download(
-        repo_id=MODEL_ID,
-        cache_dir=args.cache_dir,
-        allow_patterns=["*.safetensors", "*.json"],
-    )
+    print(f"[1/5] Loading {MODEL_ID}@{args.revision} ...")
+    if args.snapshot:
+        model_path = args.snapshot
+    else:
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as error:
+            sys.exit(f"missing dep: {error}\n  pip install huggingface_hub")
+        model_path = snapshot_download(
+            repo_id=MODEL_ID, revision=args.revision,
+            cache_dir=args.cache_dir,
+            allow_patterns=["*.safetensors", "*.json", "LICENSE"],
+        )
+    if not Path(model_path).is_dir():
+        sys.exit(f"FAIL: snapshot does not exist: {model_path}")
     print(f"  model files at: {model_path}")
 
     # Step 2: 找 safetensors 文件并打开
@@ -164,17 +172,46 @@ def main():
 
     # 把所有 tensor 名→file 路径建索引
     tensor_index = {}
+    mappings = []
     for st in st_files:
-        with safe_open(st, framework="pt") as f:
-            for k in f.keys():
-                tensor_index[k] = st
+        with st.open("rb") as source:
+            header_size = int.from_bytes(source.read(8), "little")
+            header = json.loads(source.read(header_size))
+            mapping = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
+        mappings.append(mapping)
+        data_start = 8 + header_size
+        for name, entry in header.items():
+            if name == "__metadata__":
+                continue
+            start, end = entry["data_offsets"]
+            if name in tensor_index or start < 0 or end < start or \
+                    data_start + end > len(mapping):
+                sys.exit(f"FAIL: invalid safetensors entry: {name}")
+            tensor_index[name] = (mapping, data_start + start, entry)
     print(f"  total tensors in checkpoint: {len(tensor_index)}")
 
-    def load_tensor(name: str) -> torch.Tensor:
+    def load_tensor(name: str) -> np.ndarray:
         if name not in tensor_index:
             sys.exit(f"FAIL: tensor '{name}' not found in checkpoint")
-        with safe_open(tensor_index[name], framework="pt") as f:
-            return f.get_tensor(name)
+        mapping, start, entry = tensor_index[name]
+        shape = tuple(entry["shape"])
+        count = 1
+        for dimension in shape:
+            count *= dimension
+        dtype = entry["dtype"]
+        if dtype == "BF16":
+            raw = np.frombuffer(mapping, dtype="<u2", count=count,
+                                offset=start)
+            tensor = (raw.astype("<u4") << 16).view("<f4")
+        elif dtype in ("F16", "F32"):
+            raw = np.frombuffer(mapping, dtype="<f2" if dtype == "F16"
+                                else "<f4", count=count, offset=start)
+            tensor = raw.astype("<f4", copy=False)
+        else:
+            sys.exit(f"FAIL: unsupported dtype {dtype} for {name}")
+        if tensor.nbytes != count * 4:
+            sys.exit(f"FAIL: tensor byte count: {name}")
+        return tensor.reshape(shape)
 
     # Step 3: dump embedding + lm_head
     print(f"[3/5] Dumping embedding + lm_head")
@@ -222,7 +259,7 @@ def main():
                 # HF 原 shape 是反过来的
                 hf_shape = (expected_shape[1], expected_shape[0])
                 assert_shape(full_name, t, hf_shape)
-                t = t.T.contiguous()  # 钉死 7: 必须 contiguous
+                t = np.ascontiguousarray(t.T)  # 真正转置成 row-major
             else:
                 assert_shape(full_name, t, expected_shape)
 
@@ -269,6 +306,7 @@ def main():
     # manifest ─ device 端 weight_loader 不需要,但调试/对照非常关键
     manifest = {
         "model_id":        MODEL_ID,
+        "model_revision":  args.revision,
         "hidden_size":     HIDDEN_SIZE,
         "intermediate":    INTERMEDIATE,
         "num_layers":      NUM_LAYERS,

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-QEMU="$ROOT/camp-rvosgpgpu/build/qemu-system-riscv64"
-FW="$ROOT/quard-star/output/fw/fw.bin"
-SERIAL="$ROOT/logs/qwen-nihao.serial.log"
+QEMU="$ROOT/tgpgpuos/build/qemu-system-riscv64"
+FW="$ROOT/rscvos/output/fw/fw.bin"
+RUN_LABEL=${RVOSGPGPU_RUN_LABEL:-}
+SERIAL="$ROOT/logs/qwen-nihao${RUN_LABEL:+-$RUN_LABEL}.serial.log"
 TRACE="$ROOT/logs/qwen-nihao.trace.log"
 TOKENS="$ROOT/logs/qwen-nihao.tokens.txt"
 CHALLENGE_TOKENS="$ROOT/logs/qwen-challenge.tokens.txt"
@@ -20,15 +21,24 @@ GLOBAL_MEM_LATENCY_CYCLES=32
 TRACE_INTERRUPTS=${RVOSGPGPU_TRACE_INTERRUPTS:-0}
 GPU_TRACE=${RVOSGPGPU_TRACE:-0}
 DEVICE_COUNT=${RVOSGPGPU_DEVICE_COUNT:-6}
+QWEN_DIAGNOSTIC=${RVOSGPGPU_QWEN_DIAGNOSTIC:-0}
 
 if ! [[ "$DEVICE_COUNT" =~ ^[1-6]$ ]]; then
     echo 'ERROR: RVOSGPGPU_DEVICE_COUNT must be in 1..6' >&2
     exit 1
 fi
+if ! [[ "$QWEN_DIAGNOSTIC" =~ ^[01]$ ]]; then
+    echo 'ERROR: RVOSGPGPU_QWEN_DIAGNOSTIC must be 0 or 1' >&2
+    exit 1
+fi
+qwen_cards=$((DEVICE_COUNT == 6 ? 6 : 1))
 
 for required in "$QEMU" "$FW" "$MODEL" "$SINCOS"; do
     test -e "$required" || { echo "ERROR: missing $required; run ./rvosgpgpu.sh build" >&2; exit 1; }
 done
+if [ "$DEVICE_COUNT" -eq 6 ]; then
+    "$ROOT/scripts/prepare-qwen-shards.sh"
+fi
 awk -v minimum="$MIN_MEM_KIB" \
     '/MemAvailable/ { if ($2 < minimum) exit 1 }' /proc/meminfo || {
     printf 'ERROR: Qwen preload requires at least %s KiB MemAvailable.\n' \
@@ -50,9 +60,13 @@ fi
 device_args=()
 for ((ordinal = 0; ordinal < DEVICE_COUNT; ordinal++)); do
     slot=$((ordinal + 1))
+    device_model=$MODEL
+    if [ "$DEVICE_COUNT" -eq 6 ]; then
+        device_model="$ROOT/model-assets/qwen2-0.5b-fp32.card${ordinal}.bin"
+    fi
     device_args+=(
         -device
-        "gpgpu,vram_size=4294967296,addr=${slot}.0,preload-file=$MODEL,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS,resident_warps_per_sm=$RESIDENT_WARPS_PER_SM,global_mem_latency_cycles=$GLOBAL_MEM_LATENCY_CYCLES"
+        "gpgpu,vram_size=4294967296,addr=${slot}.0,preload-file=$device_model,preload-offset=268435456,sincos-file=$SINCOS,sincos-offset=251658240,fast_threads=$FAST_THREADS,warp_workers=$WARP_WORKERS,resident_warps_per_sm=$RESIDENT_WARPS_PER_SM,global_mem_latency_cycles=$GLOBAL_MEM_LATENCY_CYCLES"
     )
 done
 serial_text() {
@@ -63,7 +77,7 @@ serial_text() {
     # match.  Treat only that expected SIGPIPE as a successful producer exit.
     [ "$status" -eq 0 ] || [ "$status" -eq 141 ]
 }
-"$QEMU" -M quard-star -m 1G -smp 8 -bios none \
+"$QEMU" -M rscvos -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
     "${device_args[@]}" -display none \
     -serial "file:$SERIAL" -serial null -serial null \
@@ -78,7 +92,7 @@ deadline=$((SECONDS + ${QWEN_TIMEOUT_SECONDS:-420}))
 marker=
 while kill -0 "$qemu_pid" 2>/dev/null; do
     marker=$(serial_text |
-        grep -E 'QWEN CHAT PASS|panic:|QWEN CHAT MISMATCH' | tail -n 1 || true)
+        grep -E 'QWEN CHAT PASS|panic:|QWEN CHAT MISMATCH|QWEN USER FAIL' | tail -n 1 || true)
     if [ -n "$marker" ]; then
         break
     fi
@@ -108,6 +122,10 @@ until [ -n "$challenge_marker" ]; do
     challenge_marker=$(serial_text |
         grep -E '^QWEN CHALLENGE GENERATED oracle=none count=[1-9][0-9]* eos=1 tokens=' |
         tail -n 1 || true)
+    if grep -aq '^QWEN USER FAIL ' "$SERIAL"; then
+        echo 'ERROR: Qwen user task failed during challenge' >&2
+        exit 1
+    fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
         echo 'ERROR: QEMU exited before the no-oracle Qwen challenge' >&2
         exit 1
@@ -119,18 +137,74 @@ until [ -n "$challenge_marker" ]; do
     sleep 1
 done
 printf 'QWEN_CHALLENGE_MARKER=%s\n' "$challenge_marker"
+[[ "$challenge_marker" =~ ^QWEN\ CHALLENGE\ GENERATED\ oracle=none\ count=42\ eos=1\ tokens=.*,151645$ ]]
 serial_text | grep '^QWEN CHALLENGE TOKEN ' |
     sed -E 's/.* id=([0-9]+) GENERATED/\1/' |
     tr '\n' ' ' | sed 's/ $/\n/' > "$CHALLENGE_TOKENS"
 test -s "$CHALLENGE_TOKENS"
-serial_text |
-    grep -Eq '^QWEN PERF mode=regression .*decode_tps_milli=[1-9][0-9]* '
-serial_text |
-    grep -Eq '^QWEN PERF mode=challenge .*decode_tps_milli=[1-9][0-9]* '
-serial_text |
-    grep -Eq '^QWEN USER PASS execution=user graph_count=1 layers_per_graph=24 nodes_per_graph=219 control_graphs=0 queue_depth=64$'
-serial_text |
-    grep -Eq '^QWEN GRAPH mode=regression execution=user .*saved=[1-9][0-9]* .*waits=[1-9][0-9]*$'
+test "$(wc -w < "$CHALLENGE_TOKENS")" -eq 42
+test "$(awk '{print $NF}' "$CHALLENGE_TOKENS")" = 151645
+test "$(tr ' ' ',' < "$CHALLENGE_TOKENS")" = "${challenge_marker#*tokens=}"
+
+qwen_final_deadline=$((SECONDS + ${QWEN_CLEANUP_TIMEOUT_SECONDS:-120}))
+qwen_final_marker=
+until [ -n "$qwen_final_marker" ]; do
+    qwen_final_marker=$(serial_text |
+        grep -E '^QWEN USER (PASS|FAIL) ' | tail -n 1 || true)
+    if [ -n "$qwen_final_marker" ]; then
+        break
+    fi
+    if ! kill -0 "$qemu_pid" 2>/dev/null; then
+        echo 'ERROR: QEMU exited before Qwen cleanup completed' >&2
+        exit 1
+    fi
+    if [ "$SECONDS" -ge "$qwen_final_deadline" ]; then
+        echo 'ERROR: timed out waiting for Qwen cleanup result' >&2
+        exit 1
+    fi
+    sleep 1
+done
+printf 'QWEN_FINAL_MARKER=%s\n' "$qwen_final_marker"
+[[ "$qwen_final_marker" == 'QWEN USER PASS '* ]]
+serial_text | grep -Eq "^QWEN CLEANUP PASS cards=$qwen_cards streams=drained resources=released$"
+! grep -aq '^QWEN CLEANUP FAIL ' "$SERIAL"
+test "$(serial_text | grep -c '^QWEN STEP pos=')" -eq 97
+if [ "$QWEN_DIAGNOSTIC" -eq 0 ]; then
+    serial_text |
+        grep -Eq '^QWEN PERF mode=regression .*decode_tps_milli=[1-9][0-9]* '
+    serial_text |
+        grep -Eq '^QWEN PERF mode=challenge .*decode_tps_milli=[1-9][0-9]* '
+else
+    "$ROOT/scripts/compare-qwen-hidden.sh" "$SERIAL" "$SERIAL"
+    "$ROOT/scripts/compare-qwen-hidden.sh" --kv "$SERIAL" "$SERIAL"
+fi
+qwen_nodes=219
+if [ "$QWEN_DIAGNOSTIC" -eq 1 ]; then
+    qwen_nodes=243
+fi
+qwen_graph_marker="^QWEN USER PASS execution=user graph_count=$qwen_cards layers_per_graph=$((24 / qwen_cards)) nodes_per_token=$qwen_nodes control_graphs=0 queue_depth=64$"
+serial_text | grep -Eq "$qwen_graph_marker"
+if [ "$DEVICE_COUNT" -eq 6 ]; then
+    stage_weights=(783136768 238598144 238598144 238598144 238598144 783140352)
+    stage_nodes=(37 36 36 36 36 38)
+    for ((card = 0; card < 6; card++)); do
+        first=$((card * 4))
+        last=$((first + 3))
+        nodes=${stage_nodes[$card]}
+        if [ "$QWEN_DIAGNOSTIC" -eq 1 ]; then
+            nodes=$((nodes + 4))
+        fi
+        serial_text | grep -Eq "^QWEN STAGE READY card=$card layers=$first-$last weights_bytes=${stage_weights[$card]} kv_bytes=262144/262144 nodes=$nodes graph_exec=1$"
+    done
+    serial_text | grep -Eq '^TGPU RUNTIME TRANSPORT PASS active-preserved=1 bounds-context=1 complete-reused=1$'
+    serial_text | grep -Eq '^QWEN TRANSPORT steps_bytes=1738628 operations=582 hidden_dma_per_token=10 token_dma_per_token=2$'
+else
+    serial_text | grep -Eq "^QWEN STAGE READY card=0 layers=0-23 weights_bytes=2520669696 kv_bytes=1572864/1572864 nodes=$qwen_nodes graph_exec=1$"
+fi
+if [ "$QWEN_DIAGNOSTIC" -eq 0 ]; then
+    serial_text |
+        grep -Eq '^QWEN GRAPH mode=regression execution=user .*saved=[1-9][0-9]* .*waits=[1-9][0-9]*$'
+fi
 
 if [ -r "/proc/$qemu_pid/status" ]; then
     memory_metrics=$(awk '
@@ -171,7 +245,7 @@ until serial_text |
 done
 if [ "$DEVICE_COUNT" -gt 1 ]; then
     serial_text |
-        grep -Eq "^TGPU HOST STAGED PASS pairs=$((DEVICE_COUNT * (DEVICE_COUNT - 1))) transport=pinned-d2h-h2d bytes=4 boundary=65537-allpairs invalid=allpairs readonly=allpairs unmap=allpairs free=allpairs cancel=verified pool=busy reset=both-stale-allpairs fault=aborted$"
+        grep -Eq "^TGPU HOST STAGED PASS pairs=$((DEVICE_COUNT * (DEVICE_COUNT - 1))) transport=pinned-d2h-h2d reuse=4b-3x,65537-3x invalid=connected-allpairs readonly=repost-allpairs unmap=repost-allpairs free=repost-allpairs cancel=verified pool=busy-retry reset=pending-and-complete-stale-allpairs fault=aborted$"
 fi
 cuda_facade_deadline=$((SECONDS + 60))
 until serial_text |

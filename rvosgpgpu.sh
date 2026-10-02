@@ -8,6 +8,9 @@ case "${1:-all}" in
     build)
         exec "$ROOT/scripts/build-rvosgpgpu.sh"
         ;;
+    smoke)
+        exec "$ROOT/scripts/smoke-rvosgpgpu.sh"
+        ;;
     run)
         exec "$ROOT/scripts/run-rvosgpgpu.sh"
         ;;
@@ -20,7 +23,7 @@ case "${1:-all}" in
         exec "$ROOT/scripts/run-rvosgpgpu.sh"
         ;;
     *)
-        echo "Usage: $0 {deps|build|run|all|sync [--dry-run|--sync|--build|--run|--build-and-run]}" >&2
+        echo "Usage: $0 {deps|smoke|build|run|all|sync [--dry-run|--sync|--build|--run|--build-and-run]}" >&2
         exit 2
         ;;
 esac

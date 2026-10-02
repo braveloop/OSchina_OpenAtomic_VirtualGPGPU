@@ -14,6 +14,9 @@ RSYNC_SHELL='ssh -o BatchMode=yes -o ConnectTimeout=10'
 RSYNC_PATH="$WSL -d Ubuntu-24.04 --exec flock $REMOTE_LOCK rsync"
 BUILD_JOBS=${RVOSGPGPU_BUILD_JOBS:-4}
 RUN_TRACE=${RVOSGPGPU_TRACE:-0}
+RUN_DIAGNOSTIC=${RVOSGPGPU_QWEN_DIAGNOSTIC:-0}
+RUN_LABEL=${RVOSGPGPU_RUN_LABEL:-}
+RUN_DEVICES=${RVOSGPGPU_DEVICE_COUNT:-6}
 
 usage() {
     printf 'Usage: %s [--dry-run|--sync|--build|--run|--build-and-run]\n' "${0##*/}"
@@ -29,6 +32,12 @@ die() {
     die 'RVOSGPGPU_BUILD_JOBS must be a positive integer'
 [[ "$RUN_TRACE" =~ ^[01]$ ]] ||
     die 'RVOSGPGPU_TRACE must be 0 or 1'
+[[ "$RUN_DIAGNOSTIC" =~ ^[01]$ ]] ||
+    die 'RVOSGPGPU_QWEN_DIAGNOSTIC must be 0 or 1'
+[[ -z "$RUN_LABEL" || "$RUN_LABEL" =~ ^[a-z0-9-]+$ ]] ||
+    die 'RVOSGPGPU_RUN_LABEL must contain lowercase letters, digits or hyphens'
+[[ "$RUN_DEVICES" =~ ^[1-6]$ ]] ||
+    die 'RVOSGPGPU_DEVICE_COUNT must be in 1..6'
 
 mode=sync
 if [ "$#" -gt 1 ]; then
@@ -59,21 +68,21 @@ trap cleanup EXIT
 files="$tmp_dir/files.list"
 hashes="$tmp_dir/managed.sha256"
 vdso_allowlist=(
-    camp-rvosgpgpu/linux-user/aarch64/vdso-be.so
-    camp-rvosgpgpu/linux-user/aarch64/vdso-le.so
-    camp-rvosgpgpu/linux-user/arm/vdso-be32.so
-    camp-rvosgpgpu/linux-user/arm/vdso-be8.so
-    camp-rvosgpgpu/linux-user/arm/vdso-le.so
-    camp-rvosgpgpu/linux-user/hppa/vdso.so
-    camp-rvosgpgpu/linux-user/i386/vdso.so
-    camp-rvosgpgpu/linux-user/loongarch64/vdso.so
-    camp-rvosgpgpu/linux-user/ppc/vdso-32.so
-    camp-rvosgpgpu/linux-user/ppc/vdso-64.so
-    camp-rvosgpgpu/linux-user/ppc/vdso-64le.so
-    camp-rvosgpgpu/linux-user/riscv/vdso-32.so
-    camp-rvosgpgpu/linux-user/riscv/vdso-64.so
-    camp-rvosgpgpu/linux-user/s390x/vdso.so
-    camp-rvosgpgpu/linux-user/x86_64/vdso.so
+    tgpgpuos/linux-user/aarch64/vdso-be.so
+    tgpgpuos/linux-user/aarch64/vdso-le.so
+    tgpgpuos/linux-user/arm/vdso-be32.so
+    tgpgpuos/linux-user/arm/vdso-be8.so
+    tgpgpuos/linux-user/arm/vdso-le.so
+    tgpgpuos/linux-user/hppa/vdso.so
+    tgpgpuos/linux-user/i386/vdso.so
+    tgpgpuos/linux-user/loongarch64/vdso.so
+    tgpgpuos/linux-user/ppc/vdso-32.so
+    tgpgpuos/linux-user/ppc/vdso-64.so
+    tgpgpuos/linux-user/ppc/vdso-64le.so
+    tgpgpuos/linux-user/riscv/vdso-32.so
+    tgpgpuos/linux-user/riscv/vdso-64.so
+    tgpgpuos/linux-user/s390x/vdso.so
+    tgpgpuos/linux-user/x86_64/vdso.so
 )
 
 allowed_path() {
@@ -122,7 +131,7 @@ make_file_list() {
     vdso_referenced="$tmp_dir/vdso.referenced"
     printf '%s\n' "${vdso_allowlist[@]}" | LC_ALL=C sort -u >"$vdso_expected"
     : >"$vdso_referenced"
-    for meson in camp-rvosgpgpu/linux-user/*/meson.build; do
+    for meson in tgpgpuos/linux-user/*/meson.build; do
         while IFS= read -r match; do
             path=${match#*\'}
             path=${path%\'}
@@ -346,11 +355,11 @@ run_remote_gate() {
     local action=$1 remote_command log_name
     case "$action" in
         build)
-            remote_command="JOBS=$BUILD_JOBS ./rvosgpgpu.sh build"
+            remote_command="JOBS=$BUILD_JOBS RVOSGPGPU_QWEN_DIAGNOSTIC=$RUN_DIAGNOSTIC ./rvosgpgpu.sh build"
             log_name="build-$run_id.log"
             ;;
         run)
-            remote_command="RVOSGPGPU_TRACE=$RUN_TRACE ./rvosgpgpu.sh run"
+            remote_command="RVOSGPGPU_TRACE=$RUN_TRACE RVOSGPGPU_QWEN_DIAGNOSTIC=$RUN_DIAGNOSTIC RVOSGPGPU_RUN_LABEL=$RUN_LABEL RVOSGPGPU_DEVICE_COUNT=$RUN_DEVICES ./rvosgpgpu.sh run"
             log_name="run-$run_id.log"
             ;;
         *) die "unknown remote gate: $action" ;;
@@ -374,7 +383,7 @@ if find . -name .git -o -name .gitmodules | grep -q .; then
     echo 'ERROR: Git metadata exists before ${action}' >&2
     exit 101
 fi
-mkdir -p quard-star/os/user/bin '$REMOTE_STATE/logs'
+mkdir -p rscvos/os/user/bin '$REMOTE_STATE/logs'
 log='$REMOTE_STATE/logs/$log_name'
 set +e
 set -o pipefail

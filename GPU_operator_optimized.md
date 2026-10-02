@@ -11,13 +11,13 @@
 `rmsnorm` 仍有 896 专用循环，`pv_decode` 对非 32 倍 head dimension 会漏尾，`argmax` 每级归约仍写 debug；
 这些是基线缺口，不是已经具备高性能库的证据。`tgpu-ops`、新模板、manifest 和 autotune 目前都未实现。
 
-[`gpgpu_core.c`](camp-rvosgpgpu/hw/gpgpu/gpgpu_core.c) 已有 resident warp、异步 load completion 和寄存器
+[`gpgpu_core.c`](tgpgpuos/hw/gpgpu/gpgpu_core.c) 已有 resident warp、异步 load completion 和寄存器
 scoreboard，可在等待时切换 warp；但没有真正的 Block shared memory/barrier、多 warp Block 所有权、
 cache line/coalescing、带宽与冲突模型、设备 stack/spill 或 Dot/MMA。前三阶段必须补齐这八类基础，
 Linux launch 当前同步等待的问题也必须在阶段 3 改成真正的异步队列。
 
-当前 [`tgpuqwen.c`](quard-star/os/user/tgpuqwen.c) 固定选择 device 0 并走 Host Fast magic，单独优化 RV32
-不会自动提高当前 Qwen `tok/s`。统一 Trace 继续由 [`gpgpu_trace.c`](camp-rvosgpgpu/hw/gpgpu/gpgpu_trace.c)
+当前 [`tgpuqwen.c`](rscvos/os/user/tgpuqwen.c) 固定选择 device 0 并走 Host Fast magic，单独优化 RV32
+不会自动提高当前 Qwen `tok/s`。统一 Trace 继续由 [`gpgpu_trace.c`](tgpgpuos/hw/gpgpu/gpgpu_trace.c)
 和 [`export-gpgpu-trace.py`](scripts/export-gpgpu-trace.py) 提供；只有 `dropped/errors/incomplete` 全零的样本进入结论。
 
 ## 2. 十阶段总表
@@ -42,7 +42,7 @@ Linux launch 当前同步等待的问题也必须在阶段 3 改成真正的异�
 
 ### 阶段 1：Thread Block、共享存储与设备 ABI（待实施）
 
-在 [`gpgpu.h`](camp-rvosgpgpu/hw/gpgpu/gpgpu.h) 与 [`gpgpu_core.c`](camp-rvosgpgpu/hw/gpgpu/gpgpu_core.c)
+在 [`gpgpu.h`](tgpgpuos/hw/gpgpu/gpgpu.h) 与 [`gpgpu_core.c`](tgpgpuos/hw/gpgpu/gpgpu_core.c)
 建立 Block context，统一拥有 block id、warp 集合、shared allocation、barrier 槽、fault 和回收。shared 是
 Block 生命周期内真实独立的地址空间，跨 worker warp 也共享同一实例；首版要求整个 Block 可同时驻留，
 资源不足拒绝准入，不允许部分驻留后死等 barrier。
@@ -119,7 +119,7 @@ close/cancel/reset 进入终态并唤醒等待者，迟到工作核对 generatio
 
 ### 阶段 7：Host Fast 与有限 autotune（待实施）
 
-1. 复用 [`gpgpu_fast.c`](camp-rvosgpgpu/hw/gpgpu/gpgpu_fast.c) 中的 AVX2、标量尾部、worker pool
+1. 复用 [`gpgpu_fast.c`](tgpgpuos/hw/gpgpu/gpgpu_fast.c) 中的 AVX2、标量尾部、worker pool
    和融合实现，通过 manifest 为 Host Fast 提供有限候选集。
 2. 对 autotune 候选先跑 correctness 筛选，再按固定次数测量；只在正确候选中选择 variant。
 3. 让 cache key 包含 shape、layout、dtype、backend、capability、code ABI 和 config，记录

@@ -1,6 +1,6 @@
 # 历史实验日志
 
-以下按原日期记录早期 Linux GPGPU driver 与 RV32 算子实验，所述“目前设计”、测试结果和源码路径仅对应当时的独立实验树。当前 RVOS/QEMU 主线的设备合同以仓库根目录 `shared/gpgpu_abi.h`、`quard-star/os/include/rvos/gpgpu_uapi.h` 和现行源码为准；这些日志不用于判断今天的版本、设备数、Ring 或 Qwen 运行路径。
+以下按原日期记录早期 Linux GPGPU driver 与 RV32 算子实验，所述“目前设计”、测试结果和源码路径仅对应当时的独立实验树。当前 RVOS/QEMU 主线的设备合同以仓库根目录 `shared/gpgpu_abi.h`、`rscvos/os/include/rvos/gpgpu_uapi.h` 和现行源码为准；这些日志不用于判断今天的版本、设备数、Ring 或 Qwen 运行路径。
 
 ## 4.30
 - 实现了gpu中的分歧时如何执行的，采用了min-PC scheduling 的实现方式，但是这种实现方式可以会导致一直执行pc持续较小的lane，从而饿死另一组lane
@@ -43,7 +43,6 @@
 
 # 5.8 
     实现了repo的kernel部分，我发现实现代码其实是比较简单的，关键是要理解算子的内存分布
-
 
 
 
