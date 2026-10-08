@@ -6,6 +6,8 @@
 
 ## 1. 目标与当前边界
 
+U00–U58 的 59 个学习与参考程序已实现，验证的是分章合同及参考路径；这不表示本路线的生产阶段 5/6 已完成。多请求六阶段流水、项目自有通信库、Peer 与 RDMA 仍须按下文的独立门禁实现和验收。
+
 当前 [`tgpuqwen.c`](rscvos/os/user/tgpuqwen.c) 在六卡配置下把 24 层 Qwen 分成六段，每卡持有一个
 常驻 `GraphExec` 与四层局部权重、KV。阶段 3 的 host-staged transport 负责相邻阶段 hidden state 和
 末卡 token 回送，单卡配置仍使用原始完整权重与 219 节点图。六张虚拟卡位于同一 QEMU 进程并共享
@@ -51,6 +53,8 @@ stream、seqno 和 reset generation 定位，并明确记录所属时间域。
 
 现有实现已把软件队列和设备记录接入同一导出路径，阶段 2 又增加了 Copy/Compute 的 `engine_id`。
 后续添加 request、microbatch、pipeline stage 和 transport 字段时沿用原身份，不改变旧记录的含义。
+RV32 内部另有可选 Cycle Trace：按 Worker 有界采集 issue、load、stall 和 fault，导出 PC/活跃 lane
+及等待聚合；它只用于归因软件模型，不改变跨层时间线或宣称提高 `tok/s`。
 
 #### 验收条件
 
@@ -139,6 +143,8 @@ Reset 还须等两条队列及异步写入静止，才能安全清理或复用�
 
 ### 阶段 4：六卡 Qwen 分片（已完成）
 
+本节保留 2026-10-02 的阶段验收和调优记录作为历史基线；2026-10-08 新增的正式 tutorial 性能入口与当次数据见本节末尾及 [U58 的正式 Qwen 性能运行](manuscripts/part-12-integrated-system/58-integrated-system-workload.md#正式-qwen-性能运行)。不同日期、固件和源码输入的单次样本不能合并为稳定吞吐序列。
+
 #### 问题分析
 
 原始实现把完整权重、24 层 KV 与单个 219 节点图放在 device 0；其他五卡只运行隔离测试，不能证明
@@ -193,7 +199,11 @@ RVOSGPGPU_QWEN_DIAGNOSTIC=0 ./rvosgpgpu.sh sync --build
 
 本次窗口复用的最终固件 `build-20261002T090233Z.261964.log` 通过同样四组构建门禁，六轮普通模式整机运行也全部通过。六卡 challenge decode 为 12.571、12.867、12.884 tok/s，中位数 **12.867 tok/s**、范围 **12.571–12.884 tok/s**；单卡参照为 14.853、15.088、15.183 tok/s，中位数 15.088 tok/s。与旧六卡范围 12.725–12.804 重叠，因此这次元数据复用没有可确认的稳定吞吐提升，不能把单轮高点当作新速度。最终普通固件 SHA256 为 `d5e1426b4f6f86964b2523de5a961a39dd5fbbdb2b94e0aaeaa352a35734ca15`，QEMU SHA256 为 `2b7e1e42abec9519551126bd52474a9813d28590b7ad53310a86afcc1af932a9`；同固件六卡 Trace-on 的 96492 条记录 dropped/errors/incomplete 均零，两类严格 overlap 均通过。完整原始微秒、RSS/swap、generation 与日志见 [P39](docs/移植-P39-六卡Qwen分片与端到端推理复现.md)。最终源码的诊断固件在单/六卡完整运行后，跨日志比较 hidden 580608 个值和 KV 165888 个值均逐位一致；诊断图为 243 节点，其速度不混入普通图吞吐。
 
-最新有界微小 HostFast inline 的普通固件 `build-20261002T104857Z.332483.log` 与诊断后恢复构建 `build-20261002T113447Z.361514.log` 均通过 Device 17/17、KMD 11/11、Managed 11/11、SIMT 21/21 和 RVOS。六卡三轮 challenge 纯 decode 为 13.367、13.250、13.310 tok/s，中位数 **13.310 tok/s**、范围 **13.250–13.367**；单卡三轮 15.758、15.716、15.791，中位数 **15.758 tok/s**。相对窗口复用中间基线的三轮观测范围不重叠，但仅说明本 QEMU 软件设备、同宿主/模型配置下的提升；不代表物理 GPU 或六卡流水。每轮仍有 219 节点/token、六卡 582 次 transport/1,738,628 B 载荷，每卡 Graph 后显式 Stream 同步未变。最终源码 generation `5f3b9d73272919cfe3db6309df29f7711b8f44587d8f09d523bf0037b8473646`，测量时普通固件 SHA256 `d5e1426b4f6f86964b2523de5a961a39dd5fbbdb2b94e0aaeaa352a35734ca15`、QEMU SHA256 `ccc270765b2589f8e2ec1c2c7d84b850f9c2e2f78166bfc54f6339ca3ec07ffc`。Trace-on `run-20261002T111011Z.346311.log` 的 96498 条记录 dropped/errors/incomplete 均零，两种 overlap 通过；纯 decode 的 5002 个微小算子 Engine 区间每步由 3214.199 降到 328.193 μs。诊断 `run-20261002T112101Z.352902.log` 与 `run-20261002T112729Z.356916.log` 跨单/六卡比较 hidden 580608、KV 165888 个值逐位一致；恢复普通固件后，诊断图速度不混入上述吞吐。完整原始微秒、RSS/swap 和六轮日志见 [P39](docs/移植-P39-六卡Qwen分片与端到端推理复现.md)。
+2026-10-02 有界微小 HostFast inline 的普通固件 `build-20261002T104857Z.332483.log` 与诊断后恢复构建 `build-20261002T113447Z.361514.log` 均通过 Device 17/17、KMD 11/11、Managed 11/11、SIMT 21/21 和 RVOS。六卡三轮 challenge 纯 decode 为 13.367、13.250、13.310 tok/s，中位数 **13.310 tok/s**、范围 **13.250–13.367**；单卡三轮 15.758、15.716、15.791，中位数 **15.758 tok/s**。相对窗口复用中间基线的三轮观测范围不重叠，但仅说明本 QEMU 软件设备、同宿主/模型配置下的提升；不代表物理 GPU 或六卡流水。每轮仍有 219 节点/token、六卡 582 次 transport/1,738,628 B 载荷，每卡 Graph 后显式 Stream 同步未变。最终源码 generation `5f3b9d73272919cfe3db6309df29f7711b8f44587d8f09d523bf0037b8473646`，测量时普通固件 SHA256 `d5e1426b4f6f86964b2523de5a961a39dd5fbbdb2b94e0aaeaa352a35734ca15`、QEMU SHA256 `ccc270765b2589f8e2ec1c2c7d84b850f9c2e2f78166bfc54f6339ca3ec07ffc`。Trace-on `run-20261002T111011Z.346311.log` 的 96498 条记录 dropped/errors/incomplete 均零，两种 overlap 通过；纯 decode 的 5002 个微小算子 Engine 区间每步由 3214.199 降到 328.193 μs。诊断 `run-20261002T112101Z.352902.log` 与 `run-20261002T112729Z.356916.log` 跨单/六卡比较 hidden 580608、KV 165888 个值逐位一致；恢复普通固件后，诊断图速度不混入上述吞吐。完整原始微秒、RSS/swap 和六轮日志见 [P39](docs/移植-P39-六卡Qwen分片与端到端推理复现.md)。
+
+#### 2026-10-08 正式 tutorial 性能入口（单次观测）
+
+正式 Qwen2-0.5B 的独立性能入口、四组单次 tok/s、完整配置和服务器证据集中见 [U58：正式 Qwen 性能运行](manuscripts/part-12-integrated-system/58-integrated-system-workload.md#正式-qwen-性能运行)。本轮测量固定非诊断及 Trace OFF；它不替代 U57/U58 的诊断正确性与 Trace 验收，也不代表物理 GPU 或稳定吞吐。单请求六卡仍顺序接力，阶段 5 的多请求流水与阶段 6 的通信库、Peer/RDMA 均待实现。
 
 ### 阶段 5：多请求六阶段流水线（待实现）
 
