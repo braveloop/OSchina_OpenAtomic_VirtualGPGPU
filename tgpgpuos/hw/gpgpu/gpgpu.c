@@ -1803,8 +1803,9 @@ static void gpgpu_exit(PCIDevice *pdev)
     GPGPUState *s = GPGPU(pdev);
 
     gpgpu_fast_cleanup(s);
-    gpgpu_trace_cleanup(s);
     gpgpu_core_pool_cleanup(s);
+    gpgpu_trace_reset(s);
+    gpgpu_trace_cleanup(s);
     timer_free(s->ring_timer);
     qemu_bh_delete(s->ring_bh);
     qemu_bh_delete(s->copy_ring_bh);
@@ -1821,11 +1822,11 @@ static void gpgpu_reset(DeviceState *dev)
 
     /* Invalidate all asynchronous completions before cancelling workers. */
     s->reset_generation++;
-    gpgpu_trace_reset(s);
     gpgpu_core_pool_reset(s);
     /* Generation changes reject stale commits.  Wait before invalidating
      * mappings or clearing VRAM so a retired worker cannot write afterward. */
     gpgpu_fast_async_reset(s);
+    gpgpu_trace_reset(s);
     gpgpu_fast_mapping_reset(s);
     s->fast_perf_select = 0;
     s->fast_active_op = GPGPU_FAST_OP_NONE;

@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import os
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -38,29 +40,135 @@ KINDS = {
     5: "migration",
 }
 
+RECORD_FIELDS = {
+    "version", "stage", "work_kind", "status", "device_id", "context_id",
+    "stream_id", "dispatch_id", "seqno", "engine_id", "reset_generation",
+    "task_id", "work_id", "node_index", "opcode", "fault", "migration",
+    "guest_tick", "host_ns", "virtual_ns", "cycle_valid", "gpu_cycle",
+    "payload",
+}
+RECORD_U32 = {
+    "version", "stage", "work_kind", "device_id", "context_id",
+    "stream_id", "engine_id", "reset_generation", "node_index",
+    "opcode", "fault", "migration", "cycle_valid",
+}
+CYCLE_EVENTS = {
+    "kernel_begin", "kernel_end", "kernel_cancel", "worker_begin",
+    "worker_end", "resident", "retire", "issue", "load_issue",
+    "load_complete", "scoreboard_wait", "load_full_wait", "idle",
+    "fault_wait", "fault_resume", "fault_retry", "fault_abort", "drop",
+}
+CYCLE_FIELDS = {
+    "version", "record_type", "event", "device_id", "reset_generation",
+    "context_id", "dispatch_id", "work_id", "seqno", "node_index",
+    "kernel_epoch", "worker_id", "warp_id", "slot_id", "slot_generation",
+    "cycle_begin", "cycle_end", "pc", "insn", "lane_mask", "host_ns",
+}
+CYCLE_U32 = {
+    "version", "device_id", "reset_generation", "context_id",
+    "node_index", "worker_id", "warp_id", "slot_id", "pc", "insn",
+    "lane_mask",
+}
 
-def load(paths: list[str]) -> tuple[list[dict], list[dict]]:
+
+def unsigned(item: dict, field: str) -> bool:
+    return type(item.get(field)) is int and item[field] >= 0
+
+
+def validate_record(item: dict, location: str) -> str:
+    if not isinstance(item, dict):
+        raise ValueError(f"{location}: expected JSON object")
+    if item.get("summary") is True:
+        if set(item) != {"summary", "device_id", "records", "dropped", "errors"} \
+                and set(item) != {"summary", "device_id", "records", "dropped", "errors", "cycle_records", "cycle_dropped"}:
+            raise ValueError(f"{location}: invalid summary fields")
+        if not all(unsigned(item, field) and item[field] <=
+                   (0xffffffff if field == "device_id" else
+                    0xffffffffffffffff)
+                   for field in item if field != "summary"):
+            raise ValueError(f"{location}: invalid summary integer")
+        return "summary"
+    if item.get("version") == 2:
+        if set(item) != CYCLE_FIELDS or item.get("record_type") != "cycle" or \
+                item.get("event") not in CYCLE_EVENTS or \
+                not all(unsigned(item, field) for field in CYCLE_FIELDS -
+                        {"record_type", "event"}) or \
+                item["cycle_end"] < item["cycle_begin"] or \
+                item["worker_id"] >= 9 or item["slot_id"] >= 32 or \
+                any(item[field] > 0xffffffff for field in CYCLE_U32) or \
+                any(item[field] > 0xffffffffffffffff for field in
+                    CYCLE_FIELDS - CYCLE_U32 - {"record_type", "event"}):
+            raise ValueError(f"{location}: invalid cycle trace record")
+        return "cycle"
+    if item.get("version") != 1:
+        raise ValueError(f"{location}: unknown trace version")
+    if set(item) != RECORD_FIELDS or item.get("stage") not in STAGES or \
+            item.get("work_kind") not in KINDS or \
+            type(item.get("status")) is not int or \
+            not all(unsigned(item, field) for field in RECORD_FIELDS - {"status"}) or \
+            not (-0x80000000 <= item["status"] <= 0x7fffffff) or \
+            any(item[field] > 0xffffffff for field in RECORD_U32) or \
+            any(item[field] > 0xffffffffffffffff for field in
+                RECORD_FIELDS - RECORD_U32 - {"status"}) or \
+            item["cycle_valid"] not in (0, 1) or \
+            (not item["cycle_valid"] and item["gpu_cycle"] != 0) or \
+            (item["work_kind"] != 2 and item["cycle_valid"]):
+        raise ValueError(f"{location}: invalid timeline trace record")
+    return "timeline"
+
+
+def load(paths: list[str]) -> tuple[list[dict], list[dict], list[dict]]:
     records: list[dict] = []
     summaries: list[dict] = []
+    cycles: list[dict] = []
+    seen_paths: set[Path] = set()
+    seen_devices: set[int] = set()
     for pattern in paths:
         matches = sorted(glob.glob(pattern))
         if not matches:
             raise ValueError(f"no input matches {pattern}")
         for name in matches:
+            source = Path(name).resolve()
+            if source in seen_paths:
+                raise ValueError(f"duplicate input file {name}")
+            seen_paths.add(source)
+            local_records = 0
+            local_cycles = 0
+            local_summary = None
+            local_device = None
             with Path(name).open(encoding="utf-8") as stream:
                 for line_number, line in enumerate(stream, 1):
                     try:
                         item = json.loads(line)
                     except json.JSONDecodeError as error:
                         raise ValueError(f"{name}:{line_number}: {error}") from error
-                    if item.get("summary"):
-                        summaries.append(item)
-                    else:
-                        if item.get("version") != 1 or item.get("stage") not in STAGES:
-                            raise ValueError(f"{name}:{line_number}: invalid trace record")
+                    kind = validate_record(item, f"{name}:{line_number}")
+                    if local_summary is not None:
+                        raise ValueError(f"{name}:{line_number}: data after summary")
+                    if local_device is None:
+                        local_device = item["device_id"]
+                    elif local_device != item["device_id"]:
+                        raise ValueError(f"{name}:{line_number}: mixed device IDs")
+                    if kind == "summary":
+                        local_summary = item
+                    elif kind == "timeline":
+                        local_records += 1
                         records.append(item)
+                    else:
+                        local_cycles += 1
+                        cycles.append(item)
+            if local_summary is None or local_device in seen_devices:
+                raise ValueError(f"{name}: missing summary or duplicate device")
+            if local_summary["records"] != local_records or \
+                    local_summary.get("cycle_records", 0) != local_cycles:
+                raise ValueError(f"{name}: summary count mismatch")
+            seen_devices.add(local_device)
+            summaries.append(local_summary)
     records.sort(key=lambda item: (item["host_ns"], item["device_id"]))
-    return records, summaries
+    cycles.sort(key=lambda item: (item["device_id"], item["reset_generation"],
+                                  item["kernel_epoch"], item["worker_id"],
+                                  item["cycle_begin"]))
+    return records, summaries, cycles
 
 
 def args_for(record: dict) -> dict:
@@ -109,7 +217,191 @@ def engine_lane(engine: int, seqno: int, node: int, phase: int) -> int:
             seqno * 100 + node)
 
 
-def export(records: list[dict], summaries: list[dict]) -> dict:
+def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
+    grouped: dict[tuple[int, ...], list[dict]] = defaultdict(list)
+    identity = ("device_id", "reset_generation", "context_id",
+                "dispatch_id", "work_id", "seqno", "node_index",
+                "kernel_epoch")
+    for item in cycles:
+        grouped[tuple(item[field] for field in identity)].append(item)
+    kernels = []
+    for key, records in sorted(grouped.items()):
+        summary = dict(zip(identity, key))
+        workers: dict[int, dict] = defaultdict(
+            lambda: {"issues": 0, "active_lanes": 0,
+                     "scoreboard_stall_cycles": 0,
+                     "load_full_stall_cycles": 0, "idle_cycles": 0,
+                     "resident_peak": 0, "model_cycles": 0})
+        warps: dict[tuple[int, int, int], dict] = defaultdict(
+            lambda: {"issues": 0, "active_lanes": 0})
+        pcs: dict[int, dict] = defaultdict(
+            lambda: {"issues": 0, "active_lanes": 0,
+                     "compute_issues": 0, "memory_issues": 0,
+                     "other_issues": 0,
+                     "scoreboard_stall_cycles": 0,
+                     "load_full_stall_cycles": 0})
+        resident = defaultdict(int)
+        pending_loads: dict[tuple[int, int, int, int], list[int]] = \
+            defaultdict(list)
+        pending_faults: dict[tuple[int, int, int], list[int]] = \
+            defaultdict(list)
+        load_latencies = []
+        fault_host_ns = []
+        kernel_begin = kernel_end = 0
+        cancelled = False
+        for item in records:
+            event = item["event"]
+            worker = item["worker_id"]
+            clock = item["cycle_begin"]
+            interval = item["cycle_end"] - clock
+            if event == "kernel_begin":
+                kernel_begin += 1
+            elif event == "kernel_end":
+                kernel_end += 1
+                summary["model_cycles"] = clock
+            elif event == "kernel_cancel":
+                cancelled = True
+            elif event == "worker_end":
+                workers[worker]["model_cycles"] = clock
+            elif event == "issue":
+                lanes = item["lane_mask"].bit_count()
+                workers[worker]["issues"] += 1
+                workers[worker]["active_lanes"] += lanes
+                warp = (worker, item["warp_id"], item["slot_generation"])
+                warps[warp]["issues"] += 1
+                warps[warp]["active_lanes"] += lanes
+                pc = pcs[item["pc"]]
+                pc["issues"] += 1
+                pc["active_lanes"] += lanes
+                pc["insn"] = item["insn"]
+                opcode = item["insn"] & 0x7f
+                if opcode in (0x03, 0x07, 0x23, 0x27):
+                    kind = "memory_issues"
+                elif opcode in (0x13, 0x33, 0x53):
+                    kind = "compute_issues"
+                else:
+                    kind = "other_issues"
+                pc[kind] += 1
+            elif event in ("scoreboard_wait", "load_full_wait", "idle"):
+                field = {"scoreboard_wait": "scoreboard_stall_cycles",
+                         "load_full_wait": "load_full_stall_cycles",
+                         "idle": "idle_cycles"}[event]
+                workers[worker][field] += interval
+                if event != "idle":
+                    pcs[item["pc"]][field] += interval
+                    pcs[item["pc"]]["insn"] = item["insn"]
+            elif event == "resident":
+                resident[worker] += 1
+                workers[worker]["resident_peak"] = max(
+                    workers[worker]["resident_peak"], resident[worker])
+            elif event == "retire":
+                resident[worker] -= 1
+                if resident[worker] < 0:
+                    incomplete.append({**summary, "name": "Cycle resident",
+                                       "reason": "retire without resident"})
+            elif event == "load_issue":
+                load_key = (worker, item["slot_id"],
+                            item["slot_generation"], item["pc"])
+                pending_loads[load_key].append(clock)
+            elif event == "load_complete":
+                load_key = (worker, item["slot_id"],
+                            item["slot_generation"], item["pc"])
+                if pending_loads[load_key]:
+                    load_latencies.append(clock - pending_loads[load_key].pop(0))
+                else:
+                    incomplete.append({**summary, "name": "Cycle load",
+                                       "reason": "completion without issue"})
+            elif event == "fault_wait":
+                fault_key = (worker, item["slot_id"],
+                             item["slot_generation"])
+                pending_faults[fault_key].append(item["host_ns"])
+            elif event in ("fault_resume", "fault_abort"):
+                fault_key = (worker, item["slot_id"],
+                             item["slot_generation"])
+                if pending_faults[fault_key]:
+                    begin_ns = pending_faults[fault_key].pop(0)
+                    if item["host_ns"] < begin_ns:
+                        incomplete.append({**summary, "name": "Cycle fault",
+                                           "reason": "host clock reversed"})
+                    else:
+                        fault_host_ns.append(item["host_ns"] - begin_ns)
+                else:
+                    incomplete.append({**summary, "name": "Cycle fault",
+                                       "reason": "terminal without wait"})
+        if kernel_begin and not (kernel_end or cancelled):
+            incomplete.append({**summary, "name": "Cycle kernel",
+                               "reason": "missing terminal"})
+        if kernel_begin > 1 or kernel_end > 1:
+            incomplete.append({**summary, "name": "Cycle kernel",
+                               "reason": "duplicate begin or end"})
+        if any(count for count in resident.values()) and not cancelled:
+            incomplete.append({**summary, "name": "Cycle resident",
+                               "reason": "resident not retired"})
+        if any(queue for queue in pending_loads.values()) and not cancelled:
+            incomplete.append({**summary, "name": "Cycle load",
+                               "reason": "issue not completed"})
+        if any(queue for queue in pending_faults.values()) and not cancelled:
+            incomplete.append({**summary, "name": "Cycle fault",
+                               "reason": "wait not resumed"})
+        summary["cancelled"] = cancelled
+        total_issues = sum(pc["issues"] for pc in pcs.values())
+        total_lanes = sum(pc["active_lanes"] for pc in pcs.values())
+        summary["issue_mix"] = {
+            "issues": total_issues,
+            "compute_issues": sum(pc["compute_issues"] for pc in pcs.values()),
+            "memory_issues": sum(pc["memory_issues"] for pc in pcs.values()),
+            "other_issues": sum(pc["other_issues"] for pc in pcs.values()),
+            "active_lane_ratio": total_lanes / (32 * total_issues)
+                                 if total_issues else 0,
+        }
+        summary["workers"] = [
+            {"worker_id": worker, **values,
+             "active_lane_ratio": values["active_lanes"] /
+                                  (32 * values["issues"])
+                                  if values["issues"] else 0}
+            for worker, values in sorted(workers.items())]
+        summary["warps"] = [
+            {"worker_id": worker, "warp_id": warp,
+             "slot_generation": generation, **values,
+             "active_lane_ratio": values["active_lanes"] /
+                                  (32 * values["issues"])
+                                  if values["issues"] else 0}
+            for (worker, warp, generation), values in sorted(warps.items())]
+        summary["pcs"] = [
+            {"pc": pc, **values,
+             "active_lane_ratio": values["active_lanes"] /
+                                  (32 * values["issues"])
+                                  if values["issues"] else 0}
+            for pc, values in sorted(pcs.items())]
+        summary["hot_stall_pcs"] = [
+            {"pc": pc, "scoreboard_stall_cycles": values[
+                "scoreboard_stall_cycles"], "load_full_stall_cycles":
+                values["load_full_stall_cycles"]}
+            for pc, values in sorted(
+                pcs.items(),
+                key=lambda pair: -(
+                    pair[1]["scoreboard_stall_cycles"] +
+                    pair[1]["load_full_stall_cycles"]))[:10]
+            if values["scoreboard_stall_cycles"] or
+               values["load_full_stall_cycles"]]
+        summary["global_load_latency_cycles"] = {
+            "samples": len(load_latencies),
+            "sum": sum(load_latencies),
+            "max": max(load_latencies, default=0),
+        }
+        summary["fault_host_wait_ns"] = {
+            "samples": len(fault_host_ns),
+            "sum": sum(fault_host_ns),
+            "max": max(fault_host_ns, default=0),
+        }
+        kernels.append(summary)
+    return {"clock": "kernel-local RV32 worker model cycles",
+            "kernels": kernels}
+
+
+def export(records: list[dict], summaries: list[dict],
+           cycles: list[dict] | None = None) -> dict:
+    cycles = cycles or []
     events: list[dict] = []
     engine_intervals: list[dict] = []
     incomplete: list[dict] = []
@@ -150,7 +442,7 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
             incomplete.append({"device_id": device, "stage": stage,
                                "name": STAGES[stage],
                                "reason": "missing dispatch binding"})
-        if seqno and stage in (4, 5, 6, 15):
+        if seqno and stage in (4, 5, 6, 7, 15):
             by_engine[(device, generation, engine, seqno, node)].append(record)
         if dispatch and stage in (13, 14):
             by_migration[(device, generation, dispatch, work,
@@ -160,6 +452,18 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
             completion_by_engine[(device, engine)].append(record)
         elif stage == 17:
             completion_by_engine[(device, engine)].append(record)
+
+    for record in cycles:
+        events.append({
+            "pid": record["device_id"] + 1,
+            "tid": 1_000_000 + record["worker_id"],
+            "ts": record["host_ns"] / 1000.0,
+            "ph": "i", "s": "t",
+            "name": record["event"],
+            "cat": "rv32-model-cycle",
+            "args": {key: value for key, value in record.items()
+                     if key not in ("version", "record_type", "event")},
+        })
 
     def first_after(items: list[dict], stage: int, timestamp: int) -> dict | None:
         return next((item for item in items
@@ -312,6 +616,29 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
         rings = [item for item in group if item["stage"] == 4]
         begins = [item for item in group if item["stage"] == 5]
         ends = [item for item in group if item["stage"] == 6]
+        fences = [item for item in group if item["stage"] == 7]
+        cancels = [item for item in group if item["stage"] == 15]
+        if len(begins) > 1 or len(ends) > 1 or len(cancels) > 1:
+            incomplete.append({"device_id": device,
+                               "reset_generation": generation,
+                               "seqno": seqno, "node_index": node,
+                               "name": "Engine", "reason": "duplicate terminal phase"})
+        if begins and cancels and ends:
+            incomplete.append({"device_id": device,
+                               "reset_generation": generation,
+                               "seqno": seqno, "node_index": node,
+                               "name": "Engine", "reason": "end after reset cancel"})
+        if begins and not ends and not cancels:
+            incomplete.append({"device_id": device,
+                               "reset_generation": generation,
+                               "seqno": seqno, "node_index": node,
+                               "name": "Engine", "reason": "missing terminal"})
+        if ends and ends[0]["status"] == 0 and not fences and not any(
+                item.get("payload", 0) == 1 for item in rings):
+            incomplete.append({"device_id": device,
+                               "reset_generation": generation,
+                               "seqno": seqno, "node_index": node,
+                               "name": "Engine", "reason": "missing fence publish"})
         if begins:
             begin = begins[0]
             ring = next((item for item in rings
@@ -322,7 +649,7 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
                                        incomplete)
                 if event:
                     events.append(event)
-            else:
+            elif not cancels:
                 incomplete.append({"device_id": device,
                                    "reset_generation": generation,
                                    "seqno": seqno, "node_index": node,
@@ -366,6 +693,7 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
 
     dropped = sum(int(item.get("dropped", 0)) for item in summaries)
     errors = sum(int(item.get("errors", 0)) for item in summaries)
+    cycle_dropped = sum(int(item.get("cycle_dropped", 0)) for item in summaries)
     devices = sorted({item["device_id"] for item in records} |
                      {item["device_id"] for item in summaries})
     rv32_copy_overlaps = []
@@ -407,11 +735,14 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
                     "reset_generation": copy["reset_generation"],
                     "duration_ns": end_ns - begin_ns,
                 })
+    cycle_analysis = analyze_cycles(cycles, incomplete)
     integrity = {
         "devices": devices,
         "records": len(records),
         "dropped": dropped,
         "errors": errors,
+        "cycle_records": len(cycles),
+        "cycle_dropped": cycle_dropped,
         "incomplete": incomplete,
         "rv32_copy_overlap_count": len(rv32_copy_overlaps),
         "rv32_copy_overlap_max_ns": max(
@@ -428,8 +759,10 @@ def export(records: list[dict], summaries: list[dict]) -> dict:
         },
     }
     events.sort(key=lambda item: (item["ts"], item["pid"], item["tid"]))
-    return {"traceEvents": events, "displayTimeUnit": "us",
-            "metadata": {"gpgpu_capture": integrity}}
+    return {"traceEvents": events, "cycleEvents": cycles,
+            "displayTimeUnit": "us",
+            "metadata": {"gpgpu_capture": integrity,
+                         "gpgpu_cycle_analysis": cycle_analysis}}
 
 
 def main() -> int:
@@ -442,19 +775,22 @@ def main() -> int:
     parser.add_argument("--require-rv32-copy-overlap", action="store_true")
     parser.add_argument("--require-host-fast-copy-overlap",
                         action="store_true")
+    parser.add_argument("--cycle-summary", type=Path,
+                        help="write per-kernel RV32 model-cycle analysis JSON")
     options = parser.parse_args()
     try:
-        records, summaries = load(options.inputs)
-        result = export(records, summaries)
+        records, summaries, cycles = load(options.inputs)
+        result = export(records, summaries, cycles)
     except (OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
     capture = result["metadata"]["gpgpu_capture"]
     if options.expect_devices is not None and \
-            len(capture["devices"]) != options.expect_devices:
+            capture["devices"] != list(range(options.expect_devices)):
         print("ERROR: unexpected trace device count", file=sys.stderr)
         return 1
-    if options.require_lossless and (capture["dropped"] or capture["errors"]):
+    if options.require_lossless and (capture["dropped"] or capture["errors"] or
+                                     capture["cycle_dropped"]):
         print("ERROR: trace capture reported loss", file=sys.stderr)
         return 1
     if options.require_complete and capture["incomplete"]:
@@ -470,14 +806,51 @@ def main() -> int:
         print("ERROR: trace has no concurrent Host Fast/Copy engine interval",
               file=sys.stderr)
         return 1
-    with Path(options.output).open("w", encoding="utf-8") as stream:
-        json.dump(result, stream, separators=(",", ":"))
-        stream.write("\n")
+    output = Path(options.output)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8",
+                                         dir=output.parent,
+                                         prefix=output.name + ".tmp.",
+                                         delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(result, stream, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, output)
+        if options.cycle_summary is not None:
+            summary_path = options.cycle_summary
+            with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=summary_path.parent,
+                    prefix=summary_path.name + ".tmp.",
+                    delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(result["metadata"]["gpgpu_cycle_analysis"],
+                          stream, separators=(",", ":"))
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, summary_path)
+    except OSError as error:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        print(f"ERROR: trace export failed: {error}", file=sys.stderr)
+        return 1
     print(f"GPU_TRACE_PASS devices={len(capture['devices'])} "
           f"dropped={capture['dropped']}")
     print(f"GPU_TRACE_SUMMARY records={capture['records']} "
           f"errors={capture['errors']} "
-          f"incomplete={len(capture['incomplete'])}")
+          f"incomplete={len(capture['incomplete'])} "
+          f"cycle_records={capture['cycle_records']} "
+          f"cycle_dropped={capture['cycle_dropped']}")
+    if capture["cycle_records"]:
+        kernels = result["metadata"]["gpgpu_cycle_analysis"]["kernels"]
+        print(f"GPU_CYCLE_SUMMARY kernels={len(kernels)} "
+              f"issues={sum(pc['issues'] for kernel in kernels for pc in kernel['pcs'])} "
+              f"scoreboard_cycles={sum(worker['scoreboard_stall_cycles'] for kernel in kernels for worker in kernel['workers'])} "
+              f"load_full_cycles={sum(worker['load_full_stall_cycles'] for kernel in kernels for worker in kernel['workers'])} "
+              f"idle_cycles={sum(worker['idle_cycles'] for kernel in kernels for worker in kernel['workers'])}")
     if options.require_rv32_copy_overlap:
         print("GPU_TRACE_OVERLAP_PASS "
               f"pairs={capture['rv32_copy_overlap_count']} "

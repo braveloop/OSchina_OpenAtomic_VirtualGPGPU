@@ -13,44 +13,52 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 
-validate() {
-    tr -d '\000\r' < "$1" | awk -v kind="$kind" -v expected="$values_per_layer" '
-        $1 == "QWEN" && $2 == kind {
-            if ($0 !~ ("^QWEN " kind " pos=") ||
-                $3 !~ /^pos=[0-9]+$/ ||
-                $4 !~ /^layer=[0-9]+$/ ||
-                $5 !~ /^bits=/ || NF != 5) exit 1
-            count++
-            split($0, header_and_bits, " bits=")
-            split(header_and_bits[1], fields, " ")
-            position = substr(fields[3], 5) + 0
-            layer = substr(fields[4], 7) + 0
-            if (position < 0 || position > 26 || layer < 0 || layer > 23 ||
-                ++seen[position ":" layer] != 1) exit 1
-            if (split(header_and_bits[2], values, ",") != expected) exit 1
-            for (value_index = 1; value_index <= expected; value_index++) {
-                if (length(values[value_index]) != 8 ||
-                    values[value_index] !~ /^[0-9a-f]+$/) exit 1
-                if ((substr(values[value_index], 1, 2) == "7f" ||
-                     substr(values[value_index], 1, 2) == "ff") &&
-                    index("89abcdef", substr(values[value_index], 3, 1)))
-                    exit 1
-            }
-        }
-        END {
-            if (count != 648) exit 1
-            for (position = 0; position < 27; position++) {
-                for (layer = 0; layer < 24; layer++) {
-                    if (seen[position ":" layer] != 1) exit 1
-                }
-            }
-        }
-    '
-}
+python3 - "$kind" "$values_per_layer" "$1" "$2" <<'PY'
+import re
+import sys
+from pathlib import Path
 
-validate "$1"
-validate "$2"
-cmp <(tr -d '\000\r' < "$1" | grep "^QWEN $kind pos=") \
-    <(tr -d '\000\r' < "$2" | grep "^QWEN $kind pos=")
+kind, count_text, first, second = sys.argv[1:]
+expected = int(count_text)
+pattern = re.compile(rf"^QWEN {kind} pos=([0-9]+) layer=([0-9]+) bits=([0-9a-f,]+)$")
+hex_word = re.compile(r"^[0-9a-f]{8}$")
+
+
+def read(path):
+    observed = []
+    seen = set()
+    with Path(path).open("rb") as stream:
+        for raw in stream:
+            line = raw.replace(b"\0", b"").replace(b"\r", b"").decode(
+                "ascii", errors="replace").rstrip("\n")
+            if not line.startswith(f"QWEN {kind} "):
+                continue
+            match = pattern.fullmatch(line)
+            if match is None:
+                raise ValueError(f"malformed {kind} line in {path}")
+            position, layer = map(int, match.group(1, 2))
+            key = (position, layer)
+            if not (0 <= position < 27 and 0 <= layer < 24) or key in seen:
+                raise ValueError(f"duplicate or out-of-range {kind} key {key}")
+            seen.add(key)
+            words = match.group(3).split(",")
+            if len(words) != expected or any(
+                    hex_word.fullmatch(word) is None or
+                    int(word, 16) & 0x7f800000 == 0x7f800000
+                    for word in words):
+                raise ValueError(f"invalid {kind} values at {key}")
+            observed.append((key, match.group(3)))
+    if len(observed) != 27 * 24 or len(seen) != 27 * 24:
+        raise ValueError(f"incomplete {kind} lattice in {path}: {len(observed)}")
+    return observed
+
+
+try:
+    if read(first) != read(second):
+        raise ValueError(f"{kind} diagnostics differ")
+except (OSError, ValueError) as error:
+    print(f"QWEN_{kind}_EXACT_FAIL {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
 printf 'QWEN_%s_EXACT_PASS positions=27 layers=24 values_per_layer=%s comparisons=%s\n' \
     "$kind" "$values_per_layer" "$((27 * 24 * values_per_layer))"

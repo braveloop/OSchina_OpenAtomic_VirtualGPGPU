@@ -16,9 +16,11 @@ scoreboard，可在等待时切换 warp；但没有真正的 Block shared memory
 cache line/coalescing、带宽与冲突模型、设备 stack/spill 或 Dot/MMA。前三阶段必须补齐这八类基础，
 Linux launch 当前同步等待的问题也必须在阶段 3 改成真正的异步队列。
 
-当前 [`tgpuqwen.c`](rscvos/os/user/tgpuqwen.c) 固定选择 device 0 并走 Host Fast magic，单独优化 RV32
-不会自动提高当前 Qwen `tok/s`。统一 Trace 继续由 [`gpgpu_trace.c`](tgpgpuos/hw/gpgpu/gpgpu_trace.c)
+当前 [`tgpuqwen.c`](rscvos/os/user/tgpuqwen.c) 同时有单卡完整模型路径和六卡四层分片路径；六卡各自持有局部权重、KV 与 Graph，并经 host-staged transport 交接 hidden state，算子执行仍主要走 Host Fast。单独优化 RV32 不会自动提高当前 Qwen `tok/s`；生产级 `tgpu-ops`、Dot/MMA、cache/coalescing、autotune 和异步 launch 仍是下文待实施阶段。统一 Trace 继续由 [`gpgpu_trace.c`](tgpgpuos/hw/gpgpu/gpgpu_trace.c)
 和 [`export-gpgpu-trace.py`](scripts/export-gpgpu-trace.py) 提供；只有 `dropped/errors/incomplete` 全零的样本进入结论。
+RV32 算子瓶颈可另开 `RVOSGPGPU_CYCLE_TRACE=1`，按设备、dispatch 或 Worker 限定采集；
+`gpgpu-cycle-summary.json` 汇总每个 Kernel/PC 的发射、活跃 lane、load latency 与等待区间。
+这些是软件模型 cycle，不是 Host Fast 或真实 GPU 的硬件计数，且 `cycle_dropped` 也必须为零。
 
 ## 2. 十阶段总表
 

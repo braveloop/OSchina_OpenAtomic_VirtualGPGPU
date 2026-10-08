@@ -3277,6 +3277,10 @@ static void gpgpu_test_managed_warp_progress(void *obj, void *data,
     qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
     managed_wait_fault(pdev, bar0);
     token = managed_fault_token(pdev, bar0);
+    qtest_wait_reg_mask(pdev, bar0, GPGPU_REG_WAITING_WARPS,
+                        UINT32_MAX, 1);
+    qtest_wait_reg_mask(pdev, bar0, GPGPU_REG_PENDING_FAULT_GROUPS,
+                        UINT32_MAX, 1);
     g_assert_cmpuint(qpci_io_readl(pdev, bar0,
                                   GPGPU_REG_WAITING_WARPS), ==, 1);
     g_assert_cmpuint(qpci_io_readl(pdev, bar0,

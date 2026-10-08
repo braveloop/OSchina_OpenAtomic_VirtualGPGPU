@@ -18,10 +18,14 @@ def record(stage: int, host_ns: int, **changes: int) -> dict:
         "reset_generation": 1, "task_id": 3, "work_id": 0,
         "node_index": 0, "opcode": 1, "fault": 0, "migration": 0,
         "guest_tick": host_ns // 10, "host_ns": host_ns,
-        "virtual_ns": host_ns // 2, "cycle_valid": 1,
-        "gpu_cycle": host_ns // 100, "payload": 0,
+        "virtual_ns": host_ns // 2, "cycle_valid": 0,
+        "gpu_cycle": 0, "payload": 0,
     }
     row.update(changes)
+    if "cycle_valid" not in changes and row["work_kind"] == 2 and \
+            stage == 6:
+        row["cycle_valid"] = 1
+        row["gpu_cycle"] = host_ns // 100
     return row
 
 
@@ -69,6 +73,7 @@ def append_graph(rows: list[dict], *, base: int, dispatch: int,
     # One indirect outer descriptor carries the launch identity. Typed node
     # bindings use payload=1 and share its seqno.
     rows.append(record(4, base + 3_000, seqno=seqno, opcode=5,
+                       work_kind=0,
                        work_id=0, node_index=5 if resident else 0, **common))
     for offset, (work, node, opcode) in enumerate(((101, 5, 1),
                                                    (102, 6, 4))):
@@ -79,6 +84,7 @@ def append_graph(rows: list[dict], *, base: int, dispatch: int,
         rows.append(record(5, start + 500, **identity))
         rows.append(record(6, start + 1_000, **identity))
     fence = {**common, "seqno": seqno, "opcode": 5, "work_id": 0,
+             "work_kind": 0,
              "node_index": 5 if resident else 0}
     rows.append(record(7, base + 7_500, **fence))
     rows.append(record(8, base + 8_000, dispatch_id=0, seqno=seqno,
@@ -93,6 +99,20 @@ def run_export(source: Path, output: Path, *options: str,
                              *options], text=True, capture_output=True)
     assert (result.returncode == 0) == success, (result.stdout, result.stderr)
     return result
+
+
+def cycle(event: str, clock: int, **changes: int) -> dict:
+    row = {
+        "version": 2, "record_type": "cycle", "event": event,
+        "device_id": 0, "reset_generation": 1, "context_id": 1,
+        "dispatch_id": 7, "work_id": 9, "seqno": 4, "node_index": 0,
+        "kernel_epoch": 1, "worker_id": 0, "warp_id": 0, "slot_id": 0,
+        "slot_generation": 1, "cycle_begin": clock,
+        "cycle_end": clock, "pc": 0x1000, "insn": 0x13,
+        "host_ns": 1_000 + clock, "lane_mask": 0xffffffff,
+    }
+    row.update(changes)
+    return row
 
 
 with tempfile.TemporaryDirectory() as directory:
@@ -138,8 +158,31 @@ with tempfile.TemporaryDirectory() as directory:
     rows.append(record(3, 84_000, **cancelled))
     rows.append(record(4, 85_000, seqno=70, **cancelled))
     rows.append(record(15, 86_000, status=-1, seqno=70, **cancelled))
-    rows.append({"summary": True, "device_id": 0, "records": len(rows),
-                 "dropped": 0, "errors": 0})
+    timeline_count = len(rows)
+    cycle_rows = [
+        cycle("kernel_begin", 0, worker_id=8),
+        cycle("worker_begin", 0),
+        cycle("resident", 0),
+        cycle("load_issue", 1, cycle_end=2, pc=0x1004,
+              insn=0x00002083),
+        cycle("scoreboard_wait", 2, cycle_end=3),
+        cycle("load_complete", 33, pc=0x1004, insn=0x00002083),
+        cycle("issue", 34, cycle_end=35),
+        cycle("idle", 3, cycle_end=33),
+        cycle("fault_wait", 35, host_ns=50_000),
+        cycle("fault_resume", 36, host_ns=55_000),
+        cycle("fault_retry", 36),
+        cycle("issue", 36, cycle_end=37, pc=0x1008,
+              insn=0x00002083, lane_mask=0x0000ffff),
+        cycle("retire", 37),
+        cycle("worker_end", 37),
+        cycle("kernel_end", 37, worker_id=8),
+    ]
+    rows.extend(cycle_rows)
+    rows.append({"summary": True, "device_id": 0,
+                 "records": timeline_count,
+                 "cycle_records": len(cycle_rows),
+                 "cycle_dropped": 0, "dropped": 0, "errors": 0})
     source.write_text("".join(json.dumps(row) + "\n" for row in rows),
                       encoding="utf-8")
 
@@ -150,6 +193,22 @@ with tempfile.TemporaryDirectory() as directory:
     result = json.loads(output.read_text(encoding="utf-8"))
     capture = result["metadata"]["gpgpu_capture"]
     assert capture["incomplete"] == []
+    assert capture["cycle_records"] == len(cycle_rows)
+    assert any(item["event"] == "load_issue" and
+               item["cycle_begin"] == 1 for item in result["cycleEvents"])
+    kernel = result["metadata"]["gpgpu_cycle_analysis"]["kernels"][0]
+    assert kernel["issue_mix"]["issues"] == 2
+    assert kernel["issue_mix"]["active_lane_ratio"] == 0.75
+    assert kernel["workers"][0]["scoreboard_stall_cycles"] == 1
+    assert kernel["workers"][0]["idle_cycles"] == 30
+    assert kernel["hot_stall_pcs"][0]["pc"] == 0x1000
+    assert kernel["global_load_latency_cycles"] == {
+        "samples": 1, "sum": 32, "max": 32}
+    assert kernel["fault_host_wait_ns"] == {
+        "samples": 1, "sum": 5_000, "max": 5_000}
+    assert not any(event["work_kind"] in (1, 3, 4, 5) and
+                   event["cycle_valid"] for event in rows if
+                   event.get("version") == 1)
     assert capture["rv32_copy_overlap_count"] == 1
     assert capture["rv32_copy_overlap_max_ns"] == 500
     assert capture["host_fast_copy_overlap_count"] == 1
@@ -206,5 +265,81 @@ with tempfile.TemporaryDirectory() as directory:
                                 "errors": 0}) + "\n", encoding="utf-8")
     run_export(loss, root / "loss.json", "--require-lossless",
                success=False)
+
+    def reject(name: str, bad_rows: list[dict], *flags: str) -> None:
+        path = root / (name + ".ndjson")
+        target = root / (name + ".json")
+        path.write_text("".join(json.dumps(row) + "\n" for row in bad_rows),
+                        encoding="utf-8")
+        run_export(path, target, *flags, success=False)
+        assert not target.exists(), name
+
+    complete_summary = {"summary": True, "device_id": 0,
+                        "records": 1, "dropped": 0, "errors": 0}
+    reject("summary-count", [record(1, 1), {**complete_summary,
+                                             "records": 2}])
+    reject("missing-summary", [record(1, 1)])
+    reject("duplicate-summary", [record(1, 1), complete_summary,
+                                 complete_summary])
+    reject("mixed-device", [record(1, 1), record(2, 2, device_id=1),
+                            {**complete_summary, "records": 2}])
+    reject("bool-integer", [record(1, 1, seqno=True), complete_summary])
+    reject("uint32-overflow", [record(1, 1, engine_id=1 << 32),
+                               complete_summary])
+    reject("unknown-version", [record(1, 1, version=3),
+                               complete_summary])
+    reject("host-fast-cycle", [record(5, 1, work_kind=3, cycle_valid=1,
+                                      gpu_cycle=1), complete_summary])
+    reject("cycle-clock-reverse", [cycle("issue", 4, cycle_end=3),
+                                    {**complete_summary, "records": 0,
+                                     "cycle_records": 1,
+                                     "cycle_dropped": 0}])
+    reject("cycle-summary-count", [cycle("issue", 4),
+                                   {**complete_summary, "records": 0,
+                                    "cycle_records": 0,
+                                    "cycle_dropped": 0}])
+    reject("truncated-engine", [record(4, 1, seqno=2),
+                                 record(5, 2, seqno=2),
+                                 {**complete_summary, "records": 2}],
+           "--require-complete")
+
+    duplicate = root / "duplicate.ndjson"
+    duplicate.write_text(json.dumps(complete_summary) + "\n",
+                         encoding="utf-8")
+    duplicate_result = subprocess.run(
+        [str(EXPORTER), str(source), str(duplicate),
+         "-o", str(root / "duplicate.json")],
+        text=True, capture_output=True)
+    assert duplicate_result.returncode != 0
+    assert "duplicate device" in duplicate_result.stderr
+
+    # Identical local seqno/epoch values on six cards remain six kernels.
+    card_paths = []
+    for device in range(6):
+        card = root / f"card-{device}.ndjson"
+        card_rows = [
+            cycle("kernel_begin", 0, device_id=device, worker_id=8),
+            cycle("kernel_end", 3, device_id=device, worker_id=8),
+            {"summary": True, "device_id": device, "records": 0,
+             "cycle_records": 2, "cycle_dropped": 0,
+             "dropped": 0, "errors": 0},
+        ]
+        card.write_text("".join(json.dumps(row) + "\n" for row in card_rows),
+                        encoding="utf-8")
+        card_paths.append(str(card))
+    six_output = root / "six.json"
+    result = subprocess.run(
+        [str(EXPORTER), *card_paths, "-o", str(six_output),
+         "--expect-devices", "6", "--require-complete",
+         "--require-lossless"], text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    six = json.loads(six_output.read_text(encoding="utf-8"))
+    assert len(six["metadata"]["gpgpu_cycle_analysis"]["kernels"]) == 6
+    assert six["metadata"]["gpgpu_capture"]["devices"] == list(range(6))
+
+    reject("cycle-buffer-overrun", [
+        cycle("issue", 1),
+        {**complete_summary, "records": 0, "cycle_records": 1,
+         "cycle_dropped": 1}], "--require-lossless")
 
 print("GPGPU TRACE EXPORT TEST PASS")

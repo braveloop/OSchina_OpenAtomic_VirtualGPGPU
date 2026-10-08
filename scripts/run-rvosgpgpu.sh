@@ -2,7 +2,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 QEMU="$ROOT/tgpgpuos/build/qemu-system-riscv64"
-FW="$ROOT/rscvos/output/fw/fw.bin"
+FW=${RVOSGPGPU_FIRMWARE:-"$ROOT/rscvos/output/fw/fw.bin"}
 RUN_LABEL=${RVOSGPGPU_RUN_LABEL:-}
 SERIAL="$ROOT/logs/qwen-nihao${RUN_LABEL:+-$RUN_LABEL}.serial.log"
 TRACE="$ROOT/logs/qwen-nihao.trace.log"
@@ -20,6 +20,7 @@ RESIDENT_WARPS_PER_SM=8
 GLOBAL_MEM_LATENCY_CYCLES=32
 TRACE_INTERRUPTS=${RVOSGPGPU_TRACE_INTERRUPTS:-0}
 GPU_TRACE=${RVOSGPGPU_TRACE:-0}
+CYCLE_TRACE=${RVOSGPGPU_CYCLE_TRACE:-0}
 DEVICE_COUNT=${RVOSGPGPU_DEVICE_COUNT:-6}
 QWEN_DIAGNOSTIC=${RVOSGPGPU_QWEN_DIAGNOSTIC:-0}
 
@@ -30,6 +31,14 @@ fi
 if ! [[ "$QWEN_DIAGNOSTIC" =~ ^[01]$ ]]; then
     echo 'ERROR: RVOSGPGPU_QWEN_DIAGNOSTIC must be 0 or 1' >&2
     exit 1
+fi
+if ! [[ "$GPU_TRACE" =~ ^[01]$ && "$CYCLE_TRACE" =~ ^[01]$ ]]; then
+    echo 'ERROR: RVOSGPGPU_TRACE and RVOSGPGPU_CYCLE_TRACE must be 0 or 1' >&2
+    exit 1
+fi
+if [ "$CYCLE_TRACE" = 1 ]; then
+    GPU_TRACE=1
+    export RVOSGPGPU_TRACE=1
 fi
 qwen_cards=$((DEVICE_COUNT == 6 ? 6 : 1))
 
@@ -120,7 +129,7 @@ challenge_deadline=$((SECONDS + ${QWEN_CHALLENGE_TIMEOUT_SECONDS:-360}))
 challenge_marker=
 until [ -n "$challenge_marker" ]; do
     challenge_marker=$(serial_text |
-        grep -E '^QWEN CHALLENGE GENERATED oracle=none count=[1-9][0-9]* eos=1 tokens=' |
+        grep -E '^QWEN CHALLENGE GENERATED oracle=none count=42 eos=1 tokens=([0-9]+,){41}151645$' |
         tail -n 1 || true)
     if grep -aq '^QWEN USER FAIL ' "$SERIAL"; then
         echo 'ERROR: Qwen user task failed during challenge' >&2
@@ -348,11 +357,18 @@ if [ "$GPU_TRACE" = 1 ]; then
     kill -TERM "$qemu_pid"
     wait "$qemu_pid"
     trap - EXIT
+    cycle_export_args=()
+    if [ "$CYCLE_TRACE" = 1 ]; then
+        cycle_export_args=(--cycle-summary "$GPU_TRACE_DIR/gpgpu-cycle-summary.json")
+    fi
     "$ROOT/scripts/export-gpgpu-trace.py" \
         "$GPU_TRACE_DIR"/gpgpu-trace-device-*.ndjson \
         -o "$GPU_TRACE_DIR/gpgpu-trace.json" \
         --expect-devices "$DEVICE_COUNT" --require-lossless \
         --require-complete --require-rv32-copy-overlap \
-        --require-host-fast-copy-overlap
+        --require-host-fast-copy-overlap "${cycle_export_args[@]}"
     printf 'GPU_TRACE_PATH=%s\n' "$GPU_TRACE_DIR/gpgpu-trace.json"
+    if [ "$CYCLE_TRACE" = 1 ]; then
+        printf 'GPU_CYCLE_SUMMARY_PATH=%s\n' "$GPU_TRACE_DIR/gpgpu-cycle-summary.json"
+    fi
 fi

@@ -107,6 +107,8 @@ typedef struct GPGPULoadCompletion {
     bool valid;
     bool fpr;
     uint8_t rd;
+    uint32_t pc;
+    uint32_t insn;
     uint32_t lane_mask;
     uint32_t values[GPGPU_WARP_SIZE];
     uint64_t ready_cycle;
@@ -129,6 +131,8 @@ typedef struct GPGPUWarpSlot {
     uint16_t fault_group;
     int run_state;
     bool occupied;
+    bool trace_resume_pending;
+    bool trace_retry_pending;
 } GPGPUWarpSlot;
 
 /*
