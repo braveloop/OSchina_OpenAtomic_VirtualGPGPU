@@ -3,9 +3,9 @@ set -euo pipefail
 
 # One-way source synchronization. Git and commits exist only in LOCAL_ROOT;
 # the remote tree is deliberately metadata-free and is only for build/run work.
-LOCAL_ROOT=/home/brave/QemuCamp_RV64OS_GPGPU
+LOCAL_ROOT=/home/brave/OSchina_OpenAtomic_VirtualGPGPU
 REMOTE_HOST=gpgpu-server
-REMOTE_ROOT=/home/rdpuser/QemuCamp_RV64OS_GPGPU
+REMOTE_ROOT=/home/rdpuser/OSchina_OpenAtomic_VirtualGPGPU
 REMOTE_STATE=/home/rdpuser/.local/state/rvosgpgpu
 REMOTE_LOCK="$REMOTE_STATE/operation.lock"
 WSL='C:\Progra~1\WSL\wsl.exe'
@@ -181,7 +181,7 @@ REMOTE
 
 remote_preflight=$(remote_script <<'REMOTE'
 set -euo pipefail
-target=/home/rdpuser/QemuCamp_RV64OS_GPGPU
+target=/home/rdpuser/OSchina_OpenAtomic_VirtualGPGPU
 state=/home/rdpuser/.local/state/rvosgpgpu
 manifest="$state/managed.sha256"
 exec 9>"$state/operation.lock"
@@ -224,7 +224,7 @@ if [ "$mode" = dry-run ]; then
 fi
 
 run_id=$(date -u +%Y%m%dT%H%M%SZ).$$
-remote_stage="/home/rdpuser/.QemuCamp_RV64OS_GPGPU.stage.$run_id"
+remote_stage="/home/rdpuser/.OSchina_OpenAtomic_VirtualGPGPU.stage.$run_id"
 incoming="$REMOTE_STATE/incoming/$run_id.sha256"
 
 # The staging directory is always unique and outside the final source tree.
@@ -234,7 +234,7 @@ exec 9>"$REMOTE_LOCK"
 flock 9
 stage='$remote_stage'
 target='$REMOTE_ROOT'
-case "\$stage" in /home/rdpuser/.QemuCamp_RV64OS_GPGPU.stage.*) ;; *) exit 90 ;; esac
+case "\$stage" in /home/rdpuser/.OSchina_OpenAtomic_VirtualGPGPU.stage.*) ;; *) exit 90 ;; esac
 [ ! -e "\$stage" ] && [ ! -L "\$stage" ]
 mkdir -m 700 "\$stage"
 REMOTE
@@ -272,7 +272,7 @@ incoming='$incoming'
 initial_state='$remote_target_state'
 old_generation='$remote_generation'
 new_generation='$source_generation'
-case "\$stage" in /home/rdpuser/.QemuCamp_RV64OS_GPGPU.stage.*) ;; *) exit 90 ;; esac
+case "\$stage" in /home/rdpuser/.OSchina_OpenAtomic_VirtualGPGPU.stage.*) ;; *) exit 90 ;; esac
 [ -d "\$stage" ] && [ ! -L "\$stage" ]
 [ -f "\$incoming" ] && [ ! -L "\$incoming" ]
 [ "\$(sha256sum "\$incoming" | awk '{print \$1}')" = "\$new_generation" ]

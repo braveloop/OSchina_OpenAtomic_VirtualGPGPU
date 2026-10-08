@@ -1,20 +1,20 @@
 ---
 name: rvosgpgpu-engineering
-description: Use for all engineering, code review, optimization, documentation, and debugging work inside the QemuCamp_RV64OS_GPGPU project.
+description: Use for all engineering, code review, optimization, documentation, and debugging work inside the OSchina_OpenAtomic_VirtualGPGPU project.
 metadata:
   short-description: RVOS GPGPU project engineering rules
 ---
 
 # RVOS GPGPU Engineering Skill
 
-Use this skill for every task in the `QemuCamp_RV64OS_GPGPU` repository, including code changes, debugging, optimization, documentation, build fixes, performance analysis, README updates, and commit guidance.
+Use this skill for every task in the `OSchina_OpenAtomic_VirtualGPGPU` repository, including code changes, debugging, optimization, documentation, build fixes, performance analysis, README updates, and commit guidance.
 
 ## Highest-priority workspace and execution-location constraints
 
 These rules take priority over the remaining workflow guidance unless the user explicitly overrides them in the current request:
 
-- `/home/brave/QemuCamp_RV64OS_GPGPU` is the sole source workspace. Edit, statically review, and create commits only on the local machine. Apply every source, script, Skill, and private-documentation change locally first, then synchronize it one way to the private server.
-- `/home/rdpuser/QemuCamp_RV64OS_GPGPU` in the server's `Ubuntu-24.04` WSL2 instance is the sole build, test, and run location. The server is an execution workspace, not a Git workspace: do not transfer `.git` metadata or configure remotes, and never run `git add`, `git commit`, `git push`, or `git pull` there.
+- `/home/brave/OSchina_OpenAtomic_VirtualGPGPU` is the sole source workspace. Edit, statically review, and create commits only on the local machine. Apply every source, script, Skill, and private-documentation change locally first, then synchronize it one way to the private server.
+- `/home/rdpuser/OSchina_OpenAtomic_VirtualGPGPU` in the server's `Ubuntu-24.04` WSL2 instance is the sole build, test, and run location. The server is an execution workspace, not a Git workspace: do not transfer `.git` metadata or configure remotes, and never run `git add`, `git commit`, `git push`, or `git pull` there.
 - Keep the two managed source worktrees byte-identical by a reviewed manifest and per-file hashes. Never copy server files or generated artifacts back over the local source workspace. Remote build outputs, virtual environments, caches, and logs are execution-state exceptions and remain server-side.
 - Do not delete or overwrite unknown remote files without confirmation. A later synchronization may remove only paths recorded in the previous managed manifest, and must move those paths to an external timestamped quarantine instead of deleting them or using repository-root `rsync --delete`.
 - When Windows SSH must enter WSL, invoke the modern WSL binary at `C:\Program Files\WSL\wsl.exe` (a verified short-path spelling is acceptable only where Windows command-line quoting requires it).
