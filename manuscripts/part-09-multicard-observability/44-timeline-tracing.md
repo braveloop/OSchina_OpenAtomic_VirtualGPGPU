@@ -772,7 +772,7 @@ require-lossless 与 require-complete 分别约束损失和配对状态，二者
 
 导出结果的可用性由损失数、错误数和不完整配对共同决定。lossless、complete 和设备数选项进入这些检查时必须保持原值。失败时不应留下被当作成功的输出，不能只检查脚本退出码或页面是否能打开。通过信息包含 records、errors 与 incomplete说明了本章 PASS 标记的范围。
 
-## 稳定读取的先例
+## 稳定读取机制
 
 U27 已使用偶数 stamp 与双次读取来消费同类 MMIO 窗口，U44 沿用这条稳定读取前提。代码对前后 stamp 和结构内 stamp 都做一致性检查，再用 ticket 约束实际命令身份。这个先例说明多字窗口不能靠单次读取保证稳定。
 
@@ -832,11 +832,11 @@ static int wait_window_quiet(void)
 
 本章 fixture 实际采集设备 Copy 区间，并构造 Ring 与 Fence 界限记录来检验正式 exporter。导出器核对字段、begin/end 配对与终态，时间含义按上表区分。生产 Trace v1 的 Runtime、KMD、Stream、IRQ、Task Ready、GPUVA fault 和迁移记录由各自采样点提供；Cycle Trace 使用独立的观测路径。
 
-## 设备发布、代际与文件边界的补充核查
+## 发布代际与文件边界
 
 以下沿设备状态发布与生产写盘路径，分析客体观测顺序和文件生命周期。前文的 fixture 与 exporter 调用依赖这些状态转换，因而 Copy 快照与导出文件都要在各自的完成边界之后读取。
 
-### Copy 快照为何可被客体稳定读取
+### Copy快照稳定读取
 
 前面的客体代码要求双次 stamp 相等，这个要求必须追溯到设备发布机制。发布函数在同一主循环上下文中先写奇数 stamp，再复制身份、begin/end 和状态，最后写偶数 stamp。因而一次有效读取有一个可检验的版本边界。
 
@@ -946,7 +946,7 @@ static void tu_window_run_copy(TuDeviceState *card)
 
 engine_seq 标识本引擎次序，global_seq 标识全局前缀，它们不能互相替代。begin_ns 与 end_ns 来自 QEMU 主机时间，保留各自采样点。失败区间不应借用下一次成功 Copy 的结束时间。ticket 对照把这些值与客体发起的 BO Transfer 绑定。
 
-### Reset 代如何阻止旧票据复用
+### Reset代与票据复用
 
 Reset 先让 Worker 安静，再使旧接纳窗口失效并清理相关状态。Copy 与 Compute 快照被发布为下一代 INVALID，随后 reset_generation 增加。U44 的 ticket 比较因此把旧代记录挡在新代之外。
 
@@ -1005,7 +1005,7 @@ Reset 先让 Worker 安静，再使旧接纳窗口失效并清理相关状态。
 
 同一个 global_seq 数值在不同 Reset 代没有同一事务含义。INVALID 状态没有可以导出的成功 Copy 区间。Reset 不会自动把缺失的 Engine End 变成成功结束。历史 NDJSON 可以保留旧代，但严格配对必须把 generation 纳入键。
 
-### MMIO 窗口是快照而非队列
+### MMIO快照窗口
 
 BAR0 读回调按地址选择 Copy 或 Compute 的 64 字节快照，并按 32 位字返回。Compute 快照先从 Worker 锁下复制，Copy 快照来自设备主循环维护的结构。客体一连串 MMIO 读仍可能跨过一次更新，因此需要双次 stamp。
 
@@ -1120,7 +1120,7 @@ void tu_worker_fault_stop(TuWorkerPool *pool)
 
 固定 U44 fixture 从 Copy 窗口生成五条 v1 记录，Compute 窗口由正式设备的独立路径记录。Worker begin 标记 CTA 开跑，Ring publish 标记提交，二者保留各自阶段身份。失败窗口须带失败终态，exporter 仅配对同一身份的 Engine begin/end。U45 在固定 RV32 Kernel 内部再增加模型周期事件。
 
-### 生产文件与私有 fixture 的共同格式
+### 追踪文件共同格式
 
 正式 QEMU 设备直接把积累的 Trace 写成逐卡 NDJSON；U44 客体经串口适配传递同一格式。两条路径都选择最终文件与同目录临时文件，完成后原子改名。U44 的采样范围由本章固定 Copy/Compute 事件定义，正式设备范围由其独立记录与门禁定义。
 
@@ -1243,7 +1243,7 @@ void tu_worker_fault_stop(TuWorkerPool *pool)
 
 两个计数不能相加后只核对一个总数，否则可能掩盖某类记录缺失。单卡原子 rename 只保护该卡文件，六卡集合仍由 expect-devices 验证。正式 exporter 还要检查配对不完整项，零丢弃不是完整性的替代。把 Chrome JSON 导入 Perfetto 不会补出本章没有采样的阶段。
 
-### 时钟域、官方参照与最后的验收边界
+### 时钟域与验收边界
 
 [Perfetto 的 clock synchronization 文档](https://perfetto.dev/docs/concepts/clock-sync)要求明确时钟快照，才能将不同 clock domain 映射到统一坐标。U44 的 Copy begin/end 同属 host_ns 域，因而可以在该域内比较顺序与时长。virtual_ns、guest_tick 与模型周期分别保留自身单位；跨域分析须先增加标定记录。
 

@@ -4,7 +4,7 @@ U15 已能对 Context 的页表变更做定向失效；U16 将最多八条 MAP�
 
 `gpu_vm.c` 持有批次候选与影子页表，`uapi.c` 负责受检请求复制，`task.c` 负责 owner 退出清理；固定 `u16.c` 和前驱 `tlb_probe.S` 核对发布前后可见性。U16 构建只启用当前 `TU_UNIT` 范围内的分支，后续资源类型虽在同名文件中，不能参与本章的批次结果。读者沿预检、shadow 构造、设备 quiet、根发布和引用转移的顺序核对这些函数。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 `gpu_vm.c` 持有批次候选、影子页表和发布状态，`uapi.c` 只负责受信复制与返回，`task.c` 收口 owner 资源。以下当前文件可用于核对未展开的结构和辅助函数。
 
@@ -15,11 +15,13 @@ U15 已能对 Context 的页表变更做定向失效；U16 将最多八条 MAP�
 
 私有请求结构在仓库 `support/tu_uapi.h` 中定义；本页不重新发明操作号，也不把设备页表协议解释成 CUDA 或 Linux ABI。参考源码含 U17 以后条件分支，U16 只启用其自身 `TU_UNIT` 范围。
 
-## 先拒绝不合法批次
+## 非法批次拒绝
 
 语法检查不获取 BO，也不 DMA 写 PTE；它先把整批操作的相互关系变成可判定条件。对象预检随后取得保活引用，仍不能动已发布页表。
 
-### `tu_vm_valid_range` · `kernel/gpu_vm.c`
+### VM 地址范围校验
+
+`kernel/gpu_vm.c` 的 `tu_vm_valid_range` 先拒绝零长度、未按 64 KiB 对齐或越过 32 位 GPUVA 上限的请求，后续还需核对对象归属。
 
 ```c
 static bool tu_vm_valid_range(u64 address, u64 bytes)
@@ -34,7 +36,9 @@ static bool tu_vm_valid_range(u64 address, u64 bytes)
 
 VA 与长度必须非零、64 KiB 对齐，并处在设备的 32 位 GPUVA 范围内。这个检查只建立地址边界，不证明该范围已经分配或有映射。后续对象查找仍需结合 owner、Context 和完整跨度。
 
-### `tu_vm_bind_syntax` · `kernel/gpu_vm.c`
+### VM 绑定语法校验
+
+`kernel/gpu_vm.c` 的 `tu_vm_bind_syntax` 区分 MAP、UNMAP 和 PROTECT 的字段要求，并拒绝同批操作中互相重叠的区间。
 
 ```c
 static int tu_vm_bind_syntax(const TuVmBindOp *ops, u32 count)
@@ -72,7 +76,9 @@ static int tu_vm_bind_syntax(const TuVmBindOp *ops, u32 count)
 
 每条操作检查 reserved、范围、权限位及本批内的半开区间重叠。MAP 必须提供 BO 与非零权限，UNMAP 则不能夹带 BO 或新权限；PROTECT 只改变已有映射权限。任一条不符直接 INVALID，此时还没有取得或修改可见映射。
 
-### `tu_vm_bind_prepare` · `kernel/gpu_vm.c`
+### VM 绑定准备
+
+`kernel/gpu_vm.c` 的 `tu_vm_bind_prepare` 为 MAP 取得 BO 与 GPUVA 引用；UNMAP 和 PROTECT 则必须匹配现有完整映射。
 
 同一函数，第 1/2 段。
 
@@ -181,7 +187,9 @@ MAP 先取得 BO backing 与 GPUVA 区间引用，两者缺一时立即退还本
 
 完成对象检查后，代码复制现有映射表到候选数组，再按整批操作改变候选内容。已预检无重叠，故不依赖请求顺序产生隐藏的交叉覆盖；新 MAP 只落到空槽。若候选槽不足，返回 NO_MEMORY 并由外层退回尚未发布的引用，旧映射表仍可见。
 
-### `tu_vm_bind_release_pending` · `kernel/gpu_vm.c`
+### VM 绑定待提交项释放
+
+`kernel/gpu_vm.c` 的 `tu_vm_bind_release_pending` 在批次失败时退还尚未发布的 BO、GPUVA 引用并清槽，避免下批误用临时对象。
 
 ```c
 static void tu_vm_bind_release_pending(void)
@@ -202,7 +210,9 @@ static void tu_vm_bind_release_pending(void)
 
 真正的改变先落入影子空间的 PTE 页，再通过设备配置切根。单个 DMA 成功只表示该页内容已写入，不能提前宣称整个批次原子可见。
 
-### `tu_vm_quiet` · `kernel/gpu_vm.c`
+### VM 静止检查
+
+`kernel/gpu_vm.c` 的 `tu_vm_quiet` 在改页表前检查 Ring 与 Context 活动状态；无法证明旧翻译已停止时禁止回收旧表。
 
 ```c
 static int tu_vm_quiet(TuVmSpace *space)
@@ -233,7 +243,9 @@ static int tu_vm_quiet(TuVmSpace *space)
 
 页表更新前检查设备 Ring、Context 活动与错误状态，使旧翻译不再被执行。发现不可证明静止时返回错误而不回收旧页表。较高阶段还加入更多引擎或窗口条件，本章仍以实际编译分支为准。
 
-### `tu_vm_reserve` · `kernel/gpu_vm.c`
+### VM 资源预留
+
+`kernel/gpu_vm.c` 的 `tu_vm_reserve` 为影子页表和 DMA bounce 页分配独立 backing，失败时让外层知道哪些资源需要回滚。
 
 ```c
 static int tu_vm_reserve(TuVmSpace *space, TuContext *context)
@@ -270,7 +282,9 @@ static int tu_vm_reserve(TuVmSpace *space, TuContext *context)
 
 影子页表占用独立显存 backing 与受信 DMA bounce 页，不覆盖当前根。分配失败时要区分根本未得到资源与已有部分资源，以便外层精确回滚。页表容量有界，不能把候选映射数量当成无限动态增长。
 
-### `tu_vm_initialize` · `kernel/gpu_vm.c`
+### VM 初始化
+
+`kernel/gpu_vm.c` 的 `tu_vm_initialize` 先清零影子表，再允许写入候选映射；清零失败不能继续切换设备页表根。
 
 ```c
 static int tu_vm_initialize(TuVmSpace *space, bool recover)
@@ -291,7 +305,9 @@ static int tu_vm_initialize(TuVmSpace *space, bool recover)
 
 初始化先把影子页表页清到可判定状态，再准备写候选映射。错误恢复是否允许 Reset 由传入的 recover 策略约束，不由分配函数擅自决定。任何清零失败都阻止后面的根发布。
 
-### `tu_vm_check_tables` · `kernel/gpu_vm.c`
+### VM 页表检查
+
+`kernel/gpu_vm.c` 的 `tu_vm_check_tables` 在写叶 PTE 前确认目标表页确实存在，让软件候选映射对应到显存页表布局。
 
 ```c
 static int tu_vm_check_tables(TuVmSpace *space, u64 address, u64 bytes,
@@ -328,7 +344,9 @@ static int tu_vm_check_tables(TuVmSpace *space, u64 address, u64 bytes,
 
 写 PTE 前检查目标页表结构与本次 VA 所在表页是否存在。它将显存页表的实际布局与软件候选映射对应，避免只更新软件数组。失败会让外层保留或回收影子资源，不能触碰当前有效根。
 
-### `tu_vm_write_tables` · `kernel/gpu_vm.c`
+### VM 页表写入
+
+`kernel/gpu_vm.c` 的 `tu_vm_write_tables` 为候选映射逐页生成带权限的叶 PTE，并通过受信 DMA 写到影子表；中途失败不能发布新根。
 
 ```c
 static int tu_vm_write_tables(TuVmSpace *space, u64 address, u64 bytes,
@@ -380,7 +398,9 @@ static int tu_vm_write_tables(TuVmSpace *space, u64 address, u64 bytes,
 
 对候选映射逐页写入带 R/W/X 权限的叶 PTE，并经受信 DMA 提交到影子页表。目标地址和物理 backing 同步从已预检映射取得，不凭裸 VA 猜测 owner。中途 DMA 失败不发布候选根，外层必须再判断设备是否确已静止。
 
-### `tu_vm_bind_publish` · `kernel/gpu_vm.c`
+### VM 绑定发布
+
+`kernel/gpu_vm.c` 的 `tu_vm_bind_publish` 在设备确认禁用旧配置后写 ROOT、GENERATION 与 CONTROL，成功才替换 Context 的软件映射表。
 
 ```c
 static int tu_vm_bind_publish(TuVmSpace *space)
@@ -432,7 +452,9 @@ static int tu_vm_bind_publish(TuVmSpace *space)
 
 执行入口将校验、分配、写 PTE、切根和旧资源回收串成有序状态机。关键区别是“尚未发布可回滚”和“设备访问是否已确认结束”，后者不明时必须留住资源。
 
-### `tu_vm_bind_execute` · `kernel/gpu_vm.c`
+### VM 绑定执行
+
+`kernel/gpu_vm.c` 的 `tu_vm_bind_execute` 先保证影子空间静止，再分配、清零并写完候选页表，旧根在发布前仍保持有效。
 
 同一函数，第 1/3 段。
 
@@ -584,7 +606,9 @@ rollback:
 
 失败处理区分 shadow 可以安全释放与 quiet 无法证明两种情况。后者保留页表、bounce 和临时对象引用，返回 EXECUTION 而不复用显存。只有确认未发布且资源可回收时才退 pending 引用、释放新映射并清 busy；普通 INVALID 不应污染旧 Context。
 
-### `tu_gpu_vm_bind` · `kernel/gpu_vm.c`
+### GPU VM 绑定入口
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_bind` 在取得 Context 强引用后检查整批语法和空间状态，再进入对象准备与影子页表执行。
 
 ```c
 int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
@@ -648,7 +672,9 @@ int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
 
 公开受信入口先检查批次数量和语法，再取得 Context 强引用并拒绝已 unsafe、poisoned 或忙碌的空间。它调用对象准备与影子执行，但不让 UAPI 直接操作设备根寄存器。返回前配对释放 Context；较高阶段的外部工作 hold 条件由版本门控加入。
 
-### `tu_task_release` · `kernel/task.c`
+### 任务释放
+
+`kernel/task.c` 的 `tu_task_release` 按资源依赖检查 Task 的异步对象；任一设备引用仍忙时不能提前归还用户页。
 
 同一函数，第 1/2 段。
 
@@ -744,7 +770,9 @@ Task 退出先撤销或等待它拥有的异步对象，防止页表页在设备
 
 用户请求只携带有界的批次数组，内核须先完整复制并按声明的请求长度检查。固定测试把第二条故意弄错，证明第一条没有先被写进可见设备页表。
 
-### `tu_vm_bind_request` · `kernel/uapi.c`
+### VM 绑定请求
+
+`kernel/uapi.c` 的 `tu_vm_bind_request` 将有界操作数组从用户页完整复制到内核，随后才调用受信 VM_BIND 状态机。
 
 ```c
 static TuS64 tu_vm_bind_request(TuTask *task, u64 address)
@@ -770,7 +798,9 @@ static TuS64 tu_vm_bind_request(TuTask *task, u64 address)
 
 分发入口检查输入长度、可读映射和有界 operation 数量，再将整个私有请求复制到内核局部对象。只有检查通过才调用受信 VM_BIND 状态机，返回值按 UAPI 合同回写。用户指针不能成为设备直接读取的 PTE 来源。
 
-### `tu_vm_disable` · `kernel/gpu_vm.c`
+### VM 停用
+
+`kernel/gpu_vm.c` 的 `tu_vm_disable` 写 CONTROL 后还要读回确认禁用；设备未确认停止访问时，原 PTE backing 必须保留。
 
 ```c
 static int tu_vm_disable(TuVmSpace *space)
@@ -796,7 +826,9 @@ static int tu_vm_disable(TuVmSpace *space)
 
 设备切换根前先让当前页表配置停止接受新翻译，并读回确认禁用。写 CONTROL 返回不等于静止；失败时不能释放原来的 PTE backing。该入口也用于影子失败路径的受控收口。
 
-### `tu_vm_quiet_or_recover` · `kernel/gpu_vm.c`
+### VM 静止或恢复
+
+`kernel/gpu_vm.c` 的 `tu_vm_quiet_or_recover` 先寻求设备静止证据，必要恢复也受空间安全门禁约束，失败状态交给清理方处理。
 
 ```c
 static int tu_vm_quiet_or_recover(TuVmSpace *space)

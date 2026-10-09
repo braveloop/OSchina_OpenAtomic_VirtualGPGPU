@@ -8,7 +8,7 @@ GraphExec handle 解析 owner、slot 和 generation，确认 Context 与 resourc
 
 作业实际启动才取得 VM execution hold 与 Fence。遇到 BUSY，FIFO 头保留原顺序和引用，下一轮重试。完成时经 Ring/Fence 观察结果，向 Stream 传递成功或错误，并由统一退休路径推进 tail、通知 Event；取消只允许尚未启动的排队实例。Exec 的静态资源引用与执行期 hold 不能合成一个布尔值。
 
-## Graph Job 与不可变版本引用
+## Graph作业版本引用
 
 Job state 是 PREPARED、SUBMITTED、TERMINAL。U38 的条件编译分支逐条消费已编译命令，但从不为每条命令创建 Stream FIFO 项；U39 分支稍后改为批量 outer INDIRECT。下列代码还展示回收与公开 handle 关闭后等待最后 Job 引用的路径。
 
@@ -279,7 +279,7 @@ int tu_graph_job_cancel(u64 handle)
 #endif
 ```
 
-## 一个 Stream FIFO 项的接纳
+## Stream队列接纳
 
 ```c
 int tu_stream_graph_launch_async(TuTask *owner, u64 exec, u64 handle)

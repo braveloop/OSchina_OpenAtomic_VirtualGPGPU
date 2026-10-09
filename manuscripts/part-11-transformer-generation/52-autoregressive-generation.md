@@ -310,9 +310,9 @@ if __name__ == "__main__":
 离线断言要求两步后恰好自然 EOS，防止未来改权重时测试悄悄退化。
 构建命令每次重生该头，因此固定程序消费的是当前源代码推导的数据。
 
-### 6. embedding 与 final head
+### 6. 嵌入与输出头
 
-`examples/tutorial/reference/user/transformer.c` 第 255–300 行：
+嵌入阶段读取当前 token 的向量，最终输出头再把隐藏状态变为候选 logits；两者的实现见 `examples/tutorial/reference/user/transformer.c` 第 255–300 行：
 
 ```c
 failed:
@@ -461,7 +461,7 @@ CPU 只把 token 值作为参数提交，不能用 host 表查找代替这次访
 词表与宽度固定后，越界 token 在会话层先被拒绝。
 这个核保持与组合程序相同的入口参数约定。
 
-### 9. 设备 argmax 与并列规则
+### 9. 设备argmax规则
 
 `examples/tutorial/tests/gpu/argmax_fp32.S` 第 1–30 行：
 

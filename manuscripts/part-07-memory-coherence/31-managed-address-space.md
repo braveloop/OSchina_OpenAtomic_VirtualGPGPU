@@ -11,7 +11,7 @@ make -C examples/tutorial run UNIT=31 PROFILE=development DEVICES=1
 make -C examples/tutorial run UNIT=31 PROFILE=development DEVICES=6
 ```
 
-## 为什么需要 Managed 地址空间
+## Managed地址空间
 
 普通 BO 的 CPU 地址、GPUVA 和显存物理位置分别管理。应用需要显式调用 H2D 或 D2H，把数据复制到当前执行方能够访问的位置。Managed allocation 增加一层由驱动维护的所有权状态，使 CPU 和 GPU 可以使用同一个数值 VA，并由缺页路径决定数据当前驻留在 RAM 还是 VRAM。
 
@@ -88,9 +88,9 @@ typedef struct TuManagedInfo {
 
 `address` 是 CPU 与 GPU 共用的数值 VA；`ram_physical` 和 `vram_physical` 分别记录两侧 backing。`residency` 是当前访问权的唯一来源，后续缺页处理根据它选择迁移方向。
 
-## 64 KiB 块如何进入 Task 页表
+## 64KiB块页表映射
 
-RVOS 基础页大小为 4 KiB，一个 Managed 块需要连续 16 个 CPU leaf。U31 为 `TuTask` 增加高阶页分配接口：
+RVOS 基础页大小为 4 KiB，一个 64 KiB Managed 块需要连续 16 个 CPU leaf，均由所属 `TuTask` 页账本记录。U31 为 `TuTask` 增加高阶页分配接口：
 
 > **示意片段**：说明 managed 分配从 Task 配额中取得 CPU/GPU 共享页块。
 
@@ -132,9 +132,9 @@ sfence_vma();
 
 16 个 leaf 的虚拟地址和物理地址都连续递增。全部写入后执行 `sfence.vma`，使当前 hart 后续访问使用新 Sv39 映射。
 
-## GPU PTE 如何表达 Managed-invalid
+## Managed无效PTE
 
-普通 GPU leaf 由物理地址、`VALID`、`LEAF` 和访问权限组成。U31 在共享设备 ABI 中增加：
+普通 GPU leaf 由物理地址、`VALID`、`LEAF` 和访问权限组成；`Managed-invalid` PTE 则保留 Managed 身份而不授予 GPU 访问。U31 在共享设备 ABI 中增加：
 
 > **示意片段**：标明 PTE 的 managed 标志供 CPU/GPU 双页表状态判断。
 
@@ -388,7 +388,7 @@ int tu_managed_free(TuTask *owner, u64 handle)
 
 Task 退出路径先调用 `tu_managed_drop_owner`，再清理通用 GPUVM、GPUVA、BO 和 Context。这样 Managed 模块可以按自身状态机拆除两侧映射。
 
-## 固定程序检查什么
+## 固定程序核验
 
 `tests/units/u31.c` 在每张已枚举设备上分别执行一次完整生命周期：
 
@@ -453,11 +453,13 @@ TU RUN PASS unit=31 profile=reference devices=6 markers=32 serial=...
 
 继续阅读：U32《Managed CPU 缺页》。
 
-## 实现审计：地址相等不等于共同所有权
+## 同址与所有权边界
 
 U31 的 64 KiB 对象有三类独立身份：Task/Context 句柄、CPU Sv39 地址和 GPUVA reservation。创建路径把它们关联，但不会把 RAM 直接当成可由 GPU walker 访问的物理地址。`TuManagedObject` 的代际阻止旧 handle 指到复用槽；PageTable 的映射函数在部分失败时撤销已写入的 CPU PTE 并执行 `sfence.vma`。下列代码是当前 reference 的直接摘录，供 development 按职责实现。
 
-### 对象身份、CPU PTE 和 DMA helper（`reference/kernel/managed.c`）
+### 对象身份与页表辅助操作
+
+当前 `reference/kernel/managed.c` 把对象身份、CPU PTE 与 DMA helper 接在同一迁移账本上；撤销 CPU 映射后仍保留 Managed 对象供 64 KiB 块继续迁移。
 
 ```c
 static u64 tu_managed_handle(const TuManagedObject *object)
@@ -591,7 +593,9 @@ static TuManagedObject *tu_managed_for_address(TuTask *owner, u64 address)
 
 `tu_managed_map_cpu` 的循环粒度是 CPU 4 KiB，`tu_managed_dma` 的分段也是 4 KiB；Managed ownership 和 GPU 页表的粒度却是 64 KiB。二者不能混为一谈。此阶段只建立初始 RAM 所有权，后续迁移仍必须在撤销对侧映射后才能搬运。
 
-### Context 映射身份（`reference/kernel/gpu_vm.c`）
+### 上下文映射身份
+
+当前 `reference/kernel/gpu_vm.c` 用 Context 映射身份和 `TU_VM_PTE_MANAGED` 标记区分受管无效 leaf 与普通未映射地址，重写仍要匹配整段 64 KiB。
 
 ```c
 static int tu_vm_managed_mapping(TuTask *owner, u64 context_handle,
@@ -677,7 +681,9 @@ static int tu_vm_managed_rewrite(TuVmSpace *space, TuVmMapping *mapping,
 
 仅有数值 VA 命中不够：mapping 必须属于同一个 Context、Task 槽和 Task 代际，且不是 Module 或 Pool 私有映射。调用者拿到的 Context 引用在所有返回路径都要归还。U34 新增的页级命中只用于已存在的 fault token 对应 GPU leaf，不扩大普通 VM_BIND 的授权范围。
 
-### GPU leaf 事务与反向查询（`reference/kernel/gpu_vm.c`）
+### GPU 叶项事务与反向查询
+
+当前 `reference/kernel/gpu_vm.c` 的 GPU leaf 事务与反向查询按同一 Context、VA 和权限逐项核对；CPU 同数值地址并不共用这套页表 leaf。
 
 ```c
 int tu_gpu_vm_managed_set_gpu(TuTask *owner, u64 context_handle,
@@ -863,7 +869,9 @@ int tu_gpu_vm_managed_state(TuTask *owner, u64 context_handle,
 
 普通 VM 配置仍要求全局安静：先等待已接纳工作，停用该 Context，重写 64 KiB leaf，再发布 range invalidate。这是 U31 初始化时安全的配置路径，不可在 U34 WAITING Warp 上直接调用，否则会等自己所阻塞的全局前缀。查询逐页区分全部 valid 与全部 Managed-invalid，混合或损坏状态不能被简化成“看第一项即可”。
 
-### 设备判因（`reference/device/tu_vm.c`）
+### 设备故障判因
+
+当前 `reference/device/tu_vm.c` 在设备判因时由 PTE 权限决定 GPUVA 是否可访问；Managed 标记不能替代有效位或读写权限。
 
 ```c
         *reason = TU_VM_REASON_BAD_PTE;
@@ -951,7 +959,9 @@ bool tu_vm_translate(const TuVmRun *run, uint64_t va, uint32_t bytes,
 
 无效且带 `MANAGED` 的 leaf 代表可以进入后续缺页协议；有效但缺 R/W/X 是权限错误；破损 L1/L2 或越界是其他致命错误。U31 只验证初始 Managed-invalid，而不把任意无效页都视作自动迁移对象。
 
-### 固定测试（`tests/units/u31.c`）
+### 固定验证程序
+
+`tests/units/u31.c` 的固定测试先用 `tu_task_allocate_page` 建 CPU 叶项，再验证 16 页归入一个 64 KiB Managed block 后的独立 GPU 映射。
 
 ```c
 #include "context.h"

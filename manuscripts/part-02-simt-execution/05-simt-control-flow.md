@@ -2,7 +2,7 @@
 
 > 本页 `tu-source mode=replace` 保留 U05 分歧与汇合执行器的历史完整文件片段，按 `part` 重放本章程序；现行参考实现以 `examples/tutorial/reference/` 为准。
 
-## 本单元新增的可执行事实
+## 本单元执行能力
 
 U04 的设备解释器已经能以同一个 PC 对 32 个 lane 执行无条件整数指令，并通过真实 PCI DMA 上传程序、参数和数据，再由 fence、INTx 与 D2H 结果确认完成。U05 在这条累计构建链上增加条件分支与每 lane 的活跃路径状态，形成一份新的 RV64 固件和 `tu-device` 二进制。目标是让奇偶 lane 走不同代码、在前向汇合处重新形成完整 32-lane mask，还能在有限循环中各自迭代不同次数；早退出 lane 不应使仍活跃的其它 lane 提前结束。
 
@@ -18,7 +18,7 @@ U04 的设备解释器已经能以同一个 PC 对 32 个 lane 执行无条件�
 
 本单元新增受检的控制流子集；grid 固定为 1×1×1、block 为 32×1×1、shared 为 0。CTA 共享存储、浮点、scoreboard、用户流与 GPUVA 分别由后续单元接入；本章执行器按软件最小 PC 顺序运行。`examples/tutorial/development` 须逐层完成 U01–U04 前驱及本章模块，再运行同一累计程序。该程序可分别配置一张或六张卡，设备数只改变拓扑。
 
-## 从 U04 产物精确增加活跃路径与统计字段
+## 活跃路径与统计字段
 
 本页给出 `examples/tutorial/development/device/tu_simt.h` 的一段完整文件、`device/tu_device.c` 的十段完整文件，以及 `device/tu_simt.c` 的六段完整文件；同一路径片段按编号拼接后覆盖该文件。U05 没有新内核提交格式，U04 的 `dispatch.c`、U03 的 DMA ring 继续沿用；控制流是设备解释器内部的状态变化。`support/tu_device_abi.h` 已由本项目作为跨 RVOS/QEMU 的只读私有寄存器表提供，使用其中三个 U05 offset 即可，不要在两侧另外复制魔数。先给 `tu_simt.h` 的局部统计结构加两字段，使设备 reset/本次 DISPATCH 清零时有明确对象。
 
@@ -556,7 +556,7 @@ type_init(tu_device_register)
 
 这些 offset 位于 BAR0 既有 1 MiB 窗口，只读计数保持私有观察用途。未知寄存器写入返回设备错误，split/full/issue 只由解释器事件更新。固定测试联合核对 counter、逐 lane 结果、faultseq 与 IRQ。每张 QOM 卡独立保存 `simt_stats`，六卡同 offset 的 MMIO 读取各自对应本卡执行。
 
-## 把单公共 PC 改成真实同 PC 活跃组
+## 同PC活跃组
 
 下面六段按编号拼接为完整的 `examples/tutorial/development/device/tu_simt.c`，覆盖 U04 同名文件。完整源码也展示了前驱已有的小端字读写和 LW/SW 范围检查，读者不必从其它文件补齐未展示的函数。U05 的变化集中在每 lane PC、活跃组调度、B-type 解码与局部 EBREAK。它实现单 warp 的软件路径顺序，不能由代码形状推导 NVIDIA、AMD 或 Intel 的硬件重汇合时序。
 
@@ -874,7 +874,7 @@ EBREAK 只清当前 issue mask 的活跃位，下一轮继续处理其他 PC 的
 
 非 branch 指令在本组 lane 执行后写同一个下一 PC；branch 则已经为各 lane 分别写 taken/fallthrough 地址。一次 issue 中两种结果都出现才累计 SPLITS，并记住后续可观察全 mask 的前置条件。循环退出时再查所有活跃位为零，否则是预算耗尽而非成功。解释器仍只返回 bool，故障 seq、sticky error 与中断由上一单元的设备 ring 统一维护。
 
-## 源码入口与两份真正执行的 RV32 程序
+## RV32双程序入口
 
 固定入口 `tests/units/u05.c:tu_test_unit05` 由 `support/tu_main.c` 在 S00–S04 均返回 0 后调用。`control_flow.S` 与 `branch_probe.S` 编成 RV32I+Zicsr ELF32，构建器抽取 `.text` 并嵌入 RV64 内核只读对象。U05 通过 `tu_dispatch_upload` 将字节以 PCI DMA 送入各卡 BAR2，再由 `tu_dispatch_launch` 提交 DISPATCH。设备端 `tu_simt.c` 执行分支并写出结果，guest C 负责 D2H 后比较目标数组。
 
@@ -906,7 +906,7 @@ tu_puts("TU UNIT PASS unit=05\n");
 
 这些值都是同一卡 BAR2 内部偏移，避开 `0x10000` 的 U03 命令环，也落在 U02 当前 CPU 已映射的首 16 MiB。正向代码与数组经 H2D/D2H PCI DMA 搬运；负例在已上传代码区直接注入坏指令，专门检查设备拒绝。每卡偏移相同但 backing 独立，因此六卡按 ordinal 加不同输入基数发现错误别名。descriptor 的 `kernel_addr` 在 DISPATCH opcode 下表示代码 VRAM offset，在 DMA opcode 下表示 guest 物理地址。
 
-## 控制流状态：谁还活着，谁待在哪个 PC
+## 活跃状态与待执行PC
 
 条件 branch 对当前活跃组的每个 lane 独立比较寄存器，taken 与 fallthrough lane 得到不同的下一 PC。解释器保留每 lane PC 和退出状态，下一轮选择仍活跃 lane 中数值最小的 PC，把同 PC 的 lane 组成当前 mask，统一取指、解码一次，再只对该 mask 执行。`EBREAK` 只退出当前 mask，不能在第一个 lane 到达时直接返回整个 dispatch 成功。只有所有 lane 都退出，命令才可发布成功 fence 和 KERNEL_DONE；坏编码、越界或预算耗尽则必须走 KERNEL_FAULT。
 
@@ -923,7 +923,7 @@ while (there is an active lane):
 
 独立 `UNIT=04` 镜像以 `TU_STAGE=4` 编译解释器，保持 128 步预算；`UNIT=05` 累计镜像以 `TU_STAGE=5` 编译，同镜像中的所有 DISPATCH（包括先跑的 U04 固定程序）都使用 4096 次有界 issue 预算。这个界限让 `jal x0,0` 或循环条件编码错误有界返回 KERNEL_FAULT。一次 issue 指一个 PC 与一组活跃 lane 的指令执行；`ISSUES` 计数核对模型取指分组。预算耗尽留下 fault seq 且不推进成功 fence，已写过的 VRAM 内容可部分保留。
 
-### 用三组 PC 推演一次前向汇合
+### 三组PC前向汇合
 
 假设奇 lane 走较低地址的 fallthrough，偶 lane 跳到更高地址 `.Leven`。奇组执行加 11 后用 JAL 把下一 PC 设成更后面的 `.Lparity_join`；此时偶组的 `.Leven` PC 比汇合点小，最小 PC 规则先处理偶组。偶组内部再被 `lane&3` 分成两路；两路完成以后，其待执行 PC 都到 `.Lparity_join`。在没有 lane 退出的这一刻，32 个 lane 的 PC 相同，当前 mask 可以重新成为 `0xffffffff`，而不是先到者独自越过汇合点。
 
@@ -948,7 +948,7 @@ imm = tu_sext(((ins >> 31) << 12) |
 
 这段是 `reference/device/tu_simt.c` 的 B-type immediate 还原式，低位恒为零；`tu_sext` 在 32 位位型上做符号扩展。固定坏指令 `0x00000163` 的 BEQ 为所有 lane taken，目标 `PC+2`，因当前设备只接受 32 位未压缩指令而必须 fault。若不检查目标对齐，解释器下一轮可能从半个指令位置读取随机字节，故障点会晚于真正原因。正常前向 branch 与后向有限循环都复用这条公式，不能为了让测试通过对某个 label 特判。
 
-### 活跃 mask、退出与 32 位移位的边界
+### 活跃mask与退出
 
 32-lane warp 的完整参与者 mask 是 `0xffffffff`，不能在 C 中写 `(1U<<32)-1`，因为左移等于类型宽度未定义。每个 lane 的 bit 用 `1U<<lane`，其中 lane 只取 0..31；退役时清对应 bit，直到 live_mask 为零才允许 `tu_simt_execute` 返回 true。`EBREAK` 不改已退出 lane 的寄存器或 PC，也不再让它参与后续最小 PC 选择。这样 lane0 提前结束后，其他 31 个 lane 仍需完成尾部 SW，固定测试的 `+1` 差异会观察到。
 
@@ -962,7 +962,7 @@ imm = tu_sext(((ins >> 31) << 12) |
 
 这张表将“路径暂停”“局部退出”和“全 warp 成功”分开。若某一组在循环内多次回到低 PC，另一组可能暂时等待较高 PC，但预算保证这种等待有界；本阶段不保证公平并行调度或硬件延迟。若一个坏 lane 在其它 lane 写 VRAM 之后才 fault，部分写可以保留；成功 fence 仍必须保持旧值，调用者才能把结果视为失败。正是这种非事务性边界，要求失败后 reset 确认再释放 DMA staging 页。
 
-## 正向程序让分歧、嵌套和早退都影响结果
+## 分歧嵌套与早退
 
 `control_flow.S` 先从参数表取 A/C 偏移，用 `mhartid` 计算每 lane 的四字节元素位置，并读取自己的 A 值。第一层以 lane 奇偶分支：奇 lane 加 11，偶 lane 加 3；偶路径内部再以 `lane&3` 分支，四的倍数额外加 7，其余偶 lane 额外加 5。两层前向路径最终到同一标签，再进入 `(lane&3)+1` 次的有限循环，每次加 2。它先把中间值 SW 到 C，然后 lane0 经较低 PC 的 EBREAK 退出，其他 lane 再加 1 并第二次 SW；早退出错误会使非零 lane 留在旧值。
 
@@ -996,7 +996,7 @@ addi t2, t2, 7
 
 表中的 lane31 A 可由 `5000+274+279=5553` 直接复核，其它行也按同一公式计算。固定代码比较每轮每张卡全部 32 项；表中四项帮助定位数值不符。若第一层 parity 写反，lane1 与 lane2 的差异会变；若循环次数全当 1，lane3/31 会错；若 EBREAK 把整个 warp 当成功，非零 lane 尾部少 1。多个条件分别影响结果，使同一个 PASS 有明确的因果覆盖。
 
-## 第二程序把六种 branch 比较分开
+## 六种branch比较
 
 `branch_probe.S` 以 `t3=lane-16` 生成正负边界，逐一执行 BEQ、BNE、BLT、BGE、BLTU、BGEU。后四者使用同一 `t3` 却按 signed 或 unsigned 比较：lane0..15 的 `t3` 在 signed 视角为负数，在 unsigned 视角接近 `2^32`。每条 taken 路径给输出累加不同权重 1、2、4、8、16、32，最后再加参数表中的 per-card/per-round bias。这样任何一类 branch 被误解成另一类，至少一个 lane 的输出会不同。
 
@@ -1008,7 +1008,7 @@ addi t2, t2, 7
 
 实际输出还要加 `bias=ordinal*4096 + round*101`，故单卡两轮与六卡不同 ordinal 都不会被同一常数蒙混。表中的比较权重来自真实 RV32 `branch_probe.S`，不由 host 在设备执行路径上直接填 C；host 只在 D2H 后计算预期。`BLTU` 对负数位型的比较结果正好与 `BLT` 不同，是此程序最重要的 signed/unsigned 证据。它与第一程序共用同一 U03 ring、DMA 与 U05 分组解释器，仍是一份 U05 累计程序中的两段固定 GPU 代码。
 
-## 私有统计、fence 与 IRQ 各证明一层
+## 统计fence与IRQ
 
 `support/tu_device_abi.h` 在 BAR0 现有 1 MiB 内保留三个只读 u32 字：`0xF0000` 为 SPLITS，`0xF0004` 为 FULL_MASK_AFTER_SPLIT，`0xF0008` 为 ISSUES。它们在每次 DISPATCH 和设备 reset 时清零，是 U05 私有观察口，不设置生产 capability 位。内核在 control-flow dispatch 成功 fence 后、下一次 DISPATCH 前读取三项，要求都大于零；probe 至少要求 SPLITS 与 ISSUES 大于零。若过早读取，可能拿到上一次程序的值；若等第二程序执行后再读，第一程序的前向汇合证据会被覆盖。
 
@@ -1024,7 +1024,7 @@ if (!*tu_u05_reg(ring, TU_REG_SIMT_SPLITS) ||
 
 每卡正向开始前，测试 ACK 代码上传的 DMA_DONE，只 enable KERNEL_DONE|ERROR，然后记 ISR hit。两轮 control-flow 与 probe 均经真实 DISPATCH，最后要求该卡 hit 增长；这样不能把先前代码 H2D 的 DMA 中断当作 kernel 完成。即使有 IRQ hit，仍要要求同代成功 fence、32 项结果和统计项；INTx、fence、数值分别来自不同层。U05 仍沿用 U03 的有界轮询 wait 与 S 态 ISR，不是已实现用户 Task 睡眠/唤醒。
 
-## 四种错误程序不能推进成功 fence
+## 错误程序与成功fence
 
 固定负例把四个真实 RV32 指令字依次经 H2D 上传到 `0x87000`，再提交格式合法的 DISPATCH。两条 branch 使用未定义的 funct3=2/3；一条 `BEQ x0,x0,+2` 必然 taken 但目标未按四字节对齐；最后 `JAL x0,0` 由 U05 的 4096 issue 上限终止。每例先记成功 `COMPLETED_SEQ`，随后要求 `GPGPU_ERR_KERNEL_FAULT`、`FAULT_SEQ` 等于本次 seq、完成值保持、`tu_ring_wait` 非零。负例由 ring 接纳合法 descriptor 后进入设备解释器，再由设备发布故障。
 
@@ -1037,7 +1037,7 @@ if (!*tu_u05_reg(ring, TU_REG_SIMT_SPLITS) ||
 
 每例失败后重新 `tu_ring_init`，它先 reset 并确认 generation 增长，再重新配置环；统计三字也应读回零。若不 reset，首例留下的 sticky error 可能让后三例不执行就返回失败，形成假通过。若 reset 确认失败，统一收尾保留尚可能被设备访问的 DMA staging 页并报 cleanup FAIL，不能因测试期待负例而忽略所有权。解释器允许故障前部分 VRAM store 已发生，但绝不允许发布本错误命令的成功 fence。
 
-### 统一收尾为何先逐卡 reset，再归还一页 RAM
+### 逐卡reset与RAM归还
 
 `tu_test_unit05` 持有一个 `DmaBuffer` staging 页，正向 H2D 和 D2H 反复复用它；程序上传 helper 另有自己的短生命周期页。测试在进入某卡初始化前设置该卡的 `ring->card` 并记录 ring_count，因此中途失败也知道哪些 ring 可能触达这页。统一 `done` 遍历所有已关联的 ring，逐卡 `tu_ring_reset`，只有全部确认 generation 变化并完成 acquire 后，才 `dma_free_pages`。任何一张卡 reset 失败就保留页并打印 cleanup FAIL，而不为了“无内存泄漏”造成设备写已释放页。
 
@@ -1056,7 +1056,7 @@ dma_free_pages(&page);
 
 这是 `tests/units/u05.c` 的失败与成功共同出口。`tu_ring_wait` 超时后先执行 U03 reset，确认 QEMU BH 已取消、错误与 IRQ 清除、generation 前进，再回收 DMA 页。程序上传 helper 若自身 DMA wait 失败，也按它持有的页单独执行这套收尾；外层测试页由测试函数负责。若 reset 无法确认设备静止，页继续保留并返回清理失败。
 
-### 自行实施时沿哪些函数边界推进
+### 函数边界与实施
 
 先在开发版 `tu_simt.c` 保留 U04 无分歧程序的数值和错误语义，再为 U05 累计镜像增每 lane PC、live mask 与统一 4096 issue 预算；独立 `UNIT=04` 镜像仍编出 128 步配置。随后实现 B-type 还原及六种 funct3，在一次 branch 中只按当前 issue mask 更新各 lane PC；下一个最小 PC 从仍活跃的 lane 中选择。完成局部 EBREAK 与全体退役后，再加三个 BAR0 只读计数，确保每次 DISPATCH/reset 清零。`tu_device.c` 在解释器 true 时更新 completed/KERNEL_DONE，在 false 时记录 KERNEL_FAULT 并停止当前 ring；fence 的唯一发布点仍在设备环。
 
@@ -1071,7 +1071,7 @@ dma_free_pages(&page);
 
 这些边界与固定测试各有对应断言：两份程序集正向数值、三个统计项、四条坏指令、KERNEL_DONE hit 与 reset 清零。若只写 branch decode 而保留 U04 的单一 PC，奇偶路径无法同时存在；若只实现 lane PC 而忽略共同取指，统计可能看似有 split 但违反当前模型定义。固定测试为开发版提供可复核的输出，不会代替源码中的所有错误检查。每次修改后应在同一 U05 累计构建中重跑 U04 前驱，确认新增分歧没有破坏旧无分歧程序。
 
-### RV32 分支编码与软件活跃 mask
+### RV32分支与活跃mask
 
 [RISC-V RV32I 规范](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)给出 B-type immediate 布局以及 BEQ/BNE、signed BLT/BGE 和 unsigned BLTU/BGEU 的语义；U05 按这些编码规则解释当前指令字。[NVIDIA CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html)提供 warp lane 与活跃 mask 的概念参照。U05 的实际路径顺序由软件最小 PC 调度定义，受检指令集合以 `tu_simt.c` 的译码和固定负例为准。硬件重汇合或吞吐分析属于另一种执行口径。
 
@@ -1079,7 +1079,7 @@ dma_free_pages(&page);
 
 对开发版的实现验收可按“源字节、执行状态、结果、错误、回收”五层记录：两份 RV32 blob 及其编译来源、split/full/issue 当前值、32 项输出、四例 faultseq/完成水位，以及所有卡 reset 后 staging 页释放。任何一层缺失都不能由另一个层的 PASS 文本补上。若发现反例，只定位这一层并保留本轮 serial/source fingerprint，不更改独立 U04 的 128 步配置，也不削弱 U05 累计镜像里旧程序仍须 fault 的判断。这份记录仍属于一个 U05 程序的可复现证据，而非五个独立“任务完成”标记。
 
-## 在同一个 U05 程序上看两种拓扑
+## U05双拓扑
 
 先在自己的 Ubuntu 24.04 fork 中完成 development 的前驱 TODO、当前 U05 设备控制流模块，再用一张卡和六张卡复现。`PROFILE=reference` 选择对照实现，可用于判断固定测试本身与公开依赖是否正常；development 未完成时必须非零，不能悄悄回退到 reference 或生产设备。内部设备选择宏仍为 `TU_STAGE=5`，外层 `UNIT=05` 选择这份累计固件与独立 QEMU 端点，不把五个前驱阶段分别算作五个新程序。
 

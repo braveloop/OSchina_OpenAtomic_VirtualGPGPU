@@ -4,7 +4,7 @@
 
 本页从当前参考树选取完整关键函数，超过 60 行的函数按控制流边界连续分段。完整源文件可下载；当前文件包含后继 Pool、双引擎分支，但 U14 构建仅启用其对应条件。固定 `tests/units/u14.c` 与 `tests/user/u14.c` 检查真实页表、故障字段和资源清理。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 设备的 VM 步进器、内核映射发布和 GPUVA 保留分别处在不同文件。下载链接指向当前完整参考文件，下面只展开可直接核查因果的函数，不把这些代码块当作整文件覆盖材料。
 
@@ -21,7 +21,9 @@
 
 Context、页表根与 generation 在提交时组成同一快照；设备 Worker 不在执行过程中反复读取可能变化的配置寄存器。无 VM 标志的前驱命令仍按自身地址合同运行。
 
-### `tu_vm_capture` · `device/tu_vm.c`
+### VM 配置快照
+
+`device/tu_vm.c` 的 `tu_vm_capture` 固定所选 Context 的页表根和代际；捕获失败必须形成故障身份，不能退回 identity 地址执行。
 
 ```c
 bool tu_vm_capture(const TuVmConfig configs[TU_VM_MAX_CONTEXTS],
@@ -63,7 +65,9 @@ bool tu_vm_capture(const TuVmConfig configs[TU_VM_MAX_CONTEXTS],
 
 捕获入口从被选 Context 取得启用状态、根地址和代际，并按命令标志决定是否走翻译。失败同时准备故障身份，不能退化为 identity 地址悄悄执行。成功快照供整条 Worker 命令持有，不再从实时配置拼新根。
 
-### `tu_vm_submit_inner` · `kernel/gpu_vm.c`
+### VM 提交校验
+
+`kernel/gpu_vm.c` 的 `tu_vm_submit_inner` 在提交前核 owner、Context、页表状态和执行几何，拒绝未启用或已 poisoned 的空间。
 
 同一函数，第 1/2 段。
 
@@ -145,7 +149,9 @@ static int tu_vm_submit_inner(TuTask *owner, u64 context_handle,
 
 描述符编码代码和参数 GPUVA、grid/block、shared 与 Context 标志后交 Ring 接受。只有真实接受才返回序号；失败归还 Context，不把软件构造的描述符当成已运行 Kernel。U27 引擎票据分支在当前源码可见，但不属于 U14。
 
-### `tu_gpu_vm_submit` · `kernel/gpu_vm.c`
+### GPU VM 提交
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_submit` 把受信调用者的 Context 与 GPUVA 交给内部提交路径；执行结果仍由 Ring 完成或故障状态决定。
 
 ```c
 int tu_gpu_vm_submit(TuTask *owner, u64 context_handle, u64 code_va,
@@ -167,7 +173,9 @@ int tu_gpu_vm_submit(TuTask *owner, u64 context_handle, u64 code_va,
 
 取指需要 X，数据读需要 R，数据写需要 W；错误类型与首次访问地址由设备实际 walker 锁存。试探性读取不能污染 TLB 命中计数或首次 fault。
 
-### `tu_vm_required_pte` · `device/tu_vm.c`
+### 所需页表项检查
+
+`device/tu_vm.c` 的 `tu_vm_required_pte` 根据读、写或取指选择叶 PTE 的 R、W、X 位，无效访问类别不能被默认为读许可。
 
 ```c
 static uint32_t tu_vm_required_pte(uint32_t access)
@@ -186,7 +194,9 @@ static uint32_t tu_vm_required_pte(uint32_t access)
 
 根据访问类别选择叶 PTE 必需的 R、W 或 X 位，不能把任意一位当成全面授权。无效访问类别不会被合并成读许可。walker 后续仍需核 PTE 有效和叶子形状。
 
-### `tu_vm_record_fault` · `device/tu_vm.c`
+### VM 故障记录
+
+`device/tu_vm.c` 的 `tu_vm_record_fault` 只写入首次错误的地址、Context、访问类别和原因，后续失败不得覆盖最初的故障身份。
 
 ```c
 static void tu_vm_record_fault(TuVmFault *fault, uint32_t context,
@@ -205,7 +215,9 @@ static void tu_vm_record_fault(TuVmFault *fault, uint32_t context,
 
 故障记录只有在尚无首次错误时写入 VA、Context、访问种类与原因。后来同一命令的访问失败不能覆盖首错身份。调用方仍须把该故障与真正提交的命令序号绑定。
 
-### `tu_vm_walk` · `device/tu_vm.c`
+### VM 页表步进
+
+`device/tu_vm.c` 的 `tu_vm_walk` 从快照根逐层读取页表，分别校验显存范围、目录格式与叶项权限，并为失败留下具体原因。
 
 同一函数，第 1/2 段。
 
@@ -290,7 +302,9 @@ walker 从快照根计算 L1 位置，逐层核显存范围、有效位和非叶
 
 得到 L2 叶后核目标访问权限及物理页是否在 BAR2 backing 内，再形成物理地址。失败不输出可供取指的地址，也不把坏叶缓存为成功 TLB 项。每次翻译以本命令快照的 Context 和 generation 为边界。
 
-### `tu_vm_translate` · `device/tu_vm.c`
+### VM 地址翻译
+
+`device/tu_vm.c` 的 `tu_vm_translate` 先检查访问跨度，再以 Context、代际、VPN 和权限匹配 TLB，避免旧映射命中当前请求。
 
 同一函数，第 1/2 段。
 
@@ -393,7 +407,9 @@ bool tu_vm_translate(const TuVmRun *run, uint64_t va, uint32_t bytes,
 
 内核侧先把 VA 范围和 BO backing 归到同一 Context，再构造与发布页表。软件映射数组、影子页表和设备配置必须按成功边界一致更新。
 
-### `tu_gpuva_reserve_inner` · `kernel/gpuva.c`
+### GPUVA 内部预留
+
+`kernel/gpuva.c` 的 `tu_gpuva_reserve_inner` 校验 owner、Context、64 KiB 对齐及半开区间重叠，成功后才发布槽位和 generation。
 
 同一函数，第 1/2 段。
 
@@ -473,7 +489,9 @@ static int tu_gpuva_reserve_inner(TuTask *owner, u64 context_handle,
 
 成功区间记录所属 Context 和设备，用作后续映射取得的边界。失败不占用 VA 表槽，也不留下可被旧句柄复用的半记录。Pool 私有保留在高单元版本门控内。
 
-### `tu_gpu_vm_map_inner` · `kernel/gpu_vm.c`
+### GPU VM 内部映射
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_map_inner` 先取得 Context、VA 和 BO 引用，并检查整段范围与权限；身份不符时不能写任何 PTE。
 
 同一函数，第 1/3 段。
 
@@ -671,7 +689,9 @@ release_new:
 
 成功发布后才把映射加入软件账本并保留对象租约。失败路径按实际取得顺序退引用，不能以“未增加用户可见句柄”为由丢弃页表 backing。当前版本额外资源 hold 条件不倒算为 U14 已有能力。
 
-### `tu_vm_publish` · `kernel/gpu_vm.c`
+### VM 配置发布
+
+`kernel/gpu_vm.c` 的 `tu_vm_publish` 要在旧页表访问静止后写入候选 ROOT 和 GENERATION，并确认控制位与失效动作才算发布完成。
 
 同一函数，第 1/2 段。
 
@@ -755,7 +775,9 @@ static int tu_vm_publish(TuVmSpace *space, u64 address, u64 bytes)
 
 解除映射同样需要旧设备访问静止，不能先释放 BO 再试图禁用叶 PTE。真实故障不推进成功 completed 越过 fault seqno，恢复必须与引用静止建立因果关系。
 
-### `tu_gpu_vm_unmap_inner` · `kernel/gpu_vm.c`
+### GPU VM 内部解映射
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_unmap_inner` 只接受同 owner、同 Context 的完整映射，设备仍可能访问旧页表时不会回收 backing。
 
 同一函数，第 1/3 段。
 

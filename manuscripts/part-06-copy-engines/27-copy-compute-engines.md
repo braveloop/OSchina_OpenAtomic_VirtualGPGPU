@@ -6,7 +6,9 @@
 
 本章的 Copy/Compute 命令和票据字段由 tutorial 私有 `tu_engine_abi.h` 定义，设备内存访问由 `tu_memory.h/.c` 实现。配套源码可核对：{download}`tu_engine_abi.h <../../examples/tutorial/support/tu_engine_abi.h>`、{download}`tu_memory.h <../../examples/tutorial/reference/device/tu_memory.h>`、{download}`tu_memory.c <../../examples/tutorial/reference/device/tu_memory.c>`。
 
-### private engine ABI：当前 `support/tu_engine_abi.h` 第 1–57 行
+### 双引擎私有协议
+
+`support/tu_engine_abi.h` 第 1–57 行定义 Copy/Compute 引擎号、8 项接纳窗口、只读 MMIO 偏移和 trace 字段，固定两端共用的私有协议。
 
 > **示意片段**：说明 Copy/Compute Worker 共用命令 ABI 的字段和访问权限边界。
 
@@ -72,7 +74,9 @@ _Static_assert(__builtin_offsetof(TuEngineTrace, stamp) == 0 &&
 
 这份私有头冻结两个引擎、8 项软件窗口及只读 MMIO 偏移。高水位记录本次 Reset 代际内设备真正同时接纳过的最大项数；重叠计数只在 Copy 与 Compute 的真实时间区间严格相交且 Copy 先结束后递增，二者都由 Reset 清零。64B trace 逐字段静态断言布局，用户代码不能修改这些观测寄存器。ORDERED 位仅供项目内部的旧式提交路径使用，不改变生产共享命令结构。
 
-### physical memory API：当前 `device/tu_memory.h` 第 1–27 行
+### 物理显存访问接口
+
+`device/tu_memory.h` 第 1–27 行声明受 stripe 锁保护的物理显存读、写、复制与定宽访问接口，地址单位是 BAR2 偏移。
 
 ```c
 #ifndef TU_MEMORY_H
@@ -106,7 +110,9 @@ bool tu_memory_store32(TuMemory *memory, uint64_t at, uint32_t value);
 
 物理显存助手把 load、store 和 Copy 统一到 stripe 保护下。其地址单位是设备 BAR2 物理偏移，不是用户 GPU VA。每次最多处理一段 4KiB 有界片段。
 
-### stripe selection：当前 `device/tu_memory.c` 第 12–25 行
+### 条带选择
+
+`device/tu_memory.c` 第 12–25 行把触及的物理页映射为去重、升序的 stripe 编号，为双端 Copy 建立一致锁序。
 
 ```c
 static void tu_memory_add(uint32_t stripes[4], uint32_t *count, uint64_t page)
@@ -127,7 +133,9 @@ static void tu_memory_add(uint32_t stripes[4], uint32_t *count, uint64_t page)
 
 每张实际物理 4KiB 页映射到一把 stripe 锁。插入时去重并保持升序，所以双端 Copy 最多锁四把且无锁序反转。锁粒度由真实物理页决定。
 
-### page stripes：当前 `device/tu_memory.c` 第 27–33 行
+### 页条带布局
+
+`device/tu_memory.c` 第 27–33 行收集非对齐片段的首末物理页；源和目标各调用一次即可覆盖最多四页。
 
 ```c
 static void tu_memory_pages(uint32_t stripes[4], uint32_t *count,
@@ -141,7 +149,9 @@ static void tu_memory_pages(uint32_t stripes[4], uint32_t *count,
 
 一个非对齐片段可能碰到两张物理页。该函数把首末两页的 stripe 都纳入集合。源和目标各调用一次即可覆盖 D2D 的四页上界。
 
-### sorted lock：当前 `device/tu_memory.c` 第 35–40 行
+### 顺序加锁
+
+`device/tu_memory.c` 第 35–40 行按 stripe 升序取得锁，防止反向 D2D 在两组物理页之间形成锁环。
 
 ```c
 static void tu_memory_lock(TuMemory *memory, const uint32_t stripes[4],
@@ -154,7 +164,9 @@ static void tu_memory_lock(TuMemory *memory, const uint32_t stripes[4],
 
 取得锁严格按升序，避免两个方向相反的 D2D 形成环。锁内只做显存内存访问。PCI DMA 或 worker pool 锁不能在这里嵌套。
 
-### reverse unlock：当前 `device/tu_memory.c` 第 42–47 行
+### 逆序解锁
+
+`device/tu_memory.c` 第 42–47 行按取得顺序的逆序释放 stripe 锁，之后才可重新进入 Worker 汇总锁。
 
 ```c
 static void tu_memory_unlock(TuMemory *memory, const uint32_t stripes[4],
@@ -167,7 +179,9 @@ static void tu_memory_unlock(TuMemory *memory, const uint32_t stripes[4],
 
 释放锁按取得顺序的逆序进行。完成这一步后才允许重新进入 worker 汇总锁。它不修改 GPU 的模型 cycle 计数。
 
-### physical read：当前 `device/tu_memory.c` 第 63–74 行
+### 物理显存读取
+
+`device/tu_memory.c` 第 63–74 行先核物理跨度，在 stripe 锁内拷出显存数据；D2H 的 PCI DMA 写仍在锁外。
 
 ```c
 bool tu_memory_read(TuMemory *memory, uint64_t at, void *out, uint32_t bytes)
@@ -186,7 +200,9 @@ bool tu_memory_read(TuMemory *memory, uint64_t at, void *out, uint32_t bytes)
 
 读路径先验证物理 span，再锁住实际触及的页 stripe。拷到临时缓冲后立刻解锁。D2H 随后的 pci_dma_write 在锁外执行。
 
-### physical write：当前 `device/tu_memory.c` 第 76–88 行
+### 物理显存写入
+
+`device/tu_memory.c` 第 76–88 行检查输入与显存范围，并在 stripe 锁内写 VRAM；H2D 的 PCI DMA 读先在锁外完成。
 
 ```c
 bool tu_memory_write(TuMemory *memory, uint64_t at, const void *source,
@@ -206,7 +222,9 @@ bool tu_memory_write(TuMemory *memory, uint64_t at, const void *source,
 
 写路径先确认输入缓冲与显存范围有效。真实显存写入处于 stripe 锁保护下。H2D 的 pci_dma_read 必须先在锁外完成。
 
-### physical copy：当前 `device/tu_memory.c` 第 90–104 行
+### 物理显存复制
+
+`device/tu_memory.c` 第 90–104 行合并源、目标页的 stripe 锁，在一组排序锁内完成已翻译物理地址的 D2D 搬运。
 
 ```c
 bool tu_memory_copy(TuMemory *memory, uint64_t source, uint64_t destination,
@@ -228,7 +246,9 @@ bool tu_memory_copy(TuMemory *memory, uint64_t source, uint64_t destination,
 
 D2D 同时收集源和目的的 stripe，再在一组排序锁内搬运。两个非对齐端点最多涉及四个物理页。该函数只处理已由 VM walker 校验的物理位置。
 
-### 32-bit load：当前 `device/tu_memory.c` 第 106–115 行
+### 三十二位读取
+
+`device/tu_memory.c` 第 106–115 行将受锁读取的四字节组装为 little-endian 32 位值，供 SIMT 取指或 LW 使用。
 
 ```c
 bool tu_memory_load32(TuMemory *memory, uint64_t at, uint32_t *value)
@@ -245,7 +265,9 @@ bool tu_memory_load32(TuMemory *memory, uint64_t at, uint32_t *value)
 
 SIMT 取指或普通 LW 可经这条 32 位 little-endian 读取。底层 read 完成后才组装字节。失败不返回未经验证的显存内容。
 
-### 64-bit load：当前 `device/tu_memory.c` 第 117–128 行
+### 六十四位读取
+
+`device/tu_memory.c` 第 117–128 行以同样的 stripe 保护读取完整八字节，并组装供 VM walker 使用的 64 位 PTE。
 
 ```c
 bool tu_memory_load64(TuMemory *memory, uint64_t at, uint64_t *value)
@@ -264,7 +286,9 @@ bool tu_memory_load64(TuMemory *memory, uint64_t at, uint64_t *value)
 
 VM 页表项用 64 位 little-endian 读，经过相同的 stripe 保护。每次读取都以完整 8 字节为单位。它不把 PTE 的权限检查移到内存助手里。
 
-### 32-bit store：当前 `device/tu_memory.c` 第 130–136 行
+### 三十二位写入
+
+`device/tu_memory.c` 第 130–136 行将 SW/FSW 的 32 位值拆成四个 little-endian 字节，再交给通用显存写口。
 
 ```c
 bool tu_memory_store32(TuMemory *memory, uint64_t at, uint32_t value)
@@ -278,11 +302,13 @@ bool tu_memory_store32(TuMemory *memory, uint64_t at, uint32_t value)
 
 SW 和 FSW 把 32 位值编码为四个 little-endian 字节。实际写入调用受锁保护的通用 write。地址合法性仍由先前设备与 VM 路径决定。
 
-## Worker 的真实 Compute 区间
+## Worker计算区间
 
 完整当前源码：{download}`tu_worker.c <../../examples/tutorial/reference/device/tu_worker.c>`。
 
-### Compute trace publish：当前 `device/tu_worker.c` 第 10–25 行
+### 计算追踪发布
+
+`device/tu_worker.c` 第 10–25 行在 pool 锁内发布 Compute trace，stamp 由奇到偶，供读者识别完整同代快照。
 
 ```c
 static void tu_worker_trace_publish(TuWorkerPool *pool,
@@ -305,7 +331,9 @@ static void tu_worker_trace_publish(TuWorkerPool *pool,
 
 Compute trace 更新在 worker pool 锁内完成，stamp 先奇后偶。读者须在前后取同一个偶数 stamp，并匹配代际与作业。单靠原子 stamp 包住无锁字段读写并不成立。
 
-### Compute trace read：当前 `device/tu_worker.c` 第 27–32 行
+### 计算追踪读取
+
+`device/tu_worker.c` 第 27–32 行以 pool 锁复制 Compute trace 字段，避免 MMIO 读取普通 payload 时与 Worker 写入竞争。
 
 ```c
 void tu_worker_trace_read(TuWorkerPool *pool, TuEngineTrace *out)
@@ -318,7 +346,9 @@ void tu_worker_trace_read(TuWorkerPool *pool, TuEngineTrace *out)
 
 设备 MMIO 读取 Compute 记录时通过同一 pool.lock 复制字段。这样不会与 worker 同时写普通 payload 字段而产生数据竞争。跨多个 MMIO 读仍需用户自己核前后 stamp。
 
-### Compute trace invalidate：当前 `device/tu_worker.c` 第 34–44 行
+### 计算追踪失效
+
+`device/tu_worker.c` 第 34–44 行在 Reset 时更新 trace 的 generation 与 stamp，使旧观察值不能伪装成新作业。
 
 ```c
 void tu_worker_trace_invalidate(TuWorkerPool *pool,
@@ -336,7 +366,9 @@ void tu_worker_trace_invalidate(TuWorkerPool *pool,
 
 Reset 失效记录也要更新 stamp，不能把它重置为可复用的零。旧 generation 的观察值因此不会伪装成新作业。该函数不承担 worker join。
 
-### worker execution（第 1/2 段）：当前 `device/tu_worker.c` 第 86–141 行
+### 工作线程执行（上段）
+
+`device/tu_worker.c` 第 86–141 行的工作线程执行上段在 pool 锁下取命令和 VM 快照，随后释放锁再进入 CTA 运算。
 
 > **示意片段**：说明 Worker 出队后执行作业、写回结果并唤醒等待者。
 
@@ -401,7 +433,9 @@ static void *tu_worker_thread(void *opaque)
 
 worker 先从 pool.lock 下取得已接受命令与 VM 快照，记录本代任务身份。计算期间要释放 pool.lock，SIMT 才能取得物理 stripe。第一段先准备本次执行状态，下一段完成真正的 CTA 运算。
 
-### worker execution（第 2/2 段）：当前 `device/tu_worker.c` 第 142–196 行
+### 工作线程执行（下段）
+
+`device/tu_worker.c` 第 142–196 行的工作线程执行下段在 pool 锁外算 CTA，汇总结果才重取锁并发布 begin/end trace。
 
 > **示意片段**：说明 Worker 出队释放池锁后执行命令，避免持锁覆盖计算期。
 
@@ -465,7 +499,9 @@ worker 先从 pool.lock 下取得已接受命令与 VM 快照，记录本代任�
 
 真实 CTA 执行在 pool.lock 外进行，结果汇总才重新获取该锁。首个 worker 开始写 trace.begin，最后一个 worker 不再访问 VRAM 后才写 trace.end。完成状态通知 BQL，但 worker 不反向取得 BQL。
 
-### worker submit：当前 `device/tu_worker.c` 第 225–276 行
+### 工作线程提交
+
+`device/tu_worker.c` 第 225–276 行只在池空闲且 Reset 代际匹配时接纳命令，连同 VM 快照和引擎序号一起初始化。
 
 > **示意片段**：说明 Worker 提交时绑定命令序号、卡身份与队列容量。
 
@@ -526,7 +562,9 @@ bool tu_worker_submit(TuWorkerPool *pool, const GPGPUCommand *command
 
 提交只在 worker pool 空闲且 reset generation 允许时接受命令。命令、VM 快照、engine ordinal 和统计区一起初始化。拒绝不会制造一个假作业 trace。
 
-### worker result：当前 `device/tu_worker.c` 第 278–301 行
+### 工作线程结果
+
+`device/tu_worker.c` 第 278–301 行在 pool 锁内交出 fault 与统计；Compute 私有 done 不直接越过全局接纳前缀。
 
 ```c
 bool tu_worker_take_result(TuWorkerPool *pool, bool *faulted,
@@ -561,7 +599,9 @@ bool tu_worker_take_result(TuWorkerPool *pool, bool *faulted,
 
 完整当前源码：{download}`tu_device.c <../../examples/tutorial/reference/device/tu_device.c>`。
 
-### global prefix retire：当前 `device/tu_device.c` 第 452–465 行
+### 全局前缀退役
+
+`device/tu_device.c` 第 452–465 行只连续退役接纳窗口头部的 done，较高序号 Copy 先完成也不能越过较低 Compute。
 
 ```c
 static void tu_window_retire_prefix(TuDeviceState *card)
@@ -582,7 +622,9 @@ static void tu_window_retire_prefix(TuDeviceState *card)
 
 设备只连续退休 accepted-order 窗口头部的 done 记录。高序号 Copy 即使先完成，也不能直接覆盖较低 Compute 的全局 completed_seq。ORDERED barrier 因而仍可等待前缀真实退休。
 
-### window admission（第 1/2 段）：当前 `device/tu_device.c` 第 467–511 行
+### 接纳窗口推进（上段）
+
+`device/tu_device.c` 第 467–511 行的接纳窗口推进上段在八项窗口满时不消费 Ring 描述符，受理后才更新高水位。
 
 > **示意片段**：示意 Copy/Compute 窗口按容量与依赖状态接纳一个工作项。
 
@@ -636,7 +678,9 @@ static bool tu_window_admit_one(TuDeviceState *card)
 
 物理 Ring 有 4 槽，软件窗口总量最多 8 条；满时不消费描述符。每次真实接纳后，设备以当前 `window_used` 更新只增不减的 `window_high_water`，因此测试可以在完成以后检查八项峰值，不必由 RVOS CPU 碰巧读到瞬时八项状态。接纳先核版本、flags、opcode、代际和 VM 快照；第九次提交仍需直接得到 BUSY，并逐项证明 Ring tail、Copy accepted、trace stamp 和调用者票据都没有改变。第一段只验证与捕获，下一段才发布窗口记录和 engine ordinal。
 
-### window admission（第 2/2 段）：当前 `device/tu_device.c` 第 512–557 行
+### 接纳窗口推进（下段）
+
+`device/tu_device.c` 第 512–557 行的接纳窗口推进下段复制命令与 VM 快照，分配引擎私有序号后才推进 Ring head。
 
 > **示意片段**：说明共享窗口按 Copy/Compute 容量与依赖选择可接纳项。
 
@@ -691,7 +735,9 @@ static bool tu_window_admit_one(TuDeviceState *card)
 
 接纳完成后一次复制命令与 VM 快照，并为 Copy 或 Compute 增加私有序号。Ring head 只有此时才推进；BUSY 不得改写 tail、trace 或引用。ORDERED 保留与此前全退休的屏障关系。
 
-### Compute start：当前 `device/tu_device.c` 第 572–592 行
+### 计算引擎启动
+
+`device/tu_device.c` 第 572–592 行从 Compute 可运行队首提交 Worker；池拒绝时保留接纳记录等待下一次尝试。
 
 > **示意片段**：说明 Compute 开始前重置本次 SIMT 统计并固定执行状态。
 
@@ -721,7 +767,9 @@ static void tu_window_start_compute(TuDeviceState *card)
 
 Compute 只从本引擎可运行 FIFO 取头项。worker pool 拒绝时保留 accepted 记录，不把 BUSY 当执行终态。成功才标记 Compute active 与当前 inflight seq。
 
-### Copy payload：当前 `device/tu_device.c` 第 594–634 行
+### 复制引擎负载
+
+`device/tu_device.c` 第 594–634 行在 BQL 上执行 Copy DMA/D2D 并记录负载区间，trace 不把排队时间算进执行。
 
 > **示意片段**：说明 Copy 按方向与 opcode 选择载荷，并记录连续已写前缀。
 
@@ -771,7 +819,9 @@ static void tu_window_run_copy(TuDeviceState *card)
 
 Copy 在 BQL 上真实执行 DMA 或 D2D，记录 payload 操作的开始与结束。trace 区间包含短暂 stripe 取得开销，不包括入队等待。Compute 完成回调读取 worker 终态 trace，与同代较高全局序号的 Copy 终态 trace 比较 `compute.begin < copy.end`、`copy.begin < compute.end` 和 `copy.end < compute.end`；只有三式同时成立才递增留存计数。U27 再读取两个具体票据的终态 trace 验证同一组严格区间、输出和全局前缀，避免把只发生过某次重叠的计数误认成当前轮证明。
 
-### two-engine tick：当前 `device/tu_device.c` 第 636–658 行
+### 双引擎时钟推进
+
+`device/tu_device.c` 第 636–658 行的 tick 先接纳描述符，再分别推动 Compute 和 Copy 的活动头，并按剩余工作重排 BH。
 
 ```c
 static void tu_ring_tick_dual(void *opaque)
@@ -801,7 +851,9 @@ static void tu_ring_tick_dual(void *opaque)
 
 tick 先尝试接纳新描述符，再分别推动 Compute 和 Copy。两个引擎各只有一个活动头，软件窗口仍共享总容量。若还有可运行 Copy 或新的 Ring head，继续安排本卡 BH。
 
-### Reset ACK（第 1/2 段）：当前 `device/tu_device.c` 第 844–877 行
+### 复位确认（上段）
+
+`device/tu_device.c` 第 844–877 行的复位确认上段停止新接纳、取消 BH 并等待 Worker 停止，拒绝 generation 回绕。
 
 > **示意片段**：说明 reset ACK 等待旧代工作安静后发布新代可用状态。
 
@@ -844,7 +896,9 @@ static void tu_reset(TuDeviceState *card)
 
 Reset 先阻止新接纳、取消 BH 并让 worker 真正停止。任何 generation wrap 都拒绝公开 ACK，不把旧票据别名给新代。第一段保留清理与 join 顺序，下一段才清窗口、票据和 TLB。
 
-### Reset ACK（第 2/2 段）：当前 `device/tu_device.c` 第 878–910 行
+### 复位确认（下段）
+
+`device/tu_device.c` 第 878–910 行的复位确认下段清窗口、引擎序号与 trace，最后才公开新的 reset generation。
 
 ```c
     card->engine_accepted[TU_ENGINE_COMPUTE] = 0;
@@ -888,7 +942,9 @@ Reset 先阻止新接纳、取消 BH 并让 worker 真正停止。任何 generat
 
 完整当前源码：{download}`ring.c <../../examples/tutorial/reference/kernel/ring.c>`。
 
-### engine publish：当前 `kernel/ring.c` 第 319–327 行
+### 引擎完成发布
+
+`kernel/ring.c` 第 319–327 行在提交后返回 generation、engine 与私有 ordinal 组成的票据，供 Stream 查询本引擎终态。
 
 ```c
 int tu_ring_submit_engine(TuRing *ring, const GPGPUCommand *request,
@@ -904,7 +960,9 @@ int tu_ring_submit_engine(TuRing *ring, const GPGPUCommand *request,
 
 受信 Stream 的 engine 提交返回包含 generation、engine 和私有 ordinal 的票据。传统提交仍走全局顺序语义。票据不以非零 global_seq 当作合法性的唯一标志。
 
-### engine poll：当前 `kernel/ring.c` 第 329–372 行
+### 引擎完成轮询
+
+`kernel/ring.c` 第 329–372 行区分同代 done、仍 BUSY 的故障和静止后的 EXECUTION，代际变化则返回 STALE。
 
 ```c
 int tu_ring_poll_engine(TuRing *ring, const TuEngineTicket *ticket)
@@ -959,7 +1017,9 @@ poll 先看同代已完成票据，匹配的 done 保持 OK；尚未完成而出
 
 完整汇编：{download}`u27_reduce.S <../../examples/tutorial/tests/gpu/u27_reduce.S>`。
 
-### real reduction kernel：当前 `tests/gpu/u27_reduce.S` 第 1–27 行
+### 真实规约程序
+
+`tests/gpu/u27_reduce.S` 第 1–27 行让 16 个 CTA 各用 32 lane 求和一段 512-word 数据，执行负载来自真实 LW/ADD 指令。
 
 ```asm
 /* U27: 16 CTAs x 32 lanes each reduce one distinct 512-word span. */

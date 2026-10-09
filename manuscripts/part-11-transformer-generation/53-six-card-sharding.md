@@ -611,7 +611,7 @@ failed:
 只有层完整成功才允许推进该层的位置。
 六卡对每个 token 顺序接力，当前阶段的目标是验证分片边界和结果；正式吞吐样本见 [U58](../part-12-integrated-system/58-integrated-system-workload.md#正式-qwen-性能运行)。
 
-## 3. 六卡逐边界证明
+## 3. 六卡边界核验
 
 ### 12. 静态资源与比较器
 
@@ -790,9 +790,9 @@ static int single_card_reference(void)
 该参考先执行并关闭资源，随后才进入六卡阶段，满足 Module/BO/Stream 全局容量。
 对比包含中间层，无法靠只调整最后 LM head 掩盖错误。
 
-### 15. 每个边界的真实 host-stage
+### 15. 跨卡主机中转
 
-`examples/tutorial/tests/user/u53.c` 第 142–188 行：
+每个跨卡边界都通过真实 `host-stage` 把前一张卡的输出送到下一张卡，并核对传输后的值；对应源码见 `examples/tutorial/tests/user/u53.c` 第 142–188 行：
 
 ```c
             goto done;

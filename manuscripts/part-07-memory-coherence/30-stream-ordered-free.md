@@ -4,7 +4,7 @@
 
 本章 op52 `TuPoolFreeAsync` 接收 48 字节私有请求，规定 FREE 排在所属 Stream 的已有工作之后。`tests/user/u30.c` 用两个真实 Task 检查正常路径，`tests/units/u30.c` 检查无进度窗口、取消和 owner-exit 清理。下文关键函数沿请求接纳、排队、退休和失败收尾解释 Pool token 的寿命。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 Pool 管 block 活位和释放 token，Stream 管 FIFO 与依赖，Module/Copy/BO 的新生产请求须尊重 Context closing。以下完整文件链接用于按真实调用关系核对未展开的辅助代码。
 
@@ -24,7 +24,9 @@ Pool 管 block 活位和释放 token，Stream 管 FIFO 与依赖，Module/Copy/B
 
 Pool 在受信入口验证 owner、Context、Pool 与 block 代际，随后设置 pending/closing 并生成 token。此时 block 仍活着，不返还 backing，也没有设备执行 hold。
 
-### `tu_pool_free_async_prepare` · `kernel/pool.c`
+### 内存池释放异步准备
+
+`kernel/pool.c` 的 `tu_pool_free_async_prepare` 核 owner、Context、代际和活块后建立待释放 token，此时仍保留 block.active。
 
 ```c
 int tu_pool_free_async_prepare(TuTask *owner, u64 context_handle,
@@ -80,7 +82,9 @@ int tu_pool_free_async_prepare(TuTask *owner, u64 context_handle,
 
 准备入口先核 Pool 与 block 属于同一 owner、同一 Context、同一代际，且块确实活动。成功仅保留控制 token 并标记待释放，块的 active 位此刻不清。已有 pending 或执行 hold 会拒绝新意图，避免两次释放同一块。
 
-### `tu_pool_context_closing` · `kernel/pool.c`
+### 内存池上下文关闭中
+
+`kernel/pool.c` 的 `tu_pool_context_closing` 检查整个 Context 是否有 pending FREE；新 Kernel 或 Copy 接受因此保守返回 BUSY。
 
 ```c
 bool tu_pool_context_closing(TuContext *context)
@@ -97,7 +101,9 @@ bool tu_pool_context_closing(TuContext *context)
 
 查询的是整个 Context 是否已有待释放意图，而不只猜测新请求是否碰同一块。Kernel 参数读集不透明，因此新的 Kernel 或 Copy 接受要保守拒绝。此前已经接受的 PARAM 上传和 Copy 段仍可继续到终态。
 
-### `tu_stream_pool_free_async` · `kernel/stream.c`
+### 流内存池释放异步
+
+`kernel/stream.c` 的 `tu_stream_pool_free_async` 把释放 token 排进本流 FIFO，容量或身份失败时撤销意图与引用。
 
 ```c
 int tu_stream_pool_free_async(TuTask *owner,
@@ -144,7 +150,9 @@ int tu_stream_pool_free_async(TuTask *owner,
 
 Stream 入口把受信 token 排进自身 FIFO，建立与此前工作同一尾序关系。FIFO 容量或身份失败时须取消准备意图并退引用，不能留下关闭但无队列项的块。返回 OK 只表示已接受，并不表示块已变空闲。
 
-### `tu_pool_free_async_request` · `kernel/uapi.c`
+### 内存池释放异步请求
+
+`kernel/uapi.c` 的 `tu_pool_free_async_request` 从只读用户页取完整 48 字节请求，校验后转交受信 Stream 入口。
 
 ```c
 static TuS64 tu_pool_free_async_request(TuTask *task, u64 address)
@@ -162,11 +170,13 @@ static TuS64 tu_pool_free_async_request(TuTask *task, u64 address)
 
 公开 op52 只读取完整 48 字节结构，校验 header 后转交受信 Stream 入口。请求没有输出字段，合法只读用户页不应因缺 W 被拒绝。用户可指定的是自己的 Context、Stream、Pool 和 block 句柄，而非内部 token 指针。
 
-## WAIT、FREE 与旧作业真实推进
+## WAIT FREE旧作业
 
 其他 Stream 的 WAIT 可以先引用生产者 Event，再在本流排 FREE。等待未满足时物理 Ring tail 不应因 FREE 自己增长；旧 Kernel 真正上传 PARAM 并执行后，依赖才允许控制项退休。
 
-### `tu_stream_wait_event` · `kernel/stream.c`
+### 流等待事件
+
+`kernel/stream.c` 的 `tu_stream_wait_event` 固定生产者旧前缀并将 WAIT 放进 FIFO，后面的 FREE 不能越过尚未完成的依赖。
 
 > **示意片段**：示意跨 Stream 等待 Event 时的 owner、设备和完成序号检查。
 
@@ -206,7 +216,9 @@ int tu_stream_wait_event(TuTask *owner, u64 handle,
 
 跨流 WAIT 捕获生产者已接受前缀，不追随 Event 后续 Record。WAIT 占软件 FIFO 位置，阻止其后的 FREE 越过旧 Kernel。依赖对象与 Context 不匹配时拒绝且不推进接受尾序。
 
-### `tu_stream_retire_controls` · `kernel/stream.c`
+### 流退役控制项
+
+`kernel/stream.c` 的 `tu_stream_retire_controls` 在 FIFO 头检查 WAIT 真实终态，依赖失败会记录到消费者 Stream 而非假报 FREE 成功。
 
 同一函数，第 1/2 段。
 
@@ -301,7 +313,9 @@ static bool tu_stream_retire_controls(u32 device)
 
 FREE token 到达头部后调用 Pool 的真实 poll；块仍被执行 hold 使用时保持未就绪。只有安全终态才退休 FIFO 控制项并配对放掉 token 和 Context 引用。后续同流工作从软件头序得到放行，不借物理 Ring 假造执行。
 
-### `tu_pool_free_async_poll` · `kernel/pool.c`
+### 内存池释放异步轮询
+
+`kernel/pool.c` 的 `tu_pool_free_async_poll` 核 token、代际与设备静止，执行引用全退后才清 block.active 并允许复用。
 
 ```c
 int tu_pool_free_async_poll(TuPoolFreeToken *token)
@@ -340,7 +354,9 @@ int tu_pool_free_async_poll(TuPoolFreeToken *token)
 
 轮询先核 token 所属 Pool、block 和设备代际，再判断是否已确认静止且无执行引用。成功才将块标记为空闲，允许新 `Alloc` 重用同一 backing offset。若故障后无法确认设备静止，保持意图和引用，不用隐式 Reset 清场。
 
-### `tu_module_job_prepare` · `kernel/module.c`
+### 模块作业准备
+
+`kernel/module.c` 的 `tu_module_job_prepare` 在接受新作业前检查 Context 是否 pending FREE，防止不透明参数读集越过关闭意图。
 
 同一函数，第 1/2 段。
 
@@ -439,7 +455,9 @@ ModuleJob 接受前取得 Context、代码与参数等所需引用，并检查�
 
 CancelQueued 对排队 FREE 可撤销意图，重复调用不能双重释放。它与 Kernel 已启动后的取消规则不同：旧 Kernel 继续到终态，Pool block 仍由原 owner 持有。
 
-### `tu_pool_free_async_cancel` · `kernel/pool.c`
+### 内存池释放异步取消
+
+`kernel/pool.c` 的 `tu_pool_free_async_cancel` 清 pending/closing 并退 token 引用，却保留原块的 active、handle 和内容。
 
 ```c
 void tu_pool_free_async_cancel(TuPoolFreeToken *token)
@@ -462,7 +480,9 @@ void tu_pool_free_async_cancel(TuPoolFreeToken *token)
 
 取消清除 pending/closing 并配对退 token 引用，但不改 block.active。原 block handle、内容与 offset 仍属于创建者，可再次使用或显式同步 Free。取消不是成功执行 FREE，也不交接给其他 owner。
 
-### `tu_stream_cancel_entry` · `kernel/stream.c`
+### 流取消条目
+
+`kernel/stream.c` 的 `tu_stream_cancel_entry` 对 FREE 撤销意图与队列引用，对 WAIT 退 Event 快照；活动 Job 继续执行。
 
 > **示意片段**：说明取消单个 Stream 条目时撤销作业并释放持有引用。
 
@@ -490,7 +510,9 @@ static void tu_stream_cancel_entry(TuStreamEntry *entry)
 
 针对 FREE 的分支只撤意图与队列引用；WAIT 则退对应 Event 快照。已启动 Kernel 和 Copy 不走此可取消队尾分支，仍保留设备引用。各项一次一退，避免重复 CancelQueued 造成引用下溢。
 
-### `tu_stream_cancel_suffix` · `kernel/stream.c`
+### 流取消后缀
+
+`kernel/stream.c` 的 `tu_stream_cancel_suffix` 裁剪未启动的 FIFO 后缀，FREE token 退场后原 Pool 块仍保持活动。
 
 > **示意片段**：说明错误后的队列后缀按顺序转为终态并释放资源。
 
@@ -543,7 +565,9 @@ static void tu_stream_cancel_suffix(TuStream *stream, u32 keep,
 
 按 FIFO 保留前缀裁剪尚未开始的项，不把 active Job 从设备里抹去。FREE token 被移除后 Pool 仍有活动 block，后续 Sync 须见证原前缀真实结束。再次裁剪同一队尾没有第二份 token 可 put。
 
-### `tu_stream_cancel_owner` · `kernel/stream.c`
+### 流取消所有者
+
+`kernel/stream.c` 的 `tu_stream_cancel_owner` 在 Task 退出时按 owner 撤销剩余 FREE token，已开始的 Copy 等真实终态再退 Pin/BO。
 
 ```c
 int tu_stream_cancel_owner(TuTask *owner)
@@ -610,7 +634,9 @@ Task 退出通过 owner 清理入口取消残留排队项，计数只在真正�
 
 真正的 Free 终态后可在同一 Pool 重新分配，backing 地址可相同但 block 句柄代际不同。新请求在待释放期间被拒绝，旧活动引用不会因软件排队而提前消失。
 
-### `tu_pool_alloc` · `kernel/pool.c`
+### 内存池分配
+
+`kernel/pool.c` 的 `tu_pool_alloc` 从空闲位图取 64 KiB 块并更新代际，pending FREE 不会把仍占位的块提前暴露。
 
 ```c
 int tu_pool_alloc(TuTask *owner, u64 handle, u64 bytes, u64 *block,
@@ -652,7 +678,9 @@ int tu_pool_alloc(TuTask *owner, u64 handle, u64 bytes, u64 *block,
 
 分配从真实空闲位图选择一个 64 KiB 块，按该块代际产生新 handle。pending FREE 时不应绕过 closing 门禁重新拿到被占位的块。成功返还同 Pool backing 中的 BO、offset 和 GPUVA，容量满返回 NO_MEMORY。
 
-### `tu_pool_free` · `kernel/pool.c`
+### 内存池释放
+
+`kernel/pool.c` 的 `tu_pool_free` 要求 owner、Pool 与 block generation 均匹配，活动执行或异步 pending 时返回 BUSY。
 
 ```c
 int tu_pool_free(TuTask *owner, u64 handle, u64 block)
@@ -691,7 +719,9 @@ int tu_pool_free(TuTask *owner, u64 handle, u64 block)
 
 同步释放仍要求同 owner、同 Pool 与有效 block generation，活动执行或异步 pending 时返回 BUSY。只有确认可安全归还才清活位。不同 Pool 的首块即便本地索引相同，也不能把外池 handle 当作本池块。
 
-### `tu_copy_job_prepare_shape` · `kernel/copy.c`
+### 复制作业准备形状
+
+`kernel/copy.c` 的 `tu_copy_job_prepare_shape` 核所有行的 Pin/BO 跨度，并在新接受前检查 Context closing，防止绕过待执行 FREE。
 
 同一函数，第 1/2 段。
 
@@ -799,7 +829,9 @@ put_context:
 
 取得 Pin、BO lease 和 CopyJob 槽位后才可能排入 Stream。失败按逆序退还临时引用，不推进软件尾序或设备 tail。旧 Job 的后续分段仍用原租约继续运行，直到真实终态才能被 reap。
 
-### `tu_bo_copy_user` · `kernel/bo.c`
+### BO 用户复制
+
+`kernel/bo.c` 的 `tu_bo_copy_user` 建同步传输前检查 owner、Context、BO 和 closing；有待释放意图时不再发 DMA。
 
 同一函数，第 1/2 段。
 
@@ -913,7 +945,9 @@ int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
 
 故障代际可使旧 token 失效，但只有显式 Reset ACK 且设备确已静止时才能清理；未知静止的隔离路径仍保留对象。用户退出计数应区分正常 FREE 退休与 owner-exit 真取消两种终态。
 
-### `tu_pool_ring_quiet` · `kernel/pool.c`
+### 内存池命令环静止
+
+`kernel/pool.c` 的 `tu_pool_ring_quiet` 联合检查当前 Ring 代际和旧代 ACK，FIFO 空并不足以证明显存块安全。
 
 ```c
 static bool tu_pool_ring_quiet(const TuPool *pool, bool new_generation)
@@ -942,7 +976,9 @@ static bool tu_pool_ring_quiet(const TuPool *pool, bool new_generation)
 
 Pool 的设备静止判断包含当前代际、Ring 状态和旧代已确认 ACK 的关系。不能仅凭软件 FIFO 空了便释放显存块。若无法确认设备静止，返回否并保留 token 与 backing。
 
-### `tu_stream_free_retire_count` · `kernel/stream.c`
+### 流释放退役计数
+
+`kernel/stream.c` 的 `tu_stream_free_retire_count` 只数真正执行并从 FIFO 头退役的 FREE，不包含取消项或 Kernel 完成。
 
 ```c
 u64 tu_stream_free_retire_count(void)
@@ -953,7 +989,9 @@ u64 tu_stream_free_retire_count(void)
 
 计数只在 FREE 控制项成功执行并实际从 FIFO 头退休时递增。它不统计被取消的 token，也不把普通 Kernel 完成算作释放。与 owner-exit 取消计数相加时须限定相同测试窗口。
 
-### `tu_stream_exit_cancel_free_count` · `kernel/stream.c`
+### 流退出取消释放计数
+
+`kernel/stream.c` 的 `tu_stream_exit_cancel_free_count` 只数 owner 退出入口实际撤销的活动 FREE token，需按独立测试窗口核对。
 
 ```c
 u64 tu_stream_exit_cancel_free_count(void)
@@ -964,7 +1002,9 @@ u64 tu_stream_exit_cancel_free_count(void)
 
 计数只观察 owner 退出清理入口实际取消的活动 FREE token。受信 fixture 直接调用同一入口也会增加它，所以用户路径要在独立前后窗口核数。计数本身不证明 GPU 数值，仍须检查原 block 活性与引用。
 
-### `tu_task_release` · `kernel/task.c`
+### 任务释放
+
+`kernel/task.c` 的 `tu_task_release` 先撤未启动队列项、再等活动 Job 与 Pool 引用静止，未知静止时保留可追踪对象。
 
 同一函数，第 1/2 段。
 

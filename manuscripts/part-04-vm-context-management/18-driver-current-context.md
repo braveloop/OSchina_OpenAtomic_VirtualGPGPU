@@ -4,7 +4,7 @@
 
 下面展开当前参考源码的关键函数。`TU_UNIT>=19` 的主 Context 与后续模块、Stream 逻辑由同文件更高单元的条件分支接入；U18 选择显式 current 栈与对应请求格式。完整文件可通过相邻下载链接查看，`support/tu_uapi.h` 给出本章私有请求，`u18.c` 提供用户程序与断言。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 Task 栈负责选中句柄，Context 表负责真正的对象身份与引用，UAPI 才决定哪个请求可使用当前 Task。三个边界缺一不可，否则跨 Task 或旧代句柄会偷换目标。
 
@@ -15,11 +15,13 @@ Task 栈负责选中句柄，Context 表负责真正的对象身份与引用，U
 
 当前参考文件包含 U27 之前的累计条件分支，本页只把 U18 可执行的 current 栈合同作为本章能力。下载链接是完整当前文件，代码示例是其中的完整函数而非重放标记。
 
-## 栈容量与每次读取时的身份验证
+## 栈容量与身份校验
 
 栈项只有一个句柄值，不形成第二份 Context 强引用。读取栈顶仍会验证句柄当前归属和代际，以便对象已销毁时返回 STALE 而不使用旧地址。
 
-### `tu_task_current_valid` · `kernel/task.c`
+### 任务当前上下文有效性
+
+`kernel/task.c` 的 `tu_task_current_valid` 临时取得并归还 Context 引用，确认栈中句柄仍属于当前 Task 和对象代际。
 
 ```c
 static int tu_task_current_valid(TuTask *task, u64 handle)
@@ -39,7 +41,9 @@ static int tu_task_current_valid(TuTask *task, u64 handle)
 
 U18 从 Context 表获取并立刻归还引用，以核句柄确属当前 Task 且对象代际仍有效。后续主 Context 阶段改用 identity 校验，但仍不让栈值替代对象身份。失败的旧句柄不会被悄悄解释成新的默认 Context。
 
-### `tu_task_current_can_push` · `kernel/task.c`
+### 当前上下文压栈
+
+`kernel/task.c` 的 `tu_task_current_can_push` 先检查当前上下文栈的八层容量，不改变栈深；真正的句柄身份留给后续 push 校验。
 
 ```c
 int tu_task_current_can_push(const TuTask *task)
@@ -53,7 +57,9 @@ int tu_task_current_can_push(const TuTask *task)
 
 容量检查与修改栈深分离，八层满时返回 NO_MEMORY。后续调用者先判断容量再推入，避免对已有栈顶部分覆盖。这个检查不取得对象引用，真正的句柄校验仍由 push 完成。
 
-### `tu_task_current_get` · `kernel/task.c`
+### 任务当前上下文获取
+
+`kernel/task.c` 的 `tu_task_current_get` 在当前上下文栈为空时返回零句柄，非空时重新验证栈顶，避免接受旧代值。
 
 ```c
 int tu_task_current_get(TuTask *task, u64 *handle)
@@ -76,7 +82,9 @@ int tu_task_current_get(TuTask *task, u64 *handle)
 
 空栈时返回零句柄，允许调用方清楚区分“未选择”与非法用户地址。非空时重新校验栈顶，旧代或他人句柄清空输出并返回错误。读取不改变栈深，也不替用户隐式创建 Context。
 
-### `tu_context_owned` · `kernel/context.c`
+### 上下文所有权
+
+`kernel/context.c` 的 `tu_context_owned` 同时比对 owner 槽与代际，不能只靠句柄低位索引接受另一个 Task 的 Context。
 
 ```c
 static TuContext *tu_context_owned(TuTask *owner, u64 handle)
@@ -98,11 +106,13 @@ static TuContext *tu_context_owned(TuTask *owner, u64 handle)
 
 Context 查找同时比较 owner 槽与代际，不能仅以低位数组索引作为权限。借用句柄的 current 栈因此受原对象表约束。对象不活动时返回 STALE，避免释放后同槽复用被旧栈项误接收。
 
-## Push、Set 与 Pop 的状态改变
+## Push Set Pop状态
 
 Push 在验证新句柄后增加深度；Set 修改栈顶或在空栈时建立首层；零句柄是有意的 Pop。每一步只动当前 Task 自己的数组。
 
-### `tu_task_current_push` · `kernel/task.c`
+### 任务当前上下文压栈
+
+`kernel/task.c` 的 `tu_task_current_push` 校验当前上下文句柄归属与栈容量后只写新栈顶；失败不消耗栈位。
 
 ```c
 int tu_task_current_push(TuTask *task, u64 handle)
@@ -124,7 +134,9 @@ int tu_task_current_push(TuTask *task, u64 handle)
 
 推入前拒绝空 Task 与零句柄，再核归属和剩余容量。成功只写当前深度的一个槽并递增深度，不移动下面的历史选项。失败不应消耗栈位或改变原 current。
 
-### `tu_task_current_set` · `kernel/task.c`
+### 任务当前上下文设置
+
+`kernel/task.c` 的 `tu_task_current_set` 用有效非零句柄替换当前栈顶，零句柄则弹出一层；它改变选择而不销毁 Context。
 
 ```c
 int tu_task_current_set(TuTask *task, u64 handle)
@@ -151,7 +163,9 @@ int tu_task_current_set(TuTask *task, u64 handle)
 
 非零 Set 先验证对象身份，再替换顶层或创建首层，栈下方不动。零句柄则弹出一层并清原槽，空栈零 Set 仍是合法无操作。Set 不销毁弹出的 Context，它只是选择状态。
 
-### `tu_task_current_remove_top` · `kernel/task.c`
+### 任务当前上下文移除栈顶
+
+`kernel/task.c` 的 `tu_task_current_remove_top` 要求当前栈顶仍是预期句柄，随后递减深度并清槽，供受信回滚保持栈一致。
 
 ```c
 void tu_task_current_remove_top(TuTask *task, u64 handle)
@@ -165,7 +179,9 @@ void tu_task_current_remove_top(TuTask *task, u64 handle)
 
 受信提交后的弹栈要求当前顶层仍是预期句柄，否则 panic 暴露状态机竞态。深度递减并把旧槽清零，防止后续调试把残留值看作有效选项。公开 UAPI 不允许借这个内部函数跳过 owner 校验。
 
-### `tu_current_request` · `kernel/uapi.c`
+### 当前上下文请求
+
+`kernel/uapi.c` 的 `tu_current_request` 按操作检查用户页读写权限；当前上下文的 POP 先成功 copyout，再实际移除栈顶。
 
 ```c
 static TuS64 tu_current_request(TuTask *task, u64 address, u64 operation)
@@ -205,11 +221,13 @@ static TuS64 tu_current_request(TuTask *task, u64 address, u64 operation)
 
 UAPI 对各操作都先从可读用户页复制输入；PUSH、SET 只需读许可，GET、POP 才需要可写输出。POP 在 copyout 成功之后才实际递减栈深，故输出错误不会丢掉旧顶层。请求只操作当前运行 Task 的栈，不能把用户指针当 Context 对象。
 
-## Context 生命周期与 Task 独立性
+## Context与Task生命周期
 
 当前选择只借用已有 Context 句柄，所以 Create/Destroy 的 owner 规则仍由 Context 表执行。Task 换入换出时选项随 Task 保存，而不随卡或设备寄存器切换。
 
-### `tu_context_create` · `kernel/context.c`
+### 上下文创建
+
+`kernel/context.c` 的 `tu_context_create` 为 owner 和设备分配带 generation 的句柄；创建本身不会修改 Task 的 current 栈。
 
 ```c
 int tu_context_create(TuTask *owner, u32 device, u64 *handle)
@@ -253,7 +271,9 @@ int tu_context_create(TuTask *owner, u32 device, u64 *handle)
 
 创建入口为 owner 与卡分配对象槽并产生带 generation 的句柄。它不会自动推入调用 Task 的 current 栈，选择是下一次明确操作。容量或设备条件失败时不能留下半活动对象。
 
-### `tu_context_destroy` · `kernel/context.c`
+### 上下文销毁
+
+`kernel/context.c` 的 `tu_context_destroy` 先确认 BO、VA、映射和异步引用都已退场，才使旧句柄失效。
 
 ```c
 int tu_context_destroy(TuTask *owner, u64 handle)
@@ -284,7 +304,9 @@ int tu_context_destroy(TuTask *owner, u64 handle)
 
 销毁先确认对象没有仍在使用的 BO、VA、映射或异步引用，再使旧句柄失效。current 栈只是借用句柄，不能替销毁入口忽略对象 BUSY。后继阶段增加更多资源预检，仍遵守同一寿命方向。
 
-### `tu_context_resolve` · `kernel/context.c`
+### 上下文解析
+
+`kernel/context.c` 的 `tu_context_resolve` 只返回归传入 owner 所有的活动对象，失败时不会改用某个全局 current。
 
 ```c
 int tu_context_resolve(TuTask *owner, u64 handle, TuContext **out)
@@ -302,7 +324,9 @@ int tu_context_resolve(TuTask *owner, u64 handle, TuContext **out)
 
 解析只接受确属传入 owner 的活动句柄，返回对象供受信调用短暂使用。失败不能回退到某个全局当前 Context，因为那会跨 Task 换目标。公开请求的省略 Context 路径须先由 UAPI 明确选择栈顶。
 
-### `tu_context_acquire` · `kernel/context.c`
+### 上下文获取
+
+`kernel/context.c` 的 `tu_context_acquire` 为一次受信操作取得强引用，调用结束须配对 `tu_context_put`，不能用栈中的整数代替。
 
 ```c
 int tu_context_acquire(TuTask *owner, u64 handle, TuContext **out)
@@ -346,7 +370,9 @@ int tu_context_acquire(TuTask *owner, u64 handle, TuContext **out)
 
 两真实用户 ELF 由 Task 调度器分别装载；当前栈状态附着在各自页表和 owner 记录上。退出清理不能因为栈为空就跳过底层资源引用。
 
-### `tu_task_prepare` · `kernel/task.c`
+### 任务准备
+
+`kernel/task.c` 的 `tu_task_prepare` 为每个用户 ELF 建独立页表、栈和 owner 代际，两 Task 因而不会共享 current 数组。
 
 ```c
 int tu_task_prepare(TuTask *task, u32 slot, const u8 *elf, size_t bytes)
@@ -389,7 +415,9 @@ fail:
 
 准备流程为所选用户 ELF 建独立页表、栈和 owner 代际。U18 的两 Task 即便运行同一程序也不会共享 current 数组或用户页。装载失败按已取得资源清理，不创建可运行的半 Task。
 
-### `tu_task_release` · `kernel/task.c`
+### 任务释放
+
+`kernel/task.c` 的 `tu_task_release` 先确认 Context、映射与 Fence 已安全收口，不能只清 current 栈便释放 Task 页面。
 
 同一函数，第 1/2 段。
 
@@ -481,7 +509,9 @@ void tu_task_release(TuTask *task)
 
 对象依赖退尽后才检查页 pin 并归还用户页表、ELF 与栈页。current 数组随 Task 复位，旧句柄代际不会转给下一次 slot 复用。释放失败时不能将仍在设备使用的物理页重新分配。
 
-### `tu_driver_create` · `kernel/uapi.c`
+### 驱动创建入口
+
+`kernel/uapi.c` 的 `tu_driver_create` 创建 Context 后自动 push 新句柄；输出 copyout 失败时必须弹栈并回滚对象。
 
 ```c
 static TuS64 tu_driver_create(TuTask *task, u64 address)
@@ -524,7 +554,9 @@ static TuS64 tu_driver_create(TuTask *task, u64 address)
 
 驱动创建请求先核输出可写、请求版本和栈容量，再创建真实 Context。成功后自动将新句柄 push 到当前 Task 栈顶，不要求用户额外选择。若输出 copyout 失败，则先移除该栈顶并回滚新 Context，不能留下不可见的已创建对象。较早的原始 Context create 操作不具备这个自动 push 语义。
 
-### `tu_run_user_unit` · `kernel/task.c`
+### 用户程序运行入口
+
+`kernel/task.c` 的 `tu_run_user_unit` 为两个测试 slot 分别准备页表和内核栈，使相同 ELF 的两次运行仍有独立 Task 身份。
 
 同一函数，第 1/4 段。
 

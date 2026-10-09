@@ -2,7 +2,7 @@
 
 [U47](47-normalization-reduction.md) 的归约生成一条向量的统计量；U48 开始让多段 GPU 程序沿解码位置交换状态。KV Cache 保存过去 token 的键和值，避免每个新 token 都重算历史投影；QK、softmax 与 PV 依次消费缓存。固定客体程序在私有设备 VRAM 中明确上传、追加、等待和读回，以短序列输入核对状态推进与数值结果。
 
-## 1. 从一个位置到三个位置
+## 1. 三位置注意力
 
 解码 Attention 在每个新位置把本 token 的 K、V 追加到缓存，再用当前 Q 与已生效 K 做点积。点积分数乘 scale、经过稳定 softmax，最后与 V 加权求和；四段都在 GPU 上由独立程序完成。固定样本有两条 query head 共用一条 KV head，这就是最小的 grouped query attention（GQA）关系。head dimension 分别取 7 与 33，位置按 0、1、2 顺序增长。
 
@@ -177,7 +177,7 @@ static int one_shape(TuRing *ring, DmaBuffer *page, u32 dim)
 
 每次维度试验先把整个 K/V 缓存填成 poison，并上传两条 query。位置从零递增，当前新 K 的首分量为 0、2、4，其余分量为零。V 的每个分量分别为 1、3、5，便于 PV 输出直接检验权重加权。追加由 GPU 内核完成，客体随后读回全部缓存，验证当前槽改变而未来槽和尾 guard 未动。
 
-### QK 与 softmax 的逐阶段检查
+### QK与softmax检查
 
 `examples/tutorial/tests/units/u48.c` 中这一段直接实现QK 与 softmax 的逐阶段检查；保持源码行序可以核对参数从哪个阶段产生并由谁消费。
 
@@ -285,7 +285,7 @@ done:
 
 PV 使用刚计算出的概率与同一位置的 V 缓存，输出所有有效 head dimension。维度 7 和 33 分别覆盖单 Warp 尾部及第二 CTA 的单元素尾部。数值检查后还比较四个保护元素，使过量线程的写入直接可见。所有卡、位置、head 和维度都通过后，固定测试才打印 U48 CHECK。
 
-## 2. 四次 GPU 派发的内存所有权
+## 2. 四次GPU派发归属
 
 append 写缓存，QK 只读 K 缓存，softmax 只读 scores，PV 只读概率和 V 缓存。固定程序在同一 Ring 上等待每次派发完成，再读回中间量和发起下一段。这样的顺序把缓存位置与有效长度绑定起来，未来 poison 槽不会被提前纳入 softmax。每个阶段的 GPU 地址都由参数页显式提供，内核不从主机指针猜测 VRAM 布局。
 
@@ -494,11 +494,11 @@ _start:
 
 PV 为每个输出维度分配一个线程，沿历史位置读取概率和对应 V 分量。V 指针每轮按 `head_dim*4` 字节跨过一整行缓存，概率指针每轮前进四字节。乘加次序固定，便于把输出与给定的 512 ULP oracle 对比。第 33 个维度落到第二 CTA，额外线程仍由边界分支挡住。
 
-## 3. FLT.S、VEXP.S 与数值容差
+## 3. 数值指令与容差
 
 稳定 softmax 先取最大分数，再计算 `exp(score-max)`，降低大正数直接指数化的溢出风险。本章为这一步开放标准 FLT.S 与私有 funct7=0x7c 的 VEXP.S，并维持 rs2=0 的编码要求。VEXP.S 沿用主机 `expf` 软件语义，FDIV.S 由 U47 的 SoftFloat 路径提供。概率与 PV 以固定 512 ULP 容差核对。
 
-### SoftFloat 与主机 expf 的分界
+### SoftFloat与expf
 
 `examples/tutorial/reference/device/tu_fp.c` 中这一段直接实现SoftFloat 与主机 expf 的分界；保持源码行序可以核对参数从哪个阶段产生并由谁消费。
 
@@ -618,7 +618,7 @@ OP-FP 只接受当前级别列出的 funct7 与合法 funct3，VEXP.S 还要求 
 
 FLT.S 的目标是整数寄存器，VEXP.S 的目标仍是 FP 寄存器；这一区别影响后面的分支。比较后的 flags 合并到派发统计，而指数没有伪造 SoftFloat 异常位。两个源寄存器都属于同一个活跃 lane，不会跨 head 偷读状态。此处复用解释器既有 OP-FP 分支，未创建第二个设备执行器。
 
-## 4. 累计构建与设备故障边界
+## 4. 构建与设备故障
 
 所有测试数据从客体静态数组经 DMA 上传，GPU 结果经同一路径读回。一个卡的任一阶段失败就停止该卡后续工作，并复位已启动卡。构建清单固定 U48 的四份 GPU 源和新用户镜像，外层只能在 49 个有序标记全部到齐时输出 RUN PASS。development 的 TODO 源只要求编译闭包，不能用 reference 的数值结果代替其实现。
 
@@ -912,7 +912,7 @@ def selected_unit(unit, stage):
 
 U47 的通过是 U48 启动的前提，主入口只在前驱成功后调用本单元。U48 CHECK 在全部位置和 head 核对结束后才出现。失败时只打印本单元 FAIL，外层不会误把部分前缀算成 49 个标记。每一章都有独立固件镜像，不能拼接不同运行的串口行。
 
-## 5. 复现、权威参照与未实现边界
+## 5. 复现与实现边界
 
 服务器上分别运行 `make -C examples/tutorial UNIT=48 PROFILE=reference DEVICES=1 run` 和 `DEVICES=6 run`，并记录完整 source 指纹和 `TU U48 CHECK` 行。实际验证还应看到 U46、U47 的前驱标记以及本章 49 个累计标记。官方 [Qwen2 pinned config](https://huggingface.co/Qwen/Qwen2-0.5B-Instruct/blob/c540970f9e29518b1d8f06ab8b24cba66ad77b6d/config.json) 给出生产模型的 head 数、KV head 数和 hidden size；[Transformers v4.40.1 Qwen2 源码](https://github.com/huggingface/transformers/blob/v4.40.1/src/transformers/models/qwen2/modeling_qwen2.py) 提供缓存更新、GQA 重复和 Attention 乘法的概念参照。固定样本采用同一种 Q/K/V 顺序，但只有 2:1 head 与三个位置；未复制 RoPE、完整层、分片或生产显卡执行路径。
 
@@ -963,6 +963,6 @@ U47 的通过是 U48 启动的前提，主入口只在前驱成功后调用本�
 
 U48 复用 U47 引入的除法语义，但并不复用 RMSNorm 的共享归约代码。这里的片段展示 FDIV.S 与 FSQRT.S 已在私有设备存在，softmax 只需要其中的 FDIV.S。前驱测试继续在 U48 镜像里执行，保证新增 FLT.S/VEXP.S 没有改坏 U47 数值。两种归约的并行形状不同，不能把 one-CTA RMSNorm 等同于逐 head 短序列 softmax。
 
-## 6. 如何理解通过和失败
+## 6. 通过与失败解读
 
 单卡通过要求每个位置先追加再计算两条 query head，六卡则要求每张卡独立完成同一矩阵。任何中间值或 poison 断言失败，固定程序都不会打印 U48 CHECK；外层也不会输出 49 个标记的 RUN PASS。512 ULP 只约束本章的小范围正值、当前主机指数实现和指定求和顺序。[U49](49-gated-mlp.md) 将复用 GEMV 与 VEXP.S，并用五次派发和中间数组核对门控层数据流。

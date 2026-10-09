@@ -2,7 +2,7 @@
 
 [U41](41-multi-device-contexts.md) 已核对端点的 device、Context、epoch 与 BO，U42 将它们接到真实跨卡数据路径。源卡先 D2H 到 Task 所有的 64 KiB pinned host window，源 Stream 完成后目标卡才 H2D，两个设备操作各有可观察的静止边界。四个窗口在固定验证中并存，权限与 pin 引用随窗口状态转移而保留。
 
-## 为什么要有七个操作
+## 七项传输操作
 
 Endpoint 保存已验证的卡号、Context、epoch 和 BO；Window 固定一段页对齐的用户内存；Post 只提交源 D2H；Progress 等源 Stream 完成后才提交目标 H2D。Complete 必须等两个 Stream 静止，再释放临时 Stream 并把窗口恢复到 READY。Abort 无论发生在 D2H 还是 H2D，先等待已经接纳的 DMA 静止，才允许窗口再次被使用；Unregister 只接受 READY。这个分层使用户态能够观察到传输的两个阶段，不能把一次异步接纳误写成完整跨卡完成。
 
@@ -743,7 +743,7 @@ int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
 
 从时间顺序看，提交、设备执行与主机复用是三件不同的事。Pin、BO、Context 和 Stream 的组合验证只处理当前所在的阶段。错误上下文或越界请求必须在提交前拒绝，所以下一阶段必须显式等待。Copy 的资源引用覆盖整个设备在途区间使 Abort 与 Complete 有共同的安静判据。
 
-## 尾块、双向 DMA 与中止固定程序
+## 尾块DMA与中止
 
 `tests/user/u42.c` 把源 BO 内容经 pinned slot 送到目标 BO，再逐字节比较有效前缀和未触及尾部。测试只在两端 Stream 完成后读回，不以 Post 的异步接受结果代替数据完成。取消分支保留窗口与 pin 到 Abort quiet。
 

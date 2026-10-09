@@ -2,13 +2,13 @@
 
 [U22](../part-05-asynchronous-runtime/22-events.md) 的 Event 已能固定 Stream 前缀，[U27](27-copy-compute-engines.md) 则提供真实 Copy/Compute 双引擎；U28 将二者放进一条受检数据路径。一个 Stream 先 H2D，另一个等待其 Copy 前缀完成再执行 RV32 加法 Kernel，第一条 Stream 最后等待 Compute Event 并 D2H 读回。Runtime 的小型入口负责跨流提交，Event 快照与各引擎票据共同保证后续作业不越过生产者。
 
-## 依赖究竟固定在何时
+## 依赖固定时点
 
 Stream 是由一个 Context 拥有的有序命令队列，Event 是队列中某个已记录前缀的完成标记。`EventRecord(E, P)` 捕获调用当时 P 的前缀，`StreamWaitEvent(Q, E)` 将这个前缀加到 Q 的后续工作之前；随后再次记录 E，不应把已经插入 Q 的等待改指到新前缀。U28 的 H2D、RV32、D2H 因此形成 `P: A,B → E`、`Q: wait E → add → F`、`P: wait F → X → E`，其中箭头表达必须先完成，不承诺两个物理引擎一定同时运行。
 
 这个选择参照 [CUDA Runtime Stream Management](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__STREAM.html)、[CUDA Runtime Event Management](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html) 与 [CUDA Driver Event Management](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__EVENT.html) 对记录、查询和等待的定义。[HIP 7.15 Stream Management](https://rocm.docs.amd.com/projects/HIP/en/latest/doxygen/html/group___stream.html) 与 [HIP 7.15 Event Management](https://rocm.docs.amd.com/projects/HIP/en/latest/reference/hip_runtime_api/modules/event_management.html) 也区分提交后的等待与 Event 完成。U28 的接口范围为同设备 Context 内的队列前缀、调用时 Event 快照及跨 Copy/Compute 依赖，使用本项目私有状态码与时间戳。执行由 QEMU 软件 RV32 Warp 和双引擎调度完成。
 
-## 创建入口怎样确定归属
+## 创建入口归属
 
 用户态的 `reference/user/runtime.c` 中，创建 Stream 先检查输出指针，然后经既有 Runtime Resolve 取得当前 Context；当前栈为空时，Resolve 会取得选中设备的 Primary Context。`SetDevice` 激活所选卡的 Primary 并将它设为当前栈顶，已有 Stream 的归属仍保留在创建时的 Context handle。失败时不写输出指针，调用者的旧值仍可作为回滚哨兵。
 
@@ -62,7 +62,7 @@ TuS64 tu_runtime_event_create(TuU64 *event)
 
 `event` 是输出地址，不是 Event handle；NULL 的拒绝必须发生在 Resolve 前。成功返回时 handle 来自 `TU_UAPI_EVENT_CREATE`，失败时调用者的原值仍在。若显式 Driver Context 已被销毁但仍在当前栈上，Resolve 应返回 `STALE`，不能悄悄切到 Primary 创建另一个 Event。U28 的真实用户程序通过哨兵和随后清除当前选择验证这个生命周期边界。
 
-## Primary 生命周期如何暴露旧代对象
+## Primary旧代对象
 
 Driver Context 的当前栈与 Runtime 选择的设备分别记录状态；当前栈为空时，Runtime Resolve 可以取得所选设备的 Primary。`SetDevice` 还会激活目标卡的 Primary 并替换栈顶，所以 U28 查询该 Primary 的 handle 与资源代，随后显式将常规 Context R 设回当前。先前创建的 Stream/Event 仍归 R，换卡后按原 handle 查询仍须成功。Primary Reset 则使先前的资源代失效，旧 Stream/Event handle 应由既有内核验证返回 `STALE`。
 
@@ -97,7 +97,7 @@ static int initial_primary(void)
 
 两个创建请求在 NULL 情况下应立刻失败，因此不会靠隐式 Primary 激活替非法调用兜底。Reset 后旧 handle 的查询必须确切是 `STALE`，而新建 handle 的创建与销毁必须成功；这样同时验证失效和继续使用的能力。这里调用的是 Primary Context Reset，不是整个 QEMU GPU 设备 Reset，固定程序另外检查设备 reset generation 没变。清除当前选择之后，各卡测试通过 Driver Context Create 建立自己的 R，不复用这个 Primary 对象。
 
-## 已有 handle 为何不再解析当前 Context
+## handle与Context归属
 
 对象操作只携带 handle，内核已可由 handle 找回 owner、Context 和资源代。再次 Resolve 会在 `SetDevice` 后引入无关的所选卡状态，也可能意外激活 Primary；在 Runtime 包装层重试还会掩盖 UAPI 的 `BUSY`、`STALE` 或故障终态。参考入口因此构造原有请求，直接调用一次 UAPI；是否等待完成由明确的 Sync 操作决定。
 
@@ -133,7 +133,7 @@ TuS64 tu_runtime_stream_wait_event(TuU64 stream, TuU64 event)
 
 两个输入都是已存在的 handle，因此这里没有 Resolve 或创建动作。UAPI 成功只表示等待命令被接受，不能推论先前 Copy 已完成。若某个 handle 属于其他 Task 或 Context，内核返回拒绝且不插入半条等待。用户程序随后对 Event 和两个 Stream 显式 Sync，才读取 CPU 端结果。
 
-## 两个 Task 如何提交真实数据流
+## 双Task数据流
 
 `tests/user/u28.c` 是独立的 RVOS 用户 ELF，固定程序经 `reference/kernel/task.c` 装载它并按原有 Task 容量运行两个实例。两个 Task 各查询实际设备数，在单卡或六卡拓扑上逐卡执行两轮；每轮的输入包含卡号、Task slot、轮次和 lane，使错卡、错 Task、旧轮数据不能轻易碰巧通过。每张卡创建常规 Driver Context R，Runtime Stream P/Q 和 Event E/F 绑定 R；另建 Context 只用于跨 Context handle 拒绝，之后回到 R 完成真实工作。
 
@@ -220,7 +220,7 @@ int main(int slot)
 
 备用 S 的 Create 只负责把尚有效的 Context 压到 R 上方，销毁 R 不会自动移除埋在栈中的旧 handle。Pop 返回 S，使下一次 Resolve 看见失效 R 并拒绝创建；两个哨兵保持原值。`SetDevice(card)` 替换失效栈顶后，当前值必须等于 card 的真实 Primary handle。销毁 S 与清空当前值结束这一轮，下一张卡从空栈开始。
 
-## 固定程序怎样证明顺序和数值
+## 顺序与数值核验
 
 `tests/units/u28.c` 以受信内核 fixture 建立 BO、GPUVA、Pin、Module、Stream 和 Event，再用现有底层函数提交跨引擎序列。初始查询要求 E/F 为 `NOT_READY` 且 Compute accepted 计数保持；一次 `tu_stream_progress` 后计数仍保持，说明 Kernel 等待 H2D 前缀。后续循环推进已有状态直到 Event 终止，以 Event 与 Engine 计数作为顺序证据。
 
@@ -290,7 +290,7 @@ static int progress_event(TuU28Fixture *fixture, u64 event)
 
 本章在 `stages.json` 中承接 U27 的全部开发模块、固定测试、GPU 输入与用户 ELF 列表，再增加 `tests/units/u28.c`、`tests/user/u28.c` 及该用户 ELF 对 `module_add.S` 的 blob 依赖。参考版应在服务器 Ubuntu 上分别用 `PROFILE=reference UNIT=28 DEVICES=1` 和 `DEVICES=6` 构建运行，检查 U00–U28 的 31 个有序标记、20 个实际用户 ELF 以及输入指纹和固件来源。development 仍保留 TODO，必须按正文完成自己的入口并经同样拓扑验证；参考版通过不能转记成 development 通过。站点导航保持 U00–U28，待完整 61 配置矩阵与严格站点验收后才能另行发布候选章。
 
-## 遇到失败时先核对哪条证据
+## 失败证据核对
 
 若用户程序返回非零，首先读取其 Task slot 与 `one_card` 阶段码，而不是只看外层缺少的 PASS。创建阶段失败应对照当前 Context 栈、Primary 资源代和输出哨兵；跨 Context 拒绝失败应核对两个 handle 的创建 owner。若真实数据轮次失败，应检查被选中的卡、注册的三张主机页、三个 GPUVA 映射和用户 ELF 中实际嵌入的 `module_add.S` 哈希。保持这些身份对应，才能分清输入路径、依赖边和算术结果。
 

@@ -8,7 +8,7 @@
 
 Kernel 使用 Module 已有的 Context、epoch、参数大小、grid/block/shared 与 poisoned 验证；Copy 使用固定页权限、BO 角色、范围和页分段机制。Graph 不复制另一套校验器。取得的是对象本体 token，不是仅保存可过期的公开 handle 数值。Module、pin、BO 和 GPUVA 在 Exec 销毁前保持有效。
 
-## Graph handle、模板和 Exec 的公共边界
+## Graph模板与Exec
 
 ```c
 #ifndef RVOS_TUTORIAL_GRAPH_H
@@ -56,7 +56,7 @@ int tu_graph_test_set_edge(TuTask *owner, u64 graph, u32 node, u32 dep);
 #endif
 ```
 
-## 拓扑排序、引用、版本编译与失败回滚
+## 拓扑编译与回滚
 
 下列代码展示稳定排序、每节点引用、64 KiB 私有参数 bank、最多 256 条编译命令，以及每页最多 64 条、最多八段的 resident IB 准备。U37 编译这些内容但不提交，U38/U39 分别验证作业与设备执行。大聚合体采用原位清零，避免在小内核栈上构造数百 KiB 的临时值。
 

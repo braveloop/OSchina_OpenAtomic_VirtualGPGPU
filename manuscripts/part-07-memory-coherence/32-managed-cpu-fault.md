@@ -46,7 +46,7 @@ examples/tutorial/development/kernel/trap.c
 examples/tutorial/tests/units/u32.c
 ```
 
-## 2. 为什么 CPU 会发生 page fault
+## 2. CPU缺页原因
 
 GPU 获得 block 前，CPU 页表包含 16 个有效叶子：
 
@@ -115,7 +115,7 @@ CPU_RESIDENT
 
 `POISONED` 不会被当作成功状态继续访问。这样可以避免一侧持有旧数据时，另一侧又获得有效映射。
 
-## 4. 先建立可验证的 GPU resident 状态
+## 4. GPU驻留状态
 
 CPU fault 必须从真实 GPU resident 状态开始。`tu_managed_publish_gpu()` 先撤销 CPU PTE 并执行 `sfence.vma`，再将 64 KiB RAM 内容通过 H2D 传到 allocation 对应的 BO，最后发布 GPU leaf。CPU 访问在 H2D 开始前就已撤销；DMA 或发布失败时恢复 CPU mapping，无法安全恢复则进入 `POISONED`。
 
@@ -361,7 +361,7 @@ static int tu_managed_map_cpu(TuManagedObject *object)
 
 如果中途无法分配下级页表，已经安装的 PTE 会被撤销。只有 16 个 leaf 全部成功后才返回 `TU_UAPI_OK`。最后的 `sfence.vma` 清除当前 hart 可能缓存的无效翻译，使重试指令重新遍历 Sv39。
 
-## 8. Trap 入口如何接入
+## 8. Trap入口接入
 
 U32 在 U 态 trap dispatcher 中增加 load/store page fault 分支：
 
@@ -386,7 +386,7 @@ else if (cause == 13U || cause == 15U) {
 4. 通过 `sret` 恢复 U 态寄存器；
 5. 从未修改的 `sepc` 重试访问。
 
-## 9. 固定程序如何证明发生了真实迁移
+## 9. 真实迁移核验
 
 只检查 residency 枚举无法证明 DMA 传输了数据。U32 固定程序对每个 4 KiB page 写入不同的首尾标记：
 
@@ -435,11 +435,11 @@ for (u32 page = 0; page < TU_MANAGED_BLOCK_BYTES / PAGE_SIZE; ++page) {
 
 `address + 12345` 位于 allocation 中间，用于证明 fault 查找按范围命中，而不是只接受 block 起始地址。
 
-## 10. 非法 fault 与重复 fault
+## 10. 非法与重复fault
 
 固定程序还覆盖三个边界：
 
-### 10.1 另一个 Task 的相同地址
+### 10.1 跨Task同址
 
 > **示意片段**：展示外来 Task 访问 managed 页时的 owner 检查。
 
@@ -461,7 +461,7 @@ tu_managed_cpu_fault(&owner,
 
 区间采用左闭右开规则 `[address, address + bytes)`。
 
-### 10.3 CPU resident 但 PTE 缺失
+### 10.3 CPU驻留缺PTE
 
 程序再次撤销 CPU PTE，然后调用 fault handler：
 
@@ -550,15 +550,17 @@ revoke GPU
 
 下一章进入 U33：Managed GPU 缺页，把 GPU 对无效 Managed leaf 的访问转换为设备 fault record，并区分 Managed miss、普通缺页和权限错误。
 
-## 从显式回迁到缺页回迁：完整状态交接
+## 显式与缺页回迁
 
 U32 固定程序使用显式 helper 先制造 GPU_RESIDENT，再触发 CPU fault；U35 的正常 Kernel 提交改为 GPU lease 加按需 H2D。两者都遵守排他顺序：CPU PTE 必须在 GPU leaf 发布前撤销，回到 CPU 时先撤销 GPU leaf，D2H 成功后才能安装 CPU PTE。显式 helper 只用于受信固定程序，不是应用可调用的公开 UAPI。
 
-### 固定测试的显式 GPU 发布与回滚
+### GPU发布与回滚
 
 第 4.2 节给出 `managed.c` 中完整的 `tu_managed_publish_gpu()`，固定测试通过它制造 GPU_RESIDENT 状态。其回滚边界在两处：H2D 失败时直接尝试恢复 CPU PTE；GPU leaf 发布或读回失败时，先撤销已发布的 GPU leaf，再尝试恢复 CPU PTE。GPU leaf 无法撤销或 CPU PTE 无法恢复时保留 `POISONED`，避免两侧同时取得有效映射。正常 U35 提交使用 GPU lease，不预拷贝，而是等待 GPU 的 Managed fault 后按需服务。
 
-### CPU fault、D2H、释放与退出（`managed.c`）
+### CPU 故障与所有权回收
+
+`managed.c` 的 CPU fault 路径先撤 GPU leaf、等待访问静止，再用 D2H 搬回完整 64 KiB 块并恢复 CPU PTE；释放与退出要在引用退净后回收对象。
 
 ```c
 int tu_managed_cpu_fault(TuTask *owner, u64 address, bool write)
@@ -685,7 +687,9 @@ int tu_managed_drop_owner(TuTask *owner)
 
 `lease_seq` 是最近已接纳 Kernel 的全局序号。CPU fault 在等待该序号时不持有迁移锁；若 GPU 还处于 WAITING、reset 或 error，不能提前发布 CPU PTE。成功路径先通过安静 VM 事务撤销 GPU leaf 与失效 TLB，再 D2H，最后安装 16 个 CPU 4 KiB PTE 并 `sfence.vma`。释放则要求 CPU_RESIDENT，不得销毁 GPU 租约或正在迁移的对象。
 
-### 后续租约与故障服务（`managed.c`，U35 条件分支）
+### 后续租约与故障服务
+
+`managed.c` 中后续租约与故障服务属于 U35 条件分支：只在 token 匹配且 DMA 完整结束后发布新驻留状态，失败则保留可追踪对象。
 
 ```c
 #if TU_UNIT >= 35
@@ -816,7 +820,9 @@ int tu_managed_gpu_fault_service(TuTask *owner, u64 handle,
 
 提交前仅撤销 CPU 映射，保留 GPU Managed-invalid leaf；`tu_managed_submit_end` 在 ring 接纳失败时恢复 PTE，接纳成功则记住 seqno。故障服务同时核对 owner、Context、VA、访问种类、seqno、reset generation 和 token。失败 POISON/ABORT，成功只发布该 token 的页，并恢复原 Warp PC；已迁移页不重复 H2D。这样 U32 CPU fault 能在后来章节与等待中的 GPU 执行正确互锁。
 
-### GPU leaf 撤销的全局安静条件（`gpu_vm.c`）
+### GPU 叶项撤销条件
+
+`gpu_vm.c` 撤销 GPU leaf 前要求相关访问达到全局静止；CPU fault 只有在旧 GPU 翻译失效后才能 D2H 并发布 CPU leaf。
 
 ```c
 int tu_gpu_vm_managed_set_gpu(TuTask *owner, u64 context_handle,
@@ -943,7 +949,9 @@ int tu_gpu_vm_managed_unmap(TuTask *owner, u64 context_handle,
 
 普通 VM 事务只能在已接纳工作退休后运行。U34 WAITING Warp 上的 fault 服务使用另一条窄路径，不调用这里的 global quiet；CPU 回迁则必须先等待 Context 执行引用，确保 quiet 可以收敛。整块撤销发生在 D2H 前，禁止两侧同时访问。
 
-### 固定数据与负路径（`tests/units/u32.c`）
+### 固定数据与负路径
+
+`tests/units/u32.c` 的固定数据与负路径验证 GPU leaf 撤销后逐个 4 KiB DMA 搬回 64 KiB 块，任一失败都不能让两侧同时有效。
 
 ```c
 #include "context.h"

@@ -1,12 +1,10 @@
 # U00：启动 RV64 CPU OS 基线
 
-> U00 代码时间点：本页带有 `tu-source mode=replace` 的块，是本章完成时的最小完整文件片段。同一路径按 `part` 顺序拼接后用于历史开发版回放；它不等于今天 `reference/` 树的对应文件。当前完整实现应以 `examples/tutorial/reference/` 中的文件为准，不能用这些旧片段覆盖现行参考树。
-
 U00 从一套可以启动的 RV64 CPU OS 基线开始。运行本章程序后，QEMU 会加载固件，OpenSBI 会进入 RVOS 的 S 态入口，RVOS 随后建立内核栈、进入 C 函数并通过 SBI 串口输出检查结果。
 
 完成本章后，继续进入 [U01：PCI 枚举与六卡 BAR](part-01-device-foundation/01-pci-enumeration.md)。
 
-## U00 已经提供什么
+## U00前驱能力
 
 CPU OS 基线已经包含以下部分：
 
@@ -41,7 +39,7 @@ QEMU rscvos → pflash low-level boot（M 态） → OpenSBI（M 态） → RVOS
 
 QEMU 首先从 pflash 执行 low-level boot。启动代码将 OpenSBI、设备树和 RVOS 镜像装入约定的内存位置，然后把控制权交给 OpenSBI。OpenSBI 完成机器态初始化后，以 S 态启动 RVOS。
 
-## 为什么 RVOS 从 S 态开始执行
+## RVOS的S态入口
 
 RISC-V 将软件划分到不同的特权级。本项目使用其中三个层次：
 
@@ -75,7 +73,7 @@ next-mode = <0x1>;
 
 构建脚本将 RVOS 的 `os.bin` 放入 pflash，low-level boot 再把它复制到 `0x80200000`。因此 OpenSBI 跳转的 `next-addr` 正好指向 RVOS 镜像入口。
 
-### OpenSBI 完成 M 态到 S 态的交接
+### OpenSBI特权态交接
 
 OpenSBI 的 `sbi_hart_switch_mode` 根据设备树配置完成切换。核心操作可以概括为：
 
@@ -234,7 +232,7 @@ TU RUN PASS unit=00 profile=development devices=0 markers=1 serial=...
 
 看到这四行后，说明当前源码已经完成编译，固件成功启动，RVOS 进入 S 态 C 入口，启动参数检查和串口输出均已完成。
 
-## 如何阅读运行结果
+## 运行结果解读
 
 U00 的输出来自三个连续层次：
 
@@ -280,7 +278,9 @@ make -C examples/tutorial build UNIT=00 PROFILE=development
 make -C examples/tutorial run UNIT=00 PROFILE=development
 ```
 
-### 出现 `TU STAGE FAIL stage=00`
+### 启动阶段失败诊断
+
+出现 `TU STAGE FAIL stage=00` 时，先看失败前的 hart、`next_arg1` 和 `satp`；它们分别帮助定位启动核、OpenSBI 传参和页表切换是否符合 U00 预期。
 
 查看失败行之前打印的 hart、`next_arg1` 和 `satp`，然后核对：
 

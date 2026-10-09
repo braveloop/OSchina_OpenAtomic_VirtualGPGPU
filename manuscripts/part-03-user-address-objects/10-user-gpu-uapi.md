@@ -19,9 +19,9 @@ make -C examples/tutorial run UNIT=10 PROFILE=development DEVICES=6
 
 `support/tu_uapi.h` 定义 16 字节头、40 字节 Device Query 与错误码：`0` 成功，`-1` 表示语义字段无效，`-7` 表示 U10 尚不支持的 op，`-8` 表示用户范围或权限错误。私有 GPU ecall 寄存器为 `a7=0x5455,a0=op,a1=requestVA,a2=exactSize`，返回值在 a0；CPU 协作让出为 a7=124，退出为 a7=93。固定 `_start` 保留内核初始 a0 作为本项目 Task 槽号并调用 `main(int slot)`，这不是宿主进程的 argc，也不是请求可以选择对象所有者的字段。下面的代码把这些已提供的 ABI 接到独立 Task、用户指针和设备查询路径。
 
-## Task 的状态、Trap 布局和页账本
+## Task状态与页账本
 
-完整 `examples/tutorial/development/kernel/task.h` 共 2 段，按编号拼接。
+`TuTask` 同时保存 Trap 返回状态和可回收页账本，后续用户入口依赖这些字段；完整 `examples/tutorial/development/kernel/task.h` 共 2 段，按编号拼接。
 
 <!-- tu-source unit=10 path=kernel/task.h mode=replace part=1/2 -->
 ```c
@@ -115,9 +115,9 @@ _Noreturn void tu_task_exit(int status);
 
 `TuTask` 把页表根、用户 Trap 页和每个由自己申请的 DMA 页放在同一生命周期内。页种类与 `page_count` 提供释放时的账本，不依赖生产 Task 或隐藏全局分配器替本章回收。槽号与代际是内核分配的身份；用户启动参数里的槽号只是固定程序观察值，不能参与 Context 所有者判定。
 
-## 内核栈、Sv39 映射与协作切换
+## 内核栈与Sv39切换
 
-完整 `examples/tutorial/development/kernel/task.c` 共 5 段，按编号拼接。
+每个 Task 使用自己的内核栈，Sv39 映射和协作切换共同维护陷入期间的地址可达性；完整 `examples/tutorial/development/kernel/task.c` 共 5 段，按编号拼接。
 
 <!-- tu-source unit=10 path=kernel/task.c mode=replace part=1/5 -->
 ```c
@@ -412,9 +412,9 @@ int tu_user_load_elf(TuTask *task, const u8 *image, size_t bytes);
 
 加载入口接收内核已嵌入的完整 ELF 字节及明确长度，输出对象是当前 `TuTask`。分配经过 Task 页账本，失败时按已取得页面逆序回收。固定入口、段类型与虚拟地址布局由下一段实现检查，装载范围由本章 ELF 子集定义。
 
-## 装载 PT_LOAD、BSS 与用户栈
+## ELF段与用户栈
 
-完整 `examples/tutorial/development/kernel/user_loader.c` 共 2 段，按编号拼接。
+装载器按 `PT_LOAD` 复制文件内容、清零 `BSS`，再建立用户栈；完整 `examples/tutorial/development/kernel/user_loader.c` 共 2 段，按编号拼接。
 
 <!-- tu-source unit=10 path=kernel/user_loader.c mode=replace part=1/2 -->
 ```c
@@ -537,9 +537,9 @@ int tu_user_load_elf(TuTask *task, const u8 *image, size_t bytes)
 
 ELF 头检查 RV64、小端、RISC-V、固定入口、程序头数量及对齐，错误在解引用程序头前拒绝。段循环处理 `PT_LOAD`，入口必须位于可执行段内；任一映射失败使 Task 准备失败并释放已取得的页。本阶段接受固定地址的静态 ELF，按 4 KiB 页映射，不处理动态解释器和重定位。
 
-## 用户指针不是可信内核指针
+## 用户指针信任边界
 
-下面 1 段即完整的 `examples/tutorial/development/kernel/usercopy.h`。
+用户指针来自 U 态请求，不能直接当作可信内核指针解引用，必须先检查所属页与权限；下面 1 段即完整的 `examples/tutorial/development/kernel/usercopy.h`。
 
 <!-- tu-source unit=10 path=kernel/usercopy.h mode=replace part=1/1 -->
 ```c
@@ -562,9 +562,9 @@ int tu_copy_to_user(PageTable *table, u64 destination,
 
 这里显式传当前 Task 的页表，不接受 request 中的页表或 owner 指针。`tu_user_access` 用于副作用前的全范围预检，`tu_copy_from_user` 与 `tu_copy_to_user` 再完成逐页搬运。接口故意不链接生产的 `copy_from_user/to_user`，因为那些路径会触发当前生产 GPU Managed fault 逻辑，与本章独立 UAPI 不同。
 
-## 逐页权限预检与无部分 copyout
+## 逐页预检与copyout
 
-完整 `examples/tutorial/development/kernel/usercopy.c` 共 2 段，按编号拼接。
+`copyout` 先预检所有目标页的权限，再按页复制，避免后一页失败时留下前缀写入；完整 `examples/tutorial/development/kernel/usercopy.c` 共 2 段，按编号拼接。
 
 <!-- tu-source unit=10 path=kernel/usercopy.c mode=replace part=1/2 -->
 ```c
@@ -663,9 +663,9 @@ int tu_copy_to_user(PageTable *table, u64 destination,
 
 `tu_user_access` 先验证整个请求覆盖的每一页，防止跨页 copyout 在第二页失败时已改写第一页前缀。真正复制仍按页内剩余长度切块，并在每块使用已核对的物理页地址。固定负例会给 RW 页尾接一页 RO，确认整段拒绝后 RW 前缀字节保持不变；该断言覆盖用户拷贝原语的跨页预检，GPU DMA 与事务回滚由各自的门禁检验。
 
-## 使用已有纯 CPU trampoline
+## CPU陷入跳板
 
-下面 1 段即完整的 `examples/tutorial/development/kernel/trap.h`。
+这里沿用已有的纯 CPU `trampoline`，将用户态陷入与返回接到 RVOS 的任务状态；下面 1 段即完整的 `examples/tutorial/development/kernel/trap.h`。
 
 <!-- tu-source unit=10 path=kernel/trap.h mode=replace part=1/1 -->
 ```c
@@ -786,9 +786,9 @@ void tu_user_trap(void)
 
 用户陷入进入 C 后尽早恢复 kernel stvec，避免内核 IRQ 误沿用户 `sscratch` 路径。`YIELD(124)` 只在 a0..a2 全零时协作切换，并在恢复前写 a0=0；`EXIT(93)` 记录有符号状态后终止当前 Task。私有 GPU ecall 走 `a7=0x5455` 的请求分发，未知号返回本项目的 NOT_SUPPORTED。异常打印 cause/sepc/stval，并以非零状态退出该 Task。
 
-## 请求分发只有一个入口
+## 请求单入口分发
 
-下面 1 段即完整的 `examples/tutorial/development/kernel/uapi.h`。
+所有 GPU 请求通过同一分发入口读取操作号与受检请求长度，避免不同入口绕过 Task 身份核对；下面 1 段即完整的 `examples/tutorial/development/kernel/uapi.h`。
 
 <!-- tu-source unit=10 path=kernel/uapi.h mode=replace part=1/1 -->
 ```c
@@ -806,9 +806,9 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 request,
 
 分发器只接收当前内核 Task 指针和从 Trap 上下文取得的操作号、请求虚拟地址与精确字节数。用户不能附带一个伪造的 owner 令内核改查别人的 Context。具体请求结构由已提供的 `support/tu_uapi.h` 固定布局，避免在每个 C 文件重复声明可能漂移的 wire 类型。
 
-## U10 Device Query 与后续 Context 边界
+## Device Query边界
 
-下面 1 段即完整的 `examples/tutorial/development/kernel/uapi.c`。
+U10 的 Device Query 只公开受检设备信息，后续 Context 操作仍由当前 Task 身份约束；下面 1 段即完整的 `examples/tutorial/development/kernel/uapi.c`。
 
 <!-- tu-source unit=10 path=kernel/uapi.c mode=replace part=1/1 -->
 ```c
@@ -872,7 +872,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
 
 U10 只处理设备查询：先完整 copyin，再校验版本、精确长度、保留字段与必须清零的输出字段。整段可写性预检在读取设备寄存器之前完成；随后返回枚举数、设备版本、能力值与显存容量。代码只读已经枚举的 BAR0 属性寄存器，不向用户交出 BAR 地址或物理页。
 
-## 固定程序怎样证实隔离与错误码
+## 隔离与错误码核验
 
 `tests/user/u10.c` 在每个 Task 的 BSS 先要求 `task_witness==0`，写入含槽号的不同值，调用真实 yield 后要求仍是自身的值。两实例从同一 ELF 装载，却有独立物理页；若错误地共用数据页，第二个 Task 的写入会污染第一个。固定用户程序还逐张卡查询精确 `0x54550000 | TU_STAGE` 版本、能力位零和 4 GiB 容量，检查未知 op、错误字节数、空指针、坏头、越界 ordinal 的错误码。这个版本值是当前开发版端点的设备级别，不是请求头的版本 1。
 

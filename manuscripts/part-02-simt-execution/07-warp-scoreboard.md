@@ -16,7 +16,7 @@ make -C examples/tutorial run UNIT=07 PROFILE=development DEVICES=1
 
 GPR 是通用整数寄存器，指 `x0..x31`，与 U08 才加入的 FP 寄存器分开。RAW（写后读）在本节指后一条指令想读 `LW` 尚未返回的 GPR 值；若不等，就会读到旧值。WAW（写后写）在这里指后一条指令先写了目的 GPR，但前一条 `LW` 的迟到响应随后覆盖这个新值。记分牌针对当前 active lane 的真实寄存器用途阻止这两类错误，不把“某条指令还没发射”一律算作 RAW/WAW。
 
-## 前驱状态和新增状态分别属于谁
+## 前驱与新增状态
 
 先把“在途访问”和“当前指令实际使用哪些寄存器”写成两个不同结构。pending 槽保存一个 warp 的一个 LW issue group，而 `TuInstructionUse` 是每次从真实指令字译码出的临时结果。两者分离才能在不改旧 RV32 寄存器阵列布局的前提下判断 RAW/WAW、容量与 drain；若把所有停顿都塞进一个布尔位，P1/P2 的计数边界无法定义。
 
@@ -172,7 +172,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
 
 四个 `u32` 都由解释器实际事件更新；`LOAD_COMPLETIONS` 的单位是 lane 响应，`MODEL_CYCLES` 是本模型的逻辑时钟。上一单元的 `splits/full_mask/issues` 没被重新命名或混成新计数，U05 的控制流断言仍可在累计镜像运行。device BAR0 的只读窗口只是公开这些字段，不能用寄存器读函数临时算一个与真实执行状态无关的数。下一节会把读取路径接到当前 QOM 卡对象。
 
-## 在现有解释器里加入延迟响应
+## 解释器延迟响应
 
 下面十段按编号拼接为完整的 `examples/tutorial/development/device/tu_simt.c`，覆盖 U06 同名文件。源码包括前驱的取指、分歧、shared、barrier 路径，也把 pending 类型、到期完成、候选选择与 LW 延迟写回放在同一解释器里。它不带入未来 FP32 逻辑，原有故障语义仍允许早期 VRAM store 局部可见。失败的 DISPATCH 仍不能发布成功 fence。
 
@@ -715,7 +715,7 @@ B-type 与 JAL 保留偏移恢复和目标对齐检查，CSRRS 仍只允许模�
 
 每 warp 最多一组 pending LW，所以“再来一条 LW”即使不读前一条目的寄存器，也可能因容量限制暂缓。这个容量等待不算 RAW/WAW，不能混进 `SCOREBOARD_WAITS`。一个待完成响应要保存本次 issue 的 lane mask、目的寄存器、每个 lane 已读取的 32 位值和 ready_cycle；否则等十六个模型周期后重读 BAR2，会把其间的写入错当成原 LW 的结果。`LW x0` 仍检查有效地址并产生真实响应，只是不把返回值写入寄存器，也不占 GPR 依赖位。
 
-## 先取值、后写回为什么需要两个时点
+## 取值与写回时点
 
 U07 的 LW 指令在 issue 时对当前 active lane 逐项计算地址、检查四字节对齐与 BAR2 边界，并冻结每个有效读值。此时 PC 可前进，但架构目的寄存器不得先写；只有模型周期达到 `ready_cycle`，且响应仍属于本次 warp/dispatch，才写回并清记分牌。对立即跟随的 `ADD t3,t1,t2`，`t1` 仍未准备好，所以该 warp 的这组 lane 不能发射 ADD；对只读 `t0` 的 `ADDI t2,t0,7`，前一条 LW 不构成依赖，应该正常 issue。如此区分比“LW 后把整卡暂停十六轮”更能显式验证延迟隐藏。
 
@@ -729,7 +729,7 @@ completion: 到期写回 t1 的已冻结值，清对应 lane 的记分牌
 
 这条 LW 状态时序要求一次 issue 先完成所有参与 lane 的地址检查，整组有效后才安装 pending。`ready_cycle` 取当前模型周期加 16，因而同一固定程序具有可复现的完成顺序。写回只覆盖原 issue mask 的 lane，未参与 lane 的寄存器保持原值。`x0` 响应不安装目的寄存器依赖；非法地址触发 fault，有效访问仍计入 `LOAD_COMPLETIONS` 的 lane 响应数。
 
-### RAW、WAW 和容量不是同一个原因
+### RAW与WAW容量
 
 RAW 是后一条指令要读取尚未写回的目的寄存器；WAW 是后一条指令要写同一寄存器，若提前写会被迟到的 LW 覆盖。两者必须按“当前指令真实译码出来的源/目的寄存器”与 active lane mask 比较，不能把立即数字段、未参与的 lane 或 x0 当成依赖。第二条 LW 遇到本 warp 已有 pending 时则是容量限制，即使目的寄存器不同也需要等待；这不属于记分牌依赖。BAR 与 EBREAK 还必须先 drain 本 warp 的 pending 响应，不能在数据尚未写回时让屏障或退出把相关状态提前销毁。
 
@@ -743,7 +743,7 @@ RAW 是后一条指令要读取尚未写回的目的寄存器；WAW 是后一条
 
 这张表按原因分列，不能把每个没有 issue 的时刻都报为 scoreboard stall。U07 的固定第二程序专门利用其它 warp 做独立整数运算，证明一个 warp 正因 RAW 等待时，整个 CTA 不必全部停住。一个 warp 的纯自循环或某次未被 round-robin 选中也不应增加 `SCOREBOARD_WAITS`。fault/reset 时应丢弃 pending 快照，不能让旧响应在下一代 ring 中晚到并写回新执行的寄存器。
 
-### lane mask 为什么不能被一个 warp 级 bool 取代
+### 逐通道掩码的必要性
 
 U05 已允许一个 warp 内不同 lane 分支，某次 LW 的当前 issue mask 不一定是全部 32 位。若只有偶数 lane 执行 `LW t1`，这些 lane 的 t1 尚未就绪；奇数 lane 在另一条路径上读自己的 t1 时，并未依赖这次 LW。记分牌需要记录“寄存器号 × lane mask”，在译码后检查当前指令实际读取和写入的寄存器，再与未完成 LW 的目的寄存器和参与 mask 求交。用一个 `warp_waiting=true` 会错误阻断奇数 lane 的独立路径，也让 `OTHER_WARP_PROGRESS` 的归因失去精度。
 
@@ -757,7 +757,7 @@ consumer D: read t2, mask=0xffffffff  -> 无寄存器冲突
 
 这个掩码例子是依赖判断的真值表，不表示固定 P1/P2 程序恰好使用了偶数分支。位图交集为空时，当前 instruction group 可以继续；交集非空时，阻塞的仍是该条指令的当前组，不能替未参与的 lane 宣称已 issue。寄存器号来自译码结果而非指令位段的通用解释：I 型立即数占用的高位恰好和 R 型 rs2 位置重合，错误地对所有 opcode 读取 rs2 会制造虚假 RAW。`rd=x0` 不创建依赖位，但地址错误仍不能因为结果被丢弃而跳过检查。
 
-### 一个 pending 组不能被第二个 LW 覆盖
+### 待完成组的唯一性
 
 “最多一组 pending/warp”既是容量边界，也是响应快照的所有权边界。若第一条 LW 已保存目的 t1、当前 mask 和 32 个值，第二条 LW 不能直接重用该槽，否则第一条的值与 ready_cycle 会丢失。第二条 LW 可以等待第一条完成后再 issue，计数不能把这段容量等待归为 RAW/WAW；若第二条还要读取 t1，则同一时刻也可能有真实依赖，但统计只应按实际观测的原因分类。固定 P1 的 `LW x0` 后紧跟 `LW t5` 特意把“无 GPR 依赖却容量满”放进执行路径。
 
@@ -771,7 +771,7 @@ LW t5 issue       -> 新 slot(mask, rd=t5, values, ready_cycle)
 
 `LW x0` 的值虽不写回寄存器，响应却是完成过的访问，因而计入 lane 级完成数。若 x0 被错误装入记分牌，后续常用 x0 的 ADDI 会被虚假阻断；若 x0 LW 被直接当 NOP，P1 的完成数会少一个 block。slot 清空应在完成该响应之后，不能在 PC 前进时清，否则第二 LW 会越过容量边界。这个示例不要求新增“容量等待计数”寄存器，避免把尚未定义的统计名称伪装成公开 ABI。
 
-## 四个只读统计怎样对应真实事件
+## 只读统计与事件
 
 现有 `device/tu_device.c` 已在每次 DISPATCH 前清空 `simt_stats`，reset 也会清掉该对象；同环 DMA 不触发这一步。只需把四个已定义的私有 BAR0 偏移接到读寄存器分支，避免实现一套与解释器字段脱节的第二计数器。写这些地址仍不构成可配置 API，能力位继续为零。
 
@@ -1298,7 +1298,7 @@ QEMU 读 BAR0 返回的是本卡 `TuDeviceState` 的当前字段，六卡不会�
 
 如果一个周期没有可运行 warp，但仍有 pending，解释器应直接跳到最早 `ready_cycle`，先处理到期响应再继续选择 warp。跳过的空闲周期计入 `MODEL_CYCLES` 的时间推进，却不凭空补算 `SCOREBOARD_WAITS`；后者只记录确实观察过的依赖等待。`OTHER_WARP_PROGRESS>0` 只说明存在按本模型定义的跨 warp 有效前进，不能换算物理 GPU 的 latency hiding 倍率或吞吐。固定测试只要求 `MODEL_CYCLES>=ISSUES` 且有界，不硬编码某一调度实现的精确周期数。
 
-### 计数发生在一次 DISPATCH 的哪个边沿
+### DISPATCH计数时点
 
 设备在收到下一条 DISPATCH 时清空 U05/U07 的本次解释器统计，然后在指令 issue、依赖观察或 Load 完成的实际事件上递增相应字段。命令环里的 DMA 仍会推进 ring seqno，却不属于 SIMT 解释器，所以不应把 `LOAD_COMPLETIONS` 当成 H2D/D2H 的拷贝字节数。成功完成后，`tu_ring_tick` 先置 KERNEL_DONE 原因，再写成功水位并更新 INTx；CPU 取得 fence 后读取计数时，看到的是该 DISPATCH 的终态。reset 清空 sticky fault、pending 与计数，确保坏程序不会把旧响应带到恢复运行。
 
@@ -1315,7 +1315,7 @@ QEMU 读 BAR0 返回的是本卡 `TuDeviceState` 的当前字段，六卡不会�
 
 [NVIDIA Nsight Compute 官方计数说明](https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html)按设备架构区分周期、管线和等待原因。本章借鉴依赖等待与其它原因分账的思路，并将 16-cycle 延迟、四个 BAR0 统计和 round-robin Warp 调度定义为 QEMU 模型参数。分析记录须同时包含 `UNIT`、设备数、GPU blob、source fingerprint 和这些参数，才能复现相同口径的模型计数。
 
-## 固定程序 P1：依赖、容量、屏障和退出
+## P1依赖与屏障
 
 `tests/gpu/scoreboard_dependency.S` 使用 RV32I+Zicsr 真指令；其参数头有两条 LW，分别读输入/输出 BAR2 偏移。每个 lane 以 `mhartid` 定位自己的 `u32`，再执行六条主体 LW：第一次读 x，经过独立 ADDI 后形成 RAW；第二次读 x 后用 `ADDI t4,x0,11` 构造 WAW；第三次 LW 写 x0，紧接的第四次 LW 触发本 warp pending 容量等待；第五次 LW 的值不参与输出，但 BAR 必须等它完成；第六次 LW 写 x0，EBREAK 必须等它完成。这样完成数应为每 lane 八次，包括两条参数 LW 和两条 x0 LW。
 
@@ -1341,7 +1341,7 @@ ebreak
 
 以 block=32、`card=0,round=1,lane=7` 为具体输入，`x=0*10000+1*111+7*3=132`，所以 P1 预期 `2*132+7+19=290`。若把 WAW 的 `t4=11` 错换成第二条 LW 读到的 x，则同一 lane 会变成 411；若跳过一条 `LW x0`，数值可能仍是 290，但 `LOAD_COMPLETIONS` 会从 256 变成 224，两条都当 NOP 则变成 192。两层证据抓的不是同一类错误：输出针对计算和写回先后，完成数针对被丢弃目的寄存器和 drain。更高 block 与六卡输入将 `tid`、card、round 都变化，使硬编码 290 不可能通过整个矩阵。
 
-## 固定程序 P2：一个 Warp 等待时其它 Warp 做什么
+## P2等待期调度
 
 `tests/gpu/scoreboard_progress.S` 的 warp0 在读取 x 后立即执行依赖 ADD，触发 RAW 等待。其它 warp 先执行 32 次整数循环，每次只更新与 pending 目的无关的计数寄存器，然后才读取自己的 x 并生成输出。这样在 block=64/128 时，调度器有实际可 issue 的其它 warp 指令；block=32 只有 warp0，`OTHER_WARP_PROGRESS` 必须为零。每 lane 的参数头两次 LW 加主体一次 LW，共三次响应；固定测试据此要求 `LOAD_COMPLETIONS=3*block`。
 
@@ -1363,7 +1363,7 @@ ebreak
 
 warp1..3 的循环不是无界 workload：计数从 32 递减至零，且不依赖 LW 返回值。程序输出必须逐 lane 等于 `x+tid+3`，并在同一镜像的 32/64/128-thread 几何中成立。`OTHER_WARP_PROGRESS` 在 64/128 时应大于零，才能证明等待时确有另一 warp 的真实 issue；32 时该统计必须为零。`SCOREBOARD_WAITS>0` 与数值一起说明依赖被识别，但不把 `MODEL_CYCLES` 的精确值硬编码为性能目标。
 
-## 内核如何核对输入、输出和统计
+## 内核数据与统计核验
 
 `tests/units/u07.c` 分配一页 DMA staging，在逐卡串行测试中复用，并向每卡不同的 BAR2 后备存储上传两份 RV32 `.text`。每种 block 大小做两轮，输入是 `card*10000+round*111+tid*3`，结果区先灌 `0xdeadbeef`；参数、输入和结果均通过 H2D，执行后再 D2H。`tu_u07_check_stats` 在对应 DISPATCH fence 成功之后、D2H 之前读取四个私有计数和 U05 的 issue 数。D2H 不重置计数，但把读取放在它之前可清楚标示被观察的是哪一条 dispatch。
 
@@ -1399,7 +1399,7 @@ if (block == 32U && other)
 
 表中的响应数不是单次事务大小，也不是 BAR2 传输字节数。比如 P1 的 block128 有八条 LW 各覆盖 128 lane，所以 `8*128=1024` 个 lane 响应；GPU 指令取字节、DMA 传参和 D2H 都不进入这个计数。两轮运行会在每次 DISPATCH 清零后分别得到同样的响应次数，但输入数值不同。六卡时每卡再独立执行相同矩阵，测试通过卡 ordinal 改变输入，不允许把卡0结果复用于其它卡。
 
-## 错误路径和 reset 不能让旧响应晚到
+## 错误与reset旧响应
 
 正向后只在 card0 上传四种坏 RV32 代码：从字节偏移 2 做 LW、从 `0xffffffff` 做 LW、在 RV32 子集中使用 funct3=3 的 RV64 LD，以及一次有效 LW 紧跟非法 opcode。第二项同时跨过 4 GiB BAR2 的最后一字节且未对齐，是复合边界负例；完整 4 GiB 地址域内，所有对齐的 RV32 u32 LW 地址 `0..0xfffffffc` 均容纳四字节访问。独立对象/GPUVA 的受限范围和权限由后续地址空间单元验证，本章保持 BAR2 的真实容量。每项都要求 KERNEL_FAULT、fault_seq 命中本次 seq、completed 保持旧值，随后 reset 并检查四个 U07 计数清零。
 
@@ -1426,7 +1426,7 @@ tu_ring_init(ring, ring->card, TU_RING_OFFSET, TU_RING_ENTRIES);
 
 这一顺序在 `tu_u07_fault` 中逐个检查返回值，表中仅省略分支和坏代码 H2D 上传。读取旧 completed 发生在上传完成之后、坏 DISPATCH 之前；若在上次 reset 的代际读值比较，本次 fault 的 seq 会被错误归类。reset 清理 sticky error 与 pending 后，固定测试再次运行一轮 32-thread P1，要求输出和统计恢复正常。它只在 card0 跑四项负例，其它实际枚举卡均跑正向数值与 IRQ；不要写成六卡分别验证四种故障。
 
-### 故障后的正常重跑为什么必要
+### 故障后正常重跑
 
 前三项负例在有效 LW 之前 fault，不能单靠它们证明 pending 取消；第四项则让一次有效 LW issue 后立即遇到非法编码，要求 fault 时 `LOAD_COMPLETIONS=0`。固定测试在每次故障后核对四个 U07 计数清零，最后再用原 P1 做一轮 `block=32,round=3` 的真实 H2D→DISPATCH→D2H。该轮输入和先前两轮不同，若错误地复用旧 BAR2 输出或未清的记分牌，逐 lane 数值或 `8*32` 响应数会暴露异常。这里的证据限于 QEMU 当前同步 bottom half 的故障与 reset 路径，不构造外部 worker 晚到；清理失败时仍保留 DMA staging 页并返回非零。
 
@@ -1443,7 +1443,7 @@ return tu_u07_positive(ring, page, 0U, 32U, 3U, true);
 
 这是 `tests/units/u07.c` 的恢复链；四条坏程序分别占一或两个 RV32 指令字，经相同 DMA 上传后才执行。故障处理逐次 reset，因此下一条坏程序不是借上一条留下的 sticky error 假通过。最后正常轮同时检查 32 个输出、256 个 lane 完成响应、真实等待与 IRQ 路径中的前驱配置。这里没有构造任意异步 worker，故 reset 的安全性仍限于本项目当前 QEMU bottom half 模型。
 
-## 从开发版骨架推进到可验证实现
+## 开发版实现路径
 
 仓库初始 `development/device/tu_device.c` 在 QOM realize 时明确返回 TODO，`development/device/tu_simt.c` 也保守失败；它们只在顺次应用 U01–U06 以及本页增量后才具备当前状态。先从 U01–U06 接通 PCI、MMIO、ring、DMA、RV32 与 CTA，再加入 pending/scoreboard，不能只复制本页四个 MMIO offset 就把默认 profile 说成可运行。内核侧几何入口也来自先前页面，不得用 reference 的完整文件绕过前驱。两个 profile 使用相同固定测试，但构建输入独立，不会自动导入对照实现。
 

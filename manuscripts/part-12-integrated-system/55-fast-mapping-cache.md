@@ -712,7 +712,7 @@ Miss 继续使用原翻译，只有成功才填入固定槽。容量有界使内
 
 重置 generation 变化令旧条目不可命中。超过十六槽触发可观察的淘汰。自测最终销毁私有锁和内存。
 
-### 19. Worker 运行上下文
+### 19. Worker上下文
 
 `examples/tutorial/reference/device/tu_worker.c` 第 255–283 行：
 

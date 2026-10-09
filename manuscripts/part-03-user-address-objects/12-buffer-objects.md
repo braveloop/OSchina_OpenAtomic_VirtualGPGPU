@@ -720,7 +720,7 @@ u64 tu_bo_free_bytes(u32 device)
 
 `tu_bo_drop_owner` 在 Task 退出时逐个检查本 Task 的活 BO；有 DMA 引用、隔离状态或 allocator 释放失败就返回错误，让上层在释放 Task RAM 前 fail-stop。正常路径先释放 backing 再放长期 Context 引用，避免悬空对象。`tu_bo_free_bytes` 只遍历内核 allocator 的空闲 extent，供固定测试核对真实回收量；它不是暴露给用户的显存物理布局接口。
 
-## Task 退出时先释放 BO
+## Task退出与BO释放
 
 完整 `examples/tutorial/development/kernel/task.c` 共 6 段，按编号拼接。
 
@@ -1312,7 +1312,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
 
 Destroy 和 Copy 请求只含输入，读取整个结构并验证版本、大小和保留字段即可，不要求 request 本身可写。Copy payload 是另一块用户内存，由 BO 数据路径按 H2D 或 D2H 单独预检读写权限。分发器还按每个 op 的精确结构大小拒绝错位请求，未知操作保持 NOT_SUPPORTED，不把任何失败偷换成成功标记。
 
-## 固定消费者怎样证明真实复制
+## 真实复制核验
 
 用户 ELF 为每个 Task 创建 Context 和 128 KiB BO，先从新 BO 的起始处 D2H 读取 4097 个零字节。随后从 BO offset 65532 开始 H2D 上传 8193 字节：该范围跨 64 KiB backing 边界，用户源与目标也跨 CPU 页。两个 Task 各在 BO 活跃时真实 yield 一次，恢复后 D2H 回读并逐字节比较 `(i*17+slot*29+device)&255`，不能只比较一个尾元素。
 

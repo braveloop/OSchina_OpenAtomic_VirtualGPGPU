@@ -2,11 +2,13 @@
 
 [U25](25-pitched-copies.md) 已能沿 Copy Engine 搬运受检二维物理段；U26 将源和目的都表示为同一 Context、同一卡上的 GPUVA。内核分别持有两端映射与 BO，检查读、写权限、长度和别名边界，再由设备对两侧独立做真实翻译和显存复制。CopyJob 的引用持续到设备 quiet，任何段失败只报告已完成前缀；Reset 换代后旧票据不能命中新作业。
 
-## 同一 CopyJob 的请求与分段
+## CopyJob请求与分段
 
 当前完整源码：{download}`copy.h <../../examples/tutorial/reference/kernel/copy.h>`、{download}`copy.c <../../examples/tutorial/reference/kernel/copy.c>`。
 
-### Copy interface：当前 `kernel/copy.h` 第 1–23 行
+### 复制接口
+
+`kernel/copy.h` 第 1–23 行保留 HostCopy 的一维、二维入口，并声明 D2D 准备接口；三者共用 Job 的启动、轮询和回收状态机。
 
 ```c
 #ifndef RVOS_TUTORIAL_COPY_H
@@ -36,7 +38,9 @@ int tu_copy_job_cancel(u64 job);
 
 Copy 接口保留一维和二维 HostCopy，同时为 D2D 增加受信准备入口。Job 的 start、poll、reap 和 cancel 共享同一状态机。卡内 D2D 路径不创建新 FIFO 或独立引擎槽。
 
-### D2D prepare（第 1/2 段）：当前 `kernel/copy.c` 第 203–243 行
+### 设备间复制准备（上段）
+
+`kernel/copy.c` 第 203–243 行的设备间复制准备上段核两端 GPU VA 与长度，再以 R/W 权限分别借源、目标 VM 端点。
 
 ```c
 int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
@@ -84,7 +88,9 @@ int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
 
 请求先校验两个 GPU VA、非零长度与字段保留位，再取得所属 Context。VM execution hold 只在 Context 能提供当前有效映射时建立。源端按 R 权限借端点，目标端按 W 权限借端点。
 
-### D2D prepare（第 2/2 段）：当前 `kernel/copy.c` 第 244–286 行
+### 设备间复制准备（下段）
+
+`kernel/copy.c` 第 244–286 行的设备间复制准备下段比较实际物理区间，拒绝不同 VA 别名指向的重叠 backing。
 
 ```c
     if (source.physical < destination.physical + request->bytes &&
@@ -134,7 +140,9 @@ put_context:
 
 两个端点都借到后，再比较各自实际物理 backing 的半开区间。重叠时拒绝，即便用户给的是不同 VA 别名。成功才发布带代际的 CopyJob；失败会逆序 put 两端与 Context hold。
 
-### submit next segment：当前 `kernel/copy.c` 第 289–345 行
+### 下一段复制提交
+
+`kernel/copy.c` 第 289–345 行从源、目标映射偏移定位下一段 D2D，并同时遵守两端 64 KiB 边界与 DMA 页上限。
 
 ```c
 static int tu_copy_job_submit_next(TuCopyJob *job)
@@ -198,7 +206,9 @@ static int tu_copy_job_submit_next(TuCopyJob *job)
 
 Job 每次提交前验证原 Context 与 epoch。D2D 段取源、目的映射的物理偏移，并以两端 64KiB 边界及 DMA 页上限分段。所有段沿同一个 CopyJob 和 BO lease 生命周期推进。
 
-### Copy start：当前 `kernel/copy.c` 第 347–366 行
+### 复制作业启动
+
+`kernel/copy.c` 第 347–366 行只让 PREPARED Job 提交首段；硬件回压时保留原作业，确定失败才写终态。
 
 ```c
 int tu_copy_job_start(u64 handle)
@@ -225,7 +235,9 @@ int tu_copy_job_start(u64 handle)
 
 PREPARED 才能 start，提交硬件后转 RUNNING。提交回压保留整项作业以便重试，硬件未接纳不能凭空标完成。确定错误才写入终态结果。
 
-### Copy poll（第 1/2 段）：当前 `kernel/copy.c` 第 368–407 行
+### 复制作业轮询（上段）
+
+`kernel/copy.c` 第 368–407 行的复制作业轮询上段读取真实 Ring/引擎票据，未静止时保留两端映射和 BO 引用。
 
 ```c
 int tu_copy_job_poll(u64 handle)
@@ -272,7 +284,9 @@ int tu_copy_job_poll(u64 handle)
 
 poll 看本段实际 Ring 或私有引擎票据，不以软件 accepted tail 推测完成。未知静止保留源、目的映射和 BO 引用。新引擎 BUSY 只导致同段重试。
 
-### Copy poll（第 2/2 段）：当前 `kernel/copy.c` 第 408–444 行
+### 复制作业轮询（下段）
+
+`kernel/copy.c` 第 408–444 行的复制作业轮询下段只在本段成功后推进位置；后续故障不回滚已写入的目标字节。
 
 ```c
             if (job->copied < job->width_bytes) {
@@ -316,7 +330,9 @@ poll 看本段实际 Ring 或私有引擎票据，不以软件 accepted tail 推
 
 本段成功后更新当前位置，继续提交下一段直至整个 bytes 覆盖完。早期段可已写入目的 BO，后续故障不回滚这些字节。卡内 D2D 错误还会 poison Context，阻止失效映射被继续使用。
 
-### Copy reap：当前 `kernel/copy.c` 第 446–455 行
+### 复制作业回收
+
+`kernel/copy.c` 第 446–455 行等整项 Job 终态才交付结果并放开引用，收获动作不会隐式 Reset 设备。
 
 ```c
 int tu_copy_job_reap(u64 handle, int *result)
@@ -337,7 +353,9 @@ int tu_copy_job_reap(u64 handle, int *result)
 
 当前完整源码：{download}`gpu_vm.c <../../examples/tutorial/reference/kernel/gpu_vm.c>`。
 
-### VM endpoint acquire：当前 `kernel/gpu_vm.c` 第 406–465 行
+### VM 端点获取
+
+`kernel/gpu_vm.c` 第 406–465 行按 Context 查完整映射、owner 和读写权限，并分别持有映射与 BO lease。
 
 ```c
 int tu_gpu_vm_copy_endpoint_acquire(TuTask *owner, TuContext *context,
@@ -404,7 +422,9 @@ int tu_gpu_vm_copy_endpoint_acquire(TuTask *owner, TuContext *context,
 
 端点查找先按 Context 精确筛选映射，再检查 owner、VA 覆盖和 R/W 权限。其他 Context 相同数值 VA 不会改变本 Context 的结果。映射与 BO lease 都有独立引用，确保异步使用期间不能拆除。
 
-### VM endpoint release：当前 `kernel/gpu_vm.c` 第 467–475 行
+### VM 端点释放
+
+`kernel/gpu_vm.c` 第 467–475 行先退 BO lease、再退映射 copy_refs，配对结束后清空端点结构。
 
 ```c
 void tu_gpu_vm_copy_endpoint_release(TuVmCopyEndpoint *endpoint)
@@ -420,7 +440,9 @@ void tu_gpu_vm_copy_endpoint_release(TuVmCopyEndpoint *endpoint)
 
 释放端点先归还 BO lease，再归还映射 copy_refs。顺序与 acquire 配对，不能遗漏跨段保持的强引用。清空结构可让重复释放被及时识别。
 
-### VM copy poison：当前 `kernel/gpu_vm.c` 第 477–484 行
+### VM 复制失效
+
+`kernel/gpu_vm.c` 第 477–484 行只将发生 D2D 故障的 Context 标为失效，不跨 Context 重置页表。
 
 ```c
 void tu_gpu_vm_copy_poison(TuContext *context)
@@ -435,7 +457,9 @@ void tu_gpu_vm_copy_poison(TuContext *context)
 
 故障后的 Context 标记只影响当前实际 Context。它不偷偷修复页表或重置 GPU。错误需等待显式恢复边界。
 
-### VM copy hold：当前 `kernel/gpu_vm.c` 第 524–527 行
+### VM 复制持有
+
+`kernel/gpu_vm.c` 第 524–527 行为复制开启 VM 执行 hold；D2D 必须已有有效映射，HostCopy 才可走允许未映射的分支。
 
 ```c
 int tu_gpu_vm_copy_hold_begin(TuContext *context)
@@ -450,7 +474,9 @@ HostCopy 可以在没有 VM 映射时占用当前 Context，但 D2D 必须要求
 
 当前完整源码：{download}`bo.c <../../examples/tutorial/reference/kernel/bo.c>`、{download}`tu_device.c <../../examples/tutorial/reference/device/tu_device.c>`。
 
-### mapped BO lease：当前 `kernel/bo.c` 第 545–579 行
+### 映射 BO 租约
+
+`kernel/bo.c` 第 545–579 行从已校验映射取得 BO，再核物理偏移和 owner/Context，Pool BO 还须落在单个活块内。
 
 ```c
 int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
@@ -492,7 +518,9 @@ int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
 
 从已验证映射取得 BO，仍要核对物理偏移落在该 BO 的实际范围。POOL 角色另需单活块跨度检查。Context、owner 或 backing 代际不符不能创建 D2D lease。
 
-### BO D2D submit：当前 `kernel/bo.c` 第 581–624 行
+### BO 设备间复制提交
+
+`kernel/bo.c` 第 581–624 行在两端 lease 均有效时检查长度与物理重叠，再构造设备 D2D 命令和完成票据。
 
 ```c
 int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
@@ -543,7 +571,9 @@ int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
 
 源、目标 lease 同时有效才构造真实设备 D2D 命令。检查两端偏移、片段长度及同 backing 的物理重叠后才发布。提交的传输对象保存真实 Ring 或 Copy engine 票据。
 
-### device D2D shape：当前 `device/tu_device.c` 第 359–386 行
+### 设备复制形状校验
+
+`device/tu_device.c` 第 359–386 行再次核 opcode、代际、Context 与字段形状，非法描述符不会触碰目标 VRAM。
 
 ```c
 static bool tu_d2d_shape_valid(const TuDeviceState *card,
@@ -578,7 +608,9 @@ static bool tu_d2d_shape_valid(const TuDeviceState *card,
 
 设备再校验 opcode、generation、Context slot、地址、长度和保留几何字段。一个私有描述符不得跨任一端的 64KiB GPU VA 页面。形状不合法时不会触碰目标 VRAM。
 
-### device D2D payload：当前 `device/tu_device.c` 第 388–443 行
+### 设备复制负载
+
+`device/tu_device.c` 第 388–443 行分别以 R/W 权限翻译源和目标 VA，拒绝物理重叠后才执行真实搬运。
 
 ```c
 static bool tu_d2d_command(TuDeviceState *card, const GPGPUCommand *command
@@ -645,7 +677,9 @@ static bool tu_d2d_command(TuDeviceState *card, const GPGPUCommand *command
 
 当前完整源码：{download}`ring.c <../../examples/tutorial/reference/kernel/ring.c>`。
 
-### ring recovery：当前 `kernel/ring.c` 第 76–101 行
+### 命令环恢复
+
+`kernel/ring.c` 第 76–101 行在 D2D 仍活动或粘性故障未收口时阻止隐式 ring recovery，安全门通过才重建命令环。
 
 ```c
 int tu_ring_recover(TuRing *ring)
@@ -678,7 +712,9 @@ int tu_ring_recover(TuRing *ring)
 
 当前 D2D 活跃序号或同代粘性故障会挡住旧隐式 recovery。U27 还要求 accepted engine window 为空，即使 GLOBAL_BUSY 已清也不能擦掉静止故障记录。只有安全门全部通过才进入 ring_init。
 
-### VM execution hold：当前 `kernel/gpu_vm.c` 第 496–516 行
+### VM 执行持有
+
+`kernel/gpu_vm.c` 第 496–516 行检查 Context 已启用且不 busy，再增加有界执行计数；D2D 全程保持该 hold。
 
 ```c
 static int tu_gpu_vm_hold_begin_inner(TuContext *context,
@@ -706,7 +742,9 @@ static int tu_gpu_vm_hold_begin_inner(TuContext *context,
 
 配置好的 Context 必须与当前持有对象相同并保持 enabled。只有 HostCopy 的允许标志可接受尚未映射的 Context。执行计数有上界，失败不能留下半个 hold。
 
-### VM hold end：当前 `kernel/gpu_vm.c` 第 530–537 行
+### VM持有释放
+
+`kernel/gpu_vm.c` 第 530–537 行为每次成功的 hold_begin 配对递减，计数下溢会 panic，不能误放仍在使用的映射。
 
 ```c
 void tu_gpu_vm_hold_end(TuContext *context)
@@ -721,7 +759,9 @@ void tu_gpu_vm_hold_end(TuContext *context)
 
 每次成功的 hold_begin 都必须有一次 hold_end。计数下溢直接 panic，避免误把仍在使用的映射当作空闲。D2D 的全 Job 生命周期跨越所有物理片段。
 
-### explicit ring reset：当前 `kernel/ring.c` 第 41–72 行
+### 显式命令环复位
+
+`kernel/ring.c` 第 41–72 行读取并确认新 generation 的 Reset ACK，再清软件序号与引擎票据，禁止代际回绕。
 
 ```c
 int tu_ring_reset(TuRing *ring)
@@ -760,6 +800,6 @@ int tu_ring_reset(TuRing *ring)
 
 显式 Reset 读取并确认设备实际推进的 generation，再清软件序号和引擎票据。新代际 ACK 之前不能释放旧 DMA 页。generation 到上界时拒绝 wrap，避免旧票据重现同一标识。
 
-## 自行运行与证明边界
+## 运行与证明边界
 
 U26 的 reference 与 development 分别以单卡、六卡运行，核对两端权限、重叠/alias 规则、GPUVA fault 与 D2D 数值。Reset 先确认设备 generation 和 quiet 再释放旧 DMA 页及映射引用；无法确认静止时保留隔离状态，不暗中当作成功。[U27](27-copy-compute-engines.md) 将 Copy 与 Compute 拆成独立接受队列，同时保留共享物理 Ring 的有界顺序窗口。

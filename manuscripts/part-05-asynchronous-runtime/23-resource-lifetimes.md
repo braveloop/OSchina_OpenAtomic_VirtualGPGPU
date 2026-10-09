@@ -4,7 +4,7 @@
 
 本章沿 Stream 条目在接受、执行、取消、退休四个时点追踪引用寿命。共享源码中的 Pool FREE 与双引擎分支由后续 `TU_UNIT` 启用；U23 的固定输入位于 `tests/user/u23.c` 和 `tests/units/u23.c`。以下关键函数显示当前条目怎样持有 pin、BO 和 Module，直至终态释放。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 取消语义横跨 Stream 接受队列、模块/复制作业寿命和 Task 退出。下面的当前完整文件可核对未展开的对象定义及条件编译；摘录只对应列出的函数。
 
@@ -20,7 +20,9 @@
 
 FIFO 每项都有自己取得的引用和接受尾序。取消只选仍在队列中的后缀，正在执行的头部仍由原 Job 负责退引用。
 
-### `tu_stream_launch_async` · `kernel/stream.c`
+### 流启动异步
+
+`kernel/stream.c` 的 `tu_stream_launch_async` 先取得 Stream、Context 和 ModuleJob 保活，成功入队后才增加软件接受尾序。
 
 > **示意片段**：说明异步 launch 接纳时固定 Module、Context 和参数引用。
 
@@ -73,7 +75,9 @@ int tu_stream_launch_async(TuTask *owner, u64 context_handle, u64 handle,
 
 接受前取得 Stream、Context 和模块作业的相关保活，容量不足时不能留下半个队列项。成功只增加软件接受尾序，设备执行还需后续 progress。已开始的头部与新入队工作按同一 FIFO 关系排队。
 
-### `tu_stream_wait_event` · `kernel/stream.c`
+### 流等待事件
+
+`kernel/stream.c` 的 `tu_stream_wait_event` 把固定的 Event 前缀放进本流 FIFO，跨流依赖未退休时后续 Job 不能启动。
 
 > **示意片段**：示意跨 Stream 等待 Event 时的 owner、设备和完成序号检查。
 
@@ -113,7 +117,9 @@ int tu_stream_wait_event(TuTask *owner, u64 handle,
 
 WAIT 接受时固定 Event 的前缀快照，并保存它在本流中的位置。跨流依赖未就绪时不启动后续 Job；取消该 WAIT 必须配对放掉快照。对象身份或 FIFO 容量失败不能增长接受序号。
 
-### `tu_stream_cancel_entry` · `kernel/stream.c`
+### 流取消条目
+
+`kernel/stream.c` 的 `tu_stream_cancel_entry` 按条目种类退还 Module、Copy 或 Event 快照引用，不触碰已提交设备工作的终态。
 
 > **示意片段**：说明取消单个 Stream 条目时撤销作业并释放持有引用。
 
@@ -141,7 +147,9 @@ static void tu_stream_cancel_entry(TuStreamEntry *entry)
 
 单项取消按其真实种类释放模块、复制或 Event 快照引用。它不触碰一个已经提交给设备执行的作业终态，也不能凭关闭队列就释放设备仍访问的 backing。后继 FREE 控制 token 路径按版本条件处理。
 
-### `tu_stream_cancel_suffix` · `kernel/stream.c`
+### 流取消后缀
+
+`kernel/stream.c` 的 `tu_stream_cancel_suffix` 只移除指定保留位置之后的未启动条目，执行中前缀仍按原序号自然完成。
 
 > **示意片段**：说明错误后的队列后缀按顺序转为终态并释放资源。
 
@@ -194,7 +202,9 @@ static void tu_stream_cancel_suffix(TuStream *stream, u32 keep,
 
 取消从指定保留位置之后逐项移除，还原未发布项的引用和控制状态。保持执行中前缀的对象及软件序号，使它自然完成后仍能被 Query 观察。重复取消没有第二份引用可释放，不可把同一 token 再 put 一次。
 
-### `tu_stream_cancel_queued` · `kernel/stream.c`
+### 流中排队项取消
+
+`kernel/stream.c` 的 `tu_stream_cancel_queued` 先核 Stream 归属，再撤销排队后缀；成功不代表活动 Kernel 或 Copy 已中断。
 
 ```c
 int tu_stream_cancel_queued(TuTask *owner, u64 handle)
@@ -225,7 +235,9 @@ int tu_stream_cancel_queued(TuTask *owner, u64 handle)
 
 progress 有两个职责：驱动真实 Job 终态、在依赖已满足时退休 WAIT。活动工作必须先从设备得到成功或故障，才能把其租约还给对象表。
 
-### `tu_stream_retire_controls` · `kernel/stream.c`
+### 流退役控制项
+
+`kernel/stream.c` 的 `tu_stream_retire_controls` 在 FIFO 头观察 WAIT 快照；未就绪阻塞本流，失败则记入本流错误边界。
 
 同一函数，第 1/2 段。
 
@@ -320,7 +332,9 @@ static bool tu_stream_retire_controls(u32 device)
 
 一旦依赖得到终态，移走头部并配对释放快照。若后续还有普通 Job，本次退休只是允许它开始，并不代替执行。较高阶段同函数含 FREE token，U23 只可借鉴控制队列顺序。
 
-### `tu_stream_progress` · `kernel/stream.c`
+### 流推进
+
+`kernel/stream.c` 的 `tu_stream_progress` 先轮询已开始的设备 Job，再按真实终态归还模块或复制引用。
 
 同一函数，第 1/3 段。
 
@@ -453,7 +467,9 @@ int tu_stream_progress(void)
 
 本轮最多启动可获得设备接受信用的下一项，不把软件排队等同于硬件发布。发布失败时保留队列和已经取得的引用，等待下一次真实进度。函数返回只表示已处理当前可处理项，调用者仍须核目标尾序终态。
 
-### `tu_stream_query` · `kernel/stream.c`
+### 流查询
+
+`kernel/stream.c` 的 `tu_stream_query` 通过 accepted/retired 边界判断本流是否仍有工作，查询本身不销毁对象。
 
 ```c
 int tu_stream_query(TuTask *owner, u64 handle)
@@ -472,7 +488,9 @@ int tu_stream_query(TuTask *owner, u64 handle)
 
 Query 读取已记录的当前 Stream 状态，并以接受/退休边界判是否仍有工作。返回 NOT_READY 时并不等于设备 Ring 已满，返回终态也不自动销毁 Stream。需要驱动进度的同步路径由调用者另行调用。
 
-### `tu_stream_sync` · `kernel/stream.c`
+### 流同步
+
+`kernel/stream.c` 的 `tu_stream_sync` 以调用时的 accepted tail 为目标推进设备，后续入队不会延长本次等待。
 
 ```c
 int tu_stream_sync(TuTask *owner, u64 handle)
@@ -502,7 +520,9 @@ int tu_stream_sync(TuTask *owner, u64 handle)
 
 用户 Task 可以在队列仍有 WAIT 或已启动 Job 时退出，内核退出路径必须先撤队尾，再等待保留下来的执行前缀安静。页表与用户页要在这些引用结束以后才释放。
 
-### `tu_stream_cancel_owner` · `kernel/stream.c`
+### 流取消所有者
+
+`kernel/stream.c` 的 `tu_stream_cancel_owner` 逐流撤销该 owner 的未启动后缀，活动 Job 的 Module、Pin、BO 引用留到真实退休。
 
 ```c
 int tu_stream_cancel_owner(TuTask *owner)
@@ -565,7 +585,9 @@ int tu_stream_cancel_owner(TuTask *owner)
 
 按 owner 扫描 Stream，把仍排队的项从正确后缀撤销，并禁止该 owner 再接受新工作。已开始 Job 保持在活动槽里，不能用取消标志抢先归还模块、Pin 或 BO。撤回 WAIT 与作业时逐项释放其软件引用；后续单元的 FREE 取消计数不是 U23 的验收值。仍在执行的前缀等实际 poll/reap 后才能归还 Context。若无法确认设备静止，退出须保留相关对象而不能回收用户物理页。
 
-### `tu_stream_owner_quiet` · `kernel/stream.c`
+### 流所有者静止
+
+`kernel/stream.c` 的 `tu_stream_owner_quiet` 同时检查该 owner 的 FIFO 和活动作业，任一引用仍在就禁止释放 Task 页。
 
 ```c
 bool tu_stream_owner_quiet(TuTask *owner)
@@ -586,7 +608,9 @@ bool tu_stream_owner_quiet(TuTask *owner)
 
 检查 owner 的所有 Stream 与活动作业是否已经静止，不只数 FIFO 项。仍有设备进度或对象引用时返回否，防止 Task 页被早归还。它是清理门禁，不替代 Job 的成功数值或错误验证。
 
-### `tu_stream_drop_owner` · `kernel/stream.c`
+### 流移除所有者
+
+`kernel/stream.c` 的 `tu_stream_drop_owner` 在取消和静止确认后撤销句柄、归还 Context，仍有作业时保留对象并报 BUSY。
 
 ```c
 int tu_stream_drop_owner(TuTask *owner)
@@ -611,7 +635,9 @@ int tu_stream_drop_owner(TuTask *owner)
 
 完成取消与安静验证后撤销 owner 的 Stream 句柄和 Context 引用。若仍有未退作业，返回 BUSY 而保留对象，不能擦掉故障现场。重复退出也不能从已经无效的槽位再次退引用。
 
-### `tu_task_release` · `kernel/task.c`
+### 任务释放
+
+`kernel/task.c` 的 `tu_task_release` 先收口异步 Stream 及其依赖，才处理 Context、BO 和映射等后续资源。
 
 同一函数，第 1/2 段。
 
@@ -707,7 +733,9 @@ Task 退出先收口异步 Stream 和依赖它的对象，再处理 Context、BO
 
 用户只通过请求结构选择自己的 Stream；系统调用不是直接修改内核 FIFO 指针。销毁和取消之后的旧代句柄应可检测地失效。
 
-### `tu_stream_handle_request` · `kernel/uapi.c`
+### 流句柄请求
+
+`kernel/uapi.c` 的 `tu_stream_handle_request` 按 Query、Sync、Destroy 或 Cancel 检查用户页权限，并始终传入受信 Task 作为 owner。
 
 ```c
 static TuS64 tu_stream_handle_request(TuTask *task, u64 address,
@@ -734,7 +762,9 @@ static TuS64 tu_stream_handle_request(TuTask *task, u64 address,
 
 分发入口先核请求头和用户地址的可读/可写要求，再根据操作选择 Query、Sync、Destroy 或 Cancel。它把受信 Task 作为 owner 传入，不能接受用户伪造的内核 Stream 指针。失败不应给出新 Stream 句柄。
 
-### `tu_stream_destroy` · `kernel/stream.c`
+### 流销毁
+
+`kernel/stream.c` 的 `tu_stream_destroy` 要求 FIFO、活动 Job 和引用全部静止，成功后旧代句柄不能命中新槽。
 
 ```c
 int tu_stream_destroy(TuTask *owner, u64 handle)
@@ -754,7 +784,9 @@ int tu_stream_destroy(TuTask *owner, u64 handle)
 
 销毁前确认 FIFO、活动作业及引用已静止，不能用公开句柄失效来取消设备写入。成功后槽位代际变化，使旧句柄不能误中后来创建的 Stream。仍有待完成工作时保留对象并返回失败。
 
-### `tu_run_user_unit` · `kernel/task.c`
+### 用户程序运行入口
+
+`kernel/task.c` 的 `tu_run_user_unit` 为两份真实用户程序建立独立 owner、页表和栈，让退出测试进入各自的取消路径。
 
 同一函数，第 1/4 段。
 

@@ -21,7 +21,7 @@
 
 累计程序仍保留 U00–U32 的全部机制。本章只增加故障查询接口和固定验证，不改变 U32 的 CPU page fault 路径。
 
-## 2. 为什么必须区分故障原因
+## 2. 故障原因分类
 
 GPUVA 翻译失败并不都表示“把数据搬进显存即可”。下列三种情况需要不同处理：
 
@@ -45,7 +45,7 @@ U33 使用以下固定编码：
 #define TU_VM_REASON_MANAGED     5U
 ```
 
-## 3. 从 RV32 load 到 KMD 快照
+## 3. RV32故障快照
 
 本章的实际数据流为：
 
@@ -408,15 +408,15 @@ TU RUN PASS unit=33 profile=development devices=6 markers=34
 
 ## 19. 常见错误
 
-### 19.1 所有 fault 都返回 MISSING
+### 19.1 故障原因误报
 
-检查 invalid L2 leaf 是否保留 `TU_VM_PTE_MANAGED`，以及 walker 是否在检查 `VALID` 失败后再区分 Managed 标志。
+若所有 fault 都返回 `MISSING`，检查 invalid L2 leaf 是否保留 `TU_VM_PTE_MANAGED`，以及 walker 是否在检查 `VALID` 失败后再区分 Managed 标志。
 
 ### 19.2 fault VA 指向参数页
 
 说明 args mapping 或 args 内容错误。第一条 `lw` 必须成功，第二条 `lw` 才应触发目标故障。
 
-### 19.3 completed seqno 前进
+### 19.3 完成序号推进
 
 检查 worker failure 是否错误进入成功退休分支，以及 Command Processor 是否在 fault 后发布完成 fence。
 
@@ -424,7 +424,7 @@ TU RUN PASS unit=33 profile=development devices=6 markers=34
 
 检查 `tu_context_device(context)` 是否用于选择 BAR0，不能使用固定的 device 0。
 
-### 19.5 Reset 后仍读到旧 fault
+### 19.5 复位后旧故障
 
 检查设备 Reset 是否清除 `vm_fault`、`fault_seq` 和 error status，并确认查询中的 generation 来自同一设备。
 
@@ -448,11 +448,13 @@ U33 完成时应同时满足：
 - [RISC-V privileged architecture: supervisor trap registers](https://docs.riscv.org/reference/isa/priv/supervisor.html)
 - [QEMU memory ordering documentation](https://www.qemu.org/docs/master/devel/loads-stores.html)
 
-## 设备判因、终态记录与 U34 兼容门禁
+## 设备判因与终态
 
-一条 fault record 的关键语义是“为何不可继续”，而不是只记录一个异常地址。设备 walker 对取指、读、写分别要求 X/R/W；Managed-invalid leaf 只对读写进入可恢复类别。权限错误、越界、破损页表及 NX 仍须终止本次 Dispatch。以下是当前 walker 的完整实现，便于核对所有提前返回路径都带上 Context 与访问类型。
+一条 fault record 的关键语义是“为何不可继续”，而不是只记录一个异常地址。设备 walker 对取指、读、写分别要求 X/R/W；Managed-invalid leaf 只对读写进入可恢复类别。权限错误、越界、破损页表及 NX 仍须终止本次 Dispatch，U34 的恢复路径也依赖这一判因合同。以下是当前 walker 的完整实现，便于核对所有提前返回路径都带上 Context 与访问类型。
 
-### 完整 VM walker（`reference/device/tu_vm.c`）
+### VM页表步进
+
+`reference/device/tu_vm.c` 的完整 VM walker 在当前 Context 内逐级解析页表；无效 leaf 带 Managed 标记时留下可判别的故障记录。
 
 ```c
 #include "qemu/osdep.h"
@@ -737,7 +739,9 @@ void tu_vm_tlb_invalidate(TuVmTlb *tlb, uint32_t context,
 
 Walker 的页表代际和 context 来自提交时捕获的 `TuVmRun`，不是在故障后重新读取一个可能已切换的默认 Context。它把 managed-invalid backing 保留在无效 leaf 中，但永不在没有 fault token 的普通 VM 查询里擅自设置 VALID。`TU_VM_REASON_MANAGED` 与 `PERMISSION` 的分流是后续软件一致性安全边界。
 
-### Dispatch 终态传播（`reference/device/tu_device.c`）
+### 派发终态传播
+
+`reference/device/tu_device.c` 的 Dispatch 终态传播在 U33 遇 Managed fault 时固定 fault seqno 并停止命令，不提前推进成功完成序号。
 
 > **示意片段**：说明 reset generation 改变后旧 fault/trace 快照的失效条件。
 
@@ -797,7 +801,9 @@ Walker 的页表代际和 context 来自提交时捕获的 `TuVmRun`，不是在
 
 U33 level18 没有 replay mailbox，因此 Managed fault 与普通错误一样停止命令并保持 fault seqno，不能推进 `completed_seqno`。U34 level19 将可恢复的读写交给 WAITING mailbox；同一个 U33 固定测试在该级别改为断言 WAITING 后显式 ABORT 清理，依然不把该命令当作成功完成。权限/invalid/NX 在两个级别都保持致命。
 
-### 完整固定故障程序（`tests/units/u33.c`）
+### 固定故障程序
+
+`tests/units/u33.c` 的完整固定故障程序先让首条 `lw` 成功，再让第二条访问触发目标 fault，并核对失败终态没有发布成功 fence。
 
 ```c
 #include "gpu_vm.h"

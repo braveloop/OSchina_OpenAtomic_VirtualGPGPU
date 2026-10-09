@@ -41,7 +41,7 @@
 
 状态可读作 `RUNNABLE → WAITING_FAULT → RUNNABLE`；ABORT/Reset/致命故障走终止边，绝不进入成功完成。WAITING 不退休 fence 或全局完成前缀，也不释放 VM 执行引用。mailbox 读取采取 token 前后双读，避免 KMD 接受跨事件撕裂的多字记录。
 
-## SIMT：在同一 CTA 栈帧保留执行状态
+## SIMT栈帧保留
 
 以下是当前 `reference/device/tu_simt.c` 的真实实现。函数本身在 worker 线程栈上保持到等待结束，不会在 WAITING 时返回上层并重建 CTA。先给出 Warp 状态与 Managed fault 的停泊条件，再连续列出完整 `tu_simt_execute`；中间分段仅为阅读，代码顺序未改。
 
@@ -850,9 +850,9 @@ issue_done:
 
 这里的“重试一次”是副作用语义而非仅运行次数：固定 GPU 程序在 fault 前写 `1`，peer Warp 在等待期间写 `85`，fault 后读取目标值并写输出。若旧指令被错误重放，首个输出或 issue/trace 会发生重复，固定测试会拒绝。
 
-## Worker mailbox 与 KMD fault-owned 发布
+## Worker故障发布
 
-worker 用 mutex/condition 保持 mailbox 的发布和睡眠。RESUME 先核对 token、generation 与新 leaf，且必须见到 fault-owned invalidate；ABORT 不要求新 leaf，但把该 dispatch 标成终止一次。Reset 广播 condition 并等待 worker 退出，避免释放 shared state 后留下悬挂等待。
+Worker mailbox 通过 mutex/condition 保持发布和睡眠，故障所有权由 KMD 的 fault-owned 状态约束。RESUME 先核对 token、generation 与新 leaf，且必须见到 fault-owned invalidate；ABORT 不要求新 leaf，但把该 dispatch 标成终止一次。Reset 广播 condition 并等待 worker 退出，避免释放 shared state 后留下悬挂等待。
 
 ```c
  * stack while the mailbox waits. Only a matching token can wake it. */
@@ -1162,7 +1162,7 @@ int tu_gpu_vm_fault_publish_page(TuTask *owner, u64 context_handle,
 }
 ```
 
-## 固定 RV32 程序与单/六卡门禁
+## RV32单六卡门禁
 
 ```asm
 /* U34: one Warp parks on Managed LW; its peer and prior SW run once. */

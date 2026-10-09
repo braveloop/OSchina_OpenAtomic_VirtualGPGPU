@@ -16,7 +16,7 @@
 | BO | Context 名下显存对象 | handle、所属 Context、长度 | 错误归属或越界拒绝 |
 | Window | HostRegister pin | 4 KiB 对齐、64 KiB 范围、READ 与 WRITE | INVALID 或 BUSY |
 
-## Context 与 Primary 的所有权路径
+## Context与Primary归属
 
 下面按实际调用顺序阅读源码。KMD 在 RVOS 内核态核对 Task、Context 与 BO 归属；Runtime 在当前 Task 的用户态解析选中卡和 Primary 的 epoch。端点注册只保存经过验证的本卡对象描述，QEMU 设备随后只执行经 KMD 接纳的命令。这里没有 Peer BAR 映射或跨 Context 共用页表。
 

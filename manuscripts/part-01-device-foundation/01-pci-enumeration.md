@@ -21,13 +21,15 @@ PCI 配置空间是 CPU 识别外设身份和资源需求的一组标准寄存�
 
 这些文件与 U00 固定 CPU 底座构成累计程序。构建器分别选择 development 或 reference 的 kernel/device 模块，并以同一固定测试验证；development 的 TODO 失败时保持该 profile 的非零结果。`TU_CARD_COUNT=6` 是数组容量上限，实际 QEMU 拓扑由 `DEVICES=1/6` 决定。多设备矩阵复用同一实现，检查各卡对象是否隔离静态状态。
 
-## 两侧接口先对齐：谁声明，谁发现
+## 设备声明与PCI发现
 
 设备端 `TYPE_TU_DEVICE` 对应命令行 `-device tu-device`，QOM 的每个实例持有一个 `PCIDevice`、BAR MemoryRegion 与自己的状态。PCI class 在 realize 前声明 vendor `0x1234`、device `0x1337` 等身份；BAR0/2/4 的属性则由 realize 中的 `pci_register_bar` 注册，不能混成一处。内核不知道 QEMU C 对象地址，只能从配置空间的身份字段找到它。这是“设备注册”与“驱动发现”分工：前者决定端点如何响应 PCI 配置访问，后者在 guest 上做实际探测。
 
 接下来写入本阶段的 QEMU 端点，四块 `part=1/4` 到 `4/4` 依序拼接并替换 `examples/tutorial/development/device/tu_device.c`。U01 版本实现 PCI 身份与 BAR 声明，U02 加入显存 RAM，U03 加入 ring，U04 加入解释器。QOM realize 需要可工作的端点实现：保留 `error_setg(TODO...)` 会直接报错。第一块先声明每张卡的状态和只读控制信息。
 
-### 完整源码：`examples/tutorial/development/device/tu_device.c`（4 段）
+### 设备完整源码
+
+`examples/tutorial/development/device/tu_device.c` 的完整源码分为 4 段；依次拼接后，设备才能声明 PCI 身份和 BAR，并在 realize 时完成端点初始化。
 
 <!-- tu-source unit=01 path=device/tu_device.c mode=replace part=1/4 -->
 ```c
@@ -132,13 +134,15 @@ PCI BAR 的“大小”不是任意写个数字给 guest；设备定义 MemoryRe
 
 表中 BAR1/3 分别保存前一个 64 位 BAR 的高 32 位，与低槽合成同一资源。固定设备测试核对 vendor/device 和 BAR 标志，内核固定测试核对分配后地址、容量及 PCI Command。`CAPS=0` 标识本阶段能力集合；BAR4 已分配地址，但 U01 的 doorbell 写入返回未支持状态。
 
-## ECAM 地址由 BDF 和 offset 构造
+## ECAM地址构造
 
 `rscvos/os/include/rvos/pci.h` 给出 `PCIE_ECAM_BASE=0x30000000`，当前扫描 bus 0、device 0..31，先看 function 0 的 vendor。vendor 为 `0xffff` 表示此位置没有可用设备，于是跳过；若 header type 的多功能位为 1，才继续探 function 1..7。发现 `0x1234:0x1337` 时，`tu_pci_discover` 把 BDF、identity 与后续 BAR 信息写入调用者提供的 `TuPciDevice[]`。
 
 下面开始给出 `development/kernel/pci.c` 的全部代码，四块依 `part=1/4` 到 `4/4` 原样拼接并以换行分隔，替换原来只返回零的 TODO 文件；不要在四块之间插入文中的解释文字。第一块包含完整 ECAM 访问与对齐辅助函数，后面三块分别探测 BAR、分配地址和枚举设备。标记只包住可写入源文件的代码，后续固定测试节选不会进入源文件。
 
-### 完整源码：`examples/tutorial/development/kernel/pci.c`（4 段）
+### 内核完整源码
+
+`examples/tutorial/development/kernel/pci.c` 的完整源码同样分为 4 段；按顺序拼接，可得到从 ECAM 读取配置空间、探测 BAR 到分配地址的内核枚举路径。
 
 <!-- tu-source unit=01 path=kernel/pci.c mode=replace part=1/4 -->
 ```c
@@ -188,7 +192,7 @@ static u64 tu_align_up(u64 value, u64 alignment)
 
 配置读取宽度也重要：vendor/device 和 Command 是 16 位，header type、interrupt pin 是 8 位，BAR 是 32 位。`pci.c` 将 offset 按访问宽度对齐，再从 ECAM 取值；如果把整个配置页复制为普通 RAM 快照，写 all-ones 探测 BAR 后可能读不到 QEMU 动态返回的 size mask。U01 对端点做的是标准配置访问，不需要先向 BAR0 发私有 GPU 命令。只有完成身份、BAR 分配与 MEM decode 后，后续设备窗口读写才有确定地址。
 
-## BAR size-probe 要保存原值并暂关解码
+## BAR探测与解码
 
 枚举到目标卡后，`tu_pci_discover` 先保存 PCI Command，再关 IO/MEM decode，逐个 BAR 写全 1、读回 mask、恢复先前低/高值。64 位 BAR 需把两个 32 位读回拼成 64 位 mask；size 是非零 mask 的按位取反加 1。BAR 的 type/prefetch 标志位不是地址位，计算 size 前必须遮掉。完成 probe 后再决定低/高地址，不能把探测用全 1 留在设备上。
 
@@ -278,7 +282,7 @@ static int tu_assign_bars(TuPciDevice *card, u64 *next32, u64 *next64)
 
 函数通过 BAR 属性选择低或高游标：64 位且 prefetch 的 BAR2 进入高窗，其余 BAR0/4 进入低窗。地址先按自身容量对齐，再验证 `address+size` 落在对应窗口内，成功才写回配置空间和 `bar->addr`。`slots=2` 使 BAR0/2 的高半不再单独分配，这也是后面六卡高地址不别名的必要条件。当前函数遇到非法 IO BAR 或资源耗尽返回 -1；它不会自动回滚已经处理的其它卡，所以不能把固定拓扑通过夸成任意 PCI 冲突下的全局事务。
 
-## 两个 MMIO 窗口为何都需要
+## MMIO窗口职责
 
 低 MMIO 从 `0x40000000` 起，大小 `0x40000000`（1 GiB）；高 MMIO 从 `0x400000000` 起，大小 `0x800000000`（32 GiB）。低地址放 BAR0、BAR4，高地址按 4 GiB 对齐连续放每卡 BAR2。六卡 BAR2 起点依次为 16、20、24、28、32、36 GiB，末尾仍在高窗口 48 GiB 边界以内。这些是 CPU/PCI 资源地址；U02 使用稀疏 backing 承载对应页面。
 
@@ -352,7 +356,7 @@ u32 tu_pci_discover(TuPciDevice *out, u32 capacity)
 
 这块闭合了 `pci.c` 的最后一个函数：先看 function0 是否存在，再仅在多功能位声明后扫描 function1..7。命中身份后清零输出槽，保存原 Command，关解码、探测/分配 BAR，再恢复并打开 MEM；本阶段没有主动置 BME，当前 fresh 端点初态为零。成功 count 来自真实匹配数，capacity 只约束写入上限，不能让 `TU_CARD_COUNT=6` 自动变成六张设备。若分配失败，它恢复当前卡的原 Command 并返回零；固定测试因此拒绝，而非把半配的设备计作成功。
 
-## 固定测试怎样核对实际枚举卡数
+## 枚举卡数核验
 
 `tests/kernel/stage01.c` 让 `tu_pci_discover(tu_devices,TU_CARD_COUNT)` 返回实际数量，只接受本轮配置的一张或六张；`TU_CARD_COUNT=6` 本身并不能充当结果。每个数组项都核对 bus0、dev=i+1、function0、identity、三组容量、高 BAR2 公式和低 BAR 范围。它还经 ECAM 重新读 PCI Command，拒绝 MEM off 或 BME on。设备侧固定测试另从 ECAM 重读 vendor/device；BAR 宽度、IO/prefetch 属性目前仍依据发现函数写入的 `card->bar` 缓存。
 
@@ -388,7 +392,7 @@ for (u32 i = 0; i < tu_device_count; ++i) {
 
 表中每项指向 U01 的 PCI 配置与资源分配层；本章故障定位先看端点身份、BAR 和枚举数量。遇到 `cards=0` 时，先用 QEMU 配置和原始 ECAM identity 核对端点注册，再看内核筛选条件。遇到六卡高地址错误时检查 64 位 BAR probe 与地址游标，保持 BAR2 的 4 GiB 容量。固定测试核对数量、资源范围和已实现的错误路径。
 
-## 按真实对象生命周期完成开发版端点
+## 开发版端点生命周期
 
 实现 `development/device/tu_device.c` 时，第一件事是声明一个以 `PCIDevice` 为父对象的 QOM 类型，而不是在 host 全局地址建六个静态 BAR 数组。QEMU 创建每张 `-device tu-device` 时都会分配独立实例，并把 `TuDeviceState` 作为每次 MMIO 操作的 `opaque` 传给回调。即使 U01 还没有真正的 ring，`unsupported_writes` 也应存于该实例而非文件静态变量；后续 S02 原始负例需要按卡看到不支持写的错误。设备类型 registration 只让 QEMU 认识名字，真正 BAR 注册发生在 PCI realize 中。
 
@@ -472,7 +476,7 @@ U01 的 BAR0 read 可以公布设备 ID、版本、capability=0 与 VRAM size �
 
 四个入口从创建对象到响应配置空间逐步形成端点。`PCI_CLASS_DISPLAY_3D` 填入 PCI 类别字段；U01 固定测试核对 vendor/device 与 BAR 标志，class 若需纳入门禁还要增加对应字段断言。设备侧与内核侧共同使用 shared ABI 常量，避免同一寄存器或标志出现两份定义。
 
-## 一张卡和六张卡的分配过程可以手工复核
+## 单卡与六卡分配
 
 以第一张卡为例，内核从 `next64=0x400000000` 开始，为 4 GiB BAR2 对齐后仍是同值，随后游标变成 `0x500000000`。第二张卡的 BAR2 从新的游标继续；直到第六张以 `0x900000000` 起，结束在 `0xa00000000`，仍低于高窗口的 `0xc00000000` 上界。这里的数值能够检查 64 位加法、空间上界和高 BAR 写回三件事，而不是仅检查“BAR2 地址非零”。若游标被每张卡重新初始化，单卡通过但六卡地址会重复。
 
@@ -491,7 +495,7 @@ for each matched 0x1234:0x1337 card:
 
 配置空间写入与 BAR MMIO 访问处于不同验收时点。U01 在 Bare 模式下分配 BAR 并开启 MEM decode，固定测试聚焦 ECAM 与资源分配；此时物理地址访问 BAR 在架构上可行。[U02](02-sv39-vram.md) 建立 supervisor-only Sv39 identity 映射后，再以 CPU MMIO 验证寄存器和显存哨兵。这样两章的观察差异由页表状态与固定测试范围解释。
 
-## 实施顺序、错误入口和可选反事实
+## 实施顺序与错误入口
 
 动手实现时先让 QEMU class/realize 公布正确 identity 与 BAR size，再写内核 ECAM 枚举；否则出现 cards=0 时两侧都未完成，无法判断发现问题在哪里。随后加 size-probe 的保存/恢复和两个资源游标，最后启 MEM decode，同时不主动打开 BME，保持当前 fresh 端点的初始零值。每个阶段可对照 `tests/device/stage01.c` 与 `tests/kernel/stage01.c` 的实际条件，但最终仍以同一次 UNIT 程序的累计 PASS 为准。开发版 TODO 要显式非零失败，不能为了先看到标记把 `tu_pci_discover` 写死返回 1 或 6。
 
@@ -501,7 +505,7 @@ U01 的失败路径需要恢复配置探测期间暂时改过的 BAR 和 Command
 
 [Linux PCI 驱动文档](https://docs.kernel.org/PCI/pci.html)把设备启用、资源管理、DMA 使能与 IRQ 注册划为不同职责；[QEMU MemoryRegion 文档](https://www.qemu.org/docs/master/devel/memory.html)说明 RAM/MMIO 区域及 owner 生命周期。RVOS 在当前板上自行实现 bus 0 的 ECAM/BAR 分配；嵌入 `TuDeviceState` 并以 `OBJECT(card)` 为 owner 的区域由 QOM 管理。后续 worker 与异步缓冲具有独立于 PCI 对象的使用期，需在退出或 reset 时按自己的引用和 quiet 条件清理。
 
-### 提交前逐一核对开发版的所有权边界
+### 开发版所有权边界
 
 `tu_devices[]` 是 guest 固定测试持有的发现结果，QEMU 的 `TuDeviceState` 是 host 设备实例；两者既不同址，也不应互相直接传 C 指针。guest 记录的 BAR base 来自 ECAM size-probe 与分配写回，host 端依 QEMU PCI 注册后的 MemoryRegion 响应这些地址。若开发版直接从 QEMU host 静态数组把 BAR 数值塞进 guest 测试，会跳过 PCI 枚举，单卡也许有相同数字却没有验证机制。以下四个接口分别界定来源和消费方，写代码时可逐项找得到调用位置。
 
@@ -520,7 +524,7 @@ U01 的记录包含实际 BDF 序列、每卡 BAR2 的 64 位地址，以及 Com
 
 本单元在当前板的 bus 0 发现给定身份，数组容量上限为六张；未匹配设备跳过。固定验收核对 1/6 卡的 BDF、BAR 与 Command。若以后加入桥下拓扑或更多 slot，枚举范围、资源窗口和 CARD 预期都需相应扩展。
 
-## 在本项目 fork 运行并留下证据
+## 项目运行与证据
 
 在 Ubuntu 24.04 上从仓库根目录用同一单元分别选择一张和六张设备。`PROFILE=reference` 选择已实现的对照模块；`PROFILE=development` 在 U01 的 kernel/device TODO 未完成前应非零，不能回退生产 PCI 枚举或设备。内部 `TU_STAGE=1` 是编译出的设备功能等级，命令行 `UNIT=01` 是一次累计程序选择；guest 成功时已有 S00、S01 两个阶段 PASS，外层只对本次单元给一个运行判定。
 

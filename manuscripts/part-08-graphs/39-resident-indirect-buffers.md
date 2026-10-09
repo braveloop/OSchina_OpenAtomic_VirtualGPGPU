@@ -434,7 +434,7 @@ static bool tu_window_admit_one(TuDeviceState *card)
 }
 ```
 
-## 内层 Compute 与 Copy 启动
+## 内层计算与复制
 
 内层 DISPATCH 传入 worker 时覆盖为 outer seq 身份，使 Managed mailbox、fault/resume 和 Reset 都指向同一被接纳的外层。Copy 使用同一 outer seq 进行每段 DMA。续执行保留 cursor，等待状态不提前推进，更不重跑已完成的内层。
 
@@ -652,7 +652,7 @@ static void tu_dispatch_complete(void *opaque)
 }
 ```
 
-## 命令 ABI 的外层与内层约束
+## 内外层命令ABI
 
 > **示意片段**：标明 Ring enable 寄存器在 IB 派发前后的控制位置。
 

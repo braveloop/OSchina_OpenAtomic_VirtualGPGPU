@@ -6,7 +6,9 @@
 
 当前完整源码：{download}`module.h <../../examples/tutorial/reference/kernel/module.h>`、{download}`module.c <../../examples/tutorial/reference/kernel/module.c>`。下面每个函数按源文件原行号摘录；跨两段的函数两段首尾连续，没有省略其内部语句。
 
-### API declarations：当前 `kernel/module.h` 第 1–35 行
+### 接口声明
+
+`kernel/module.h` 第 1–35 行声明 Module 装载、函数查询、作业准备与清理入口；每项操作都要落在 Task/Context 所有权边界内。
 
 > **示意片段**：说明 Module API 将镜像、句柄与参数入口限定在 Task/Context 范围。
 
@@ -50,7 +52,9 @@ int tu_module_job_cancel(u64 job_handle);
 
 头文件集中声明模块装载、函数查询、作业准备与作用域清理的受信入口。内核按 owner 与代际生成句柄，用它解析模块身份；GPUVA 则定位设备取指的代码地址。调用者在作业完成前保持 Context 与私有代码对象的引用。
 
-### workspace lookup：当前 `kernel/module.c` 第 131–142 行
+### 工作区查找
+
+`kernel/module.c` 第 131–142 行先按 Context 查已有工作区，再找空槽；没有空位时创建路径必须返回容量错误。
 
 ```c
 static TuModuleWorkspace *tu_module_workspace(TuContext *context)
@@ -69,7 +73,9 @@ static TuModuleWorkspace *tu_module_workspace(TuContext *context)
 
 工作区按 Context 指针先查已有记录，再寻找空槽。它不根据用户传入的 VA 猜测代码对象归属。没有可用槽时后续创建必须失败。
 
-### workspace release：当前 `kernel/module.c` 第 143–180 行
+### 工作区释放
+
+`kernel/module.c` 第 143–180 行按映射、VA、BO 的持有状态逐项释放工作区，全部成功后才清零记录。
 
 ```c
 static int tu_module_workspace_release(TuTask *owner,
@@ -114,7 +120,9 @@ static int tu_module_workspace_release(TuTask *owner,
 
 释放工作区按已取得的映射、VA、BO 标志逐项回收。任何释放错误会留下仍可追踪的记录，避免把残留的私有对象伪装成空槽。所有资源归还以后才将工作区结构清零。
 
-### workspace create：当前 `kernel/module.c` 第 181–237 行
+### 工作区创建
+
+`kernel/module.c` 第 181–237 行检查已有工作区是否完整，再依次取得 BO、VA 和映射；中途失败要回收已取得的层级。
 
 ```c
 static int tu_module_workspace_create(TuTask *owner, u64 handle,
@@ -178,7 +186,9 @@ static int tu_module_workspace_create(TuTask *owner, u64 handle,
 
 已有工作区必须同时具备 BO、VA、映射和私有标志，半构造状态不能复用。新工作区按 BO 到 VA 再到映射的次序取得资源。失败走同一释放函数逆序收口。
 
-### module resource release（第 1/2 段）：当前 `kernel/module.c` 第 238–266 行
+### 模块资源释放（上段）
+
+`kernel/module.c` 第 238–266 行是模块资源释放上段：活跃 Job、uses 或外部 VM 占用尚在时，不能拆私有映射。
 
 ```c
 static int tu_module_release_resources(TuModule *module)
@@ -214,7 +224,9 @@ static int tu_module_release_resources(TuModule *module)
 
 资源释放先拒绝活跃 Job、uses、中毒状态与外部 VM 占用。私有映射解除与 BO、VA 销毁需要保持原 Context 关联。若某一步无法确认安全，模块继续保留而不是让槽位立即重用。
 
-### module resource release（第 2/2 段）：当前 `kernel/module.c` 第 267–299 行
+### 模块资源释放（下段）
+
+`kernel/module.c` 第 267–299 行接着处理模块资源释放下段：最后一个模块还要拆共享工作区，成功后才归还 Context。
 
 ```c
     if (module->bo) {
@@ -256,7 +268,9 @@ unsafe:
 
 ## 模块装载与句柄
 
-### module load（第 1/2 段）：当前 `kernel/module.c` 第 300–351 行
+### 模块加载（上段）
+
+`kernel/module.c` 第 300–351 行的模块加载上段先核代码长度、参数上限与 entry 对齐，锁定 Context 身份后才占用槽。
 
 > **示意片段**：示意 Module 装载时验证镜像范围、权限和 Task 所有权。
 
@@ -317,7 +331,9 @@ int tu_module_load(TuTask *owner, u64 context_handle,
 
 装载先校验代码字节数、参数上限及 entry 对齐，并取得真正所属 Context。Stream 或 VM 忙时不能新建私有代码对象。选定代际槽后记录 owner tuple 与入口元数据。
 
-### module load（第 2/2 段）：当前 `kernel/module.c` 第 352–403 行
+### 模块加载（下段）
+
+`kernel/module.c` 第 352–403 行完成模块加载下段：建立私有 BO、VA 和映射，上传代码成功才交付新句柄。
 
 > **示意片段**：说明 Module 将 Context 引用固定到卸载或最后一次使用结束。
 
@@ -378,7 +394,9 @@ int tu_module_load(TuTask *owner, u64 context_handle,
 
 后半建立模块私有 BO、VA 和映射，并把代码上传到设备。每取得一层资源就记录状态，失败才有办法按层回收。只有完整装载成功才把新句柄返还调用者。
 
-### module unload：当前 `kernel/module.c` 第 404–420 行
+### 模块卸载
+
+`kernel/module.c` 第 404–420 行核 owner 句柄及活跃作业；模块仍被使用或中毒时保留资源并拒绝卸载。
 
 ```c
 int tu_module_unload(TuTask *owner, u64 module_handle)
@@ -402,7 +420,9 @@ int tu_module_unload(TuTask *owner, u64 module_handle)
 
 卸载先解析 owner 的模块句柄，活跃作业与 uses 会直接阻止。中毒模块返回 EXECUTION 并保留其代码、参数与引用，供受控收口。Stream 卡级忙门也必须在调用底层释放前通过。
 
-### function lookup：当前 `kernel/module.c` 第 421–450 行
+### 函数查找
+
+`kernel/module.c` 第 421–450 行只接受模块已定义的函数名，并重新检查 Context 与 epoch，再返回带代际的函数句柄。
 
 ```c
 int tu_module_function_get(TuTask *owner, u64 module_handle,
@@ -439,7 +459,9 @@ int tu_module_function_get(TuTask *owner, u64 module_handle,
 
 函数查询接受模块内已定义的名字，而不是任意用户给的入口地址。查询期间再次核对 Context 身份和资源 epoch。成功返回的是带代际的函数句柄，后续 Job 仍须重新验证。
 
-### upload authorization：当前 `kernel/module.c` 第 451–467 行
+### 上传权限校验
+
+`kernel/module.c` 第 451–467 行将活跃 Job、工作区 BO、参数长度和 Context 一起比对，决定本次上传能否触及私有参数页。
 
 ```c
 bool tu_module_upload_authorized(TuTask *owner, u64 context_handle,
@@ -465,7 +487,9 @@ bool tu_module_upload_authorized(TuTask *owner, u64 context_handle,
 
 ## 参数阶段与计算阶段
 
-### job finish：当前 `kernel/module.c` 第 576–609 行
+### 作业完成
+
+`kernel/module.c` 第 576–609 行在作业终态处理 Fence、工作区 busy 与模块 uses，再归还 VM hold 和 Context 引用。
 
 ```c
 static int tu_module_job_finish(TuModuleJob *job, int result)
@@ -506,7 +530,9 @@ static int tu_module_job_finish(TuModuleJob *job, int result)
 
 作业终态先处理 Fence、工作区 busy 和模块 uses，再归还 VM hold 与 Context 引用。执行或代际失败会让模块保留 poisoned 状态。结果写入终态槽后才可供 Stream 收获。
 
-### job dispatch：当前 `kernel/module.c` 第 610–631 行
+### 作业派发
+
+`kernel/module.c` 第 610–631 行通过 VM Fence 派发计算；硬件 BUSY 时保留待重试状态，不重复上传已提交参数。
 
 ```c
 static int tu_module_job_dispatch(TuModuleJob *job)
@@ -535,7 +561,9 @@ static int tu_module_job_dispatch(TuModuleJob *job)
 
 计算提交通过 VM Fence 发布，硬件 BUSY 时 U27 保留 DISPATCH_READY 以待重试。BUSY 不代表内核执行失败，也不允许重复上传已经提交的 PARAM。真正的提交错误才进入作业终态。
 
-### prepared failure：当前 `kernel/module.c` 第 632–647 行
+### 准备失败处理
+
+`kernel/module.c` 第 632–647 行只清理尚未启动的 Job：规范失败结果并撤销 uses、VM hold 与 Context 引用。
 
 ```c
 static void tu_module_job_fail_prepared(TuModuleJob *job, int result)
@@ -558,7 +586,9 @@ static void tu_module_job_fail_prepared(TuModuleJob *job, int result)
 
 尚未开始的 Job 取消只需撤销模块 uses、VM hold 与 Context 引用。NOT_READY 不可当作取消结果，因此先规范为执行错误。这里不会碰已在硬件里的 PARAM 或 DISPATCH。
 
-### job prepare（第 1/2 段）：当前 `kernel/module.c` 第 648–686 行
+### 作业准备（上段）
+
+`kernel/module.c` 第 648–686 行的作业准备上段先验函数句柄、Context、epoch 和参数长度，身份错误不会占用作业槽。
 
 ```c
 int tu_module_job_prepare(TuTask *owner, u64 context_handle,
@@ -604,7 +634,9 @@ int tu_module_job_prepare(TuTask *owner, u64 context_handle,
 
 准备先验证形状和函数句柄，再把函数的 Context 与资源 epoch 对上。任何身份错误都在取得新作业槽前返回。参数长度也必须精确等于装载时声明的长度。
 
-### job prepare（第 2/2 段）：当前 `kernel/module.c` 第 687–725 行
+### 作业准备（下段）
+
+`kernel/module.c` 第 687–725 行的作业准备下段复制参数到 Job 私有缓冲并增加 uses，使 BUSY 重试不再读取用户原缓冲。
 
 > **示意片段**：示意仍有排队或执行中引用时返回 BUSY，保持 Module 有效。
 
@@ -652,7 +684,9 @@ int tu_module_job_prepare(TuTask *owner, u64 context_handle,
 
 验证完成后取得作业槽，复制参数到 Job 私有缓冲并增加模块 uses。复制发生在接受阶段，后续 BUSY 重试不再读用户原缓冲。句柄和设备号只有准备成功时才发布。
 
-### job start：当前 `kernel/module.c` 第 726–771 行
+### 作业启动
+
+`kernel/module.c` 第 726–771 行启动作业前重查工作区占用；参数阶段真正受理后才转入 STAGING。
 
 ```c
 int tu_module_job_start(u64 job_handle)
@@ -705,7 +739,9 @@ int tu_module_job_start(u64 job_handle)
 
 start 重新确认模块与工作区未被别的作业占用，再取得需要的执行状态。参数阶段通过私有 BO 发起；若硬件未接纳则保留待重试，若确定失败则落终态。只有实际受理之后才转为 STAGING。
 
-### job poll：当前 `kernel/module.c` 第 772–802 行
+### 作业轮询
+
+`kernel/module.c` 第 772–802 行按 PREPARED、STAGING、DISPATCH_READY、RUNNING 分阶段轮询，参数完成前不会发布计算。
 
 ```c
 int tu_module_job_poll(u64 job_handle)
@@ -743,7 +779,9 @@ int tu_module_job_poll(u64 job_handle)
 
 poll 分别处理 PREPARED、STAGING、DISPATCH_READY、RUNNING 与不安全终态。参数完成之后才会发布计算，不能跨过前一阶段。未知静止返回 NOT_READY 并继续持有对象。
 
-### job reap：当前 `kernel/module.c` 第 803–815 行
+### 作业回收
+
+`kernel/module.c` 第 803–815 行只收获已到终态的 Job，结果交给调用者后才空出槽位。
 
 ```c
 int tu_module_job_reap(u64 job_handle, int *result)
@@ -763,7 +801,9 @@ int tu_module_job_reap(u64 job_handle, int *result)
 
 收获结果要求 Job 已是终态，不能用读取结果动作强制设备静止。结果交给调用者后才将 Job 槽置为空闲。Context 与模块引用的释放已由终态路径成对处理。
 
-### job cancel：当前 `kernel/module.c` 第 816–829 行
+### 作业取消
+
+`kernel/module.c` 第 816–829 行仅允许取消 PREPARED 作业；已启动的设备工作仍须按真实终态收口。
 
 ```c
 int tu_module_job_cancel(u64 job_handle)
@@ -786,7 +826,9 @@ int tu_module_job_cancel(u64 job_handle)
 
 ## 作用域与 Task 清理
 
-### scope preflight：当前 `kernel/module.c` 第 830–846 行
+### 作用域预检
+
+`kernel/module.c` 第 830–846 行逐个检查目标 Context 的模块，活跃 Job、uses 或中毒状态都阻止作用域清理。
 
 ```c
 int tu_module_scope_preflight(TuContext *context)
@@ -810,7 +852,9 @@ int tu_module_scope_preflight(TuContext *context)
 
 作用域预检逐个查 Context 下的活跃模块。job_active、uses 或中毒状态都阻止静默 Reset。没有通过预检时不能进入破坏性资源清理。
 
-### scope drop：当前 `kernel/module.c` 第 847–868 行
+### 作用域清理
+
+`kernel/module.c` 第 847–868 行在预检通过后只释放目标 Context 的模块和工作区，避免影响同卡其他 Task。
 
 ```c
 int tu_module_scope_drop(TuContext *context)
@@ -839,7 +883,9 @@ int tu_module_scope_drop(TuContext *context)
 
 通过预检后，scope drop 才归还对应 Context 引用并清空工作区。这里按 Context 精确筛选，而不是扫掉同卡其他 Task 的模块。释放顺序要与 Primary Reset 的其他作用域对象协同。
 
-### tu_module_drop_owner：当前 `kernel/module.c` 第 869–911 行
+### 模块移除所有者
+
+`kernel/module.c` 第 869–911 行的 `tu_module_drop_owner` 按 owner 槽和代际筛选，待资源静止后清除该 Task 的模块记录。
 
 ```c
 int tu_module_drop_owner(TuTask *owner)

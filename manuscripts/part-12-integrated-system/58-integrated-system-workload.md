@@ -291,9 +291,9 @@ Graph、Pin 与 Module 分别走显式销毁接口，正常 Task 按自身所有
 
 任务槽号决定设备选择：六卡运行时两个槽分属不同卡。单卡运行时它们共享设备，却仍拥有独立 Context。两种拓扑分别检查跨卡与同卡隔离，不能把设备号相同理解成对象共享。
 
-### 8. 先提交后等待
+### 8. 提交与等待
 
-`examples/tutorial/tests/user/u58.c` 第 211–240 行：
+客体先提交异步工作，再等待相应完成条件，以便区分入队与实际退休；固定程序实现见 `examples/tutorial/tests/user/u58.c` 第 211–240 行：
 
 ```c
     hdr(&a.header, sizeof(a)); a.context = session.context;
@@ -362,7 +362,7 @@ Graph、Pin 与 Module 分别走显式销毁接口，正常 Task 按自身所有
 
 槽零在排队工作后直接进入 Task 退出；若最后调用反而返回，就以状态 6 报错。槽一继续等待自己的完成并比较结果与 poison 边界。错值、多写或意外返回都会变成非零退出，不能发布成功标记。
 
-### 9.1 同一次调用中的排队与退出
+### 9.1 调用排队与退出
 
 `examples/tutorial/reference/kernel/uapi.c` 第 148–163 行：
 
@@ -917,7 +917,7 @@ def boot_components(work):
 
 `TU_TRACE` 对 U58 生效，并写入工作目录指纹。模式变化会生成不同的构建与日志身份，旧 OFF 镜像不能满足 ON 门禁。正式模型的 Trace 仍由外层独立开启和校验。
 
-### 23.1 模式进入实际编译
+### 23.1 模式编译
 
 `examples/tutorial/build.py` 第 674–682 行：
 
@@ -935,7 +935,7 @@ def boot_components(work):
 
 指纹分离仍须落实到固件编译参数，否则 ON 目录可以装入 OFF 的模式行。这里把 U58 与早期 Trace 单元一起传入 `TU_TRACE`，让运行器检查到的标记来自真实编译模式。构建 provenance 同样记录这项参数，以便事后复核。正式生产模型的 Trace 开关仍由外层门禁单独传递，两种模式证据不会混用。
 
-## 五、验收范围与外部概念参照
+## 五、验收与外部参照
 
 参考运行先要求私有 `TU U58 CHECK`、模式行和 `TU UNIT PASS unit=58`，再进入正式 Qwen 门禁并输出独立 `TU REAL MODEL PASS unit=58`；外层最后才是 `TU RUN PASS ... markers=59`。Trace OFF/ON 与单卡/六卡各有新指纹和日志，ON 的 metadata 必须满足 dropped=0、errors=0、incomplete=[]、两类引擎重叠非零，以及 `cycle_records=0`、`cycle_dropped=0`。Trace 文件来自正式生产负载，私有程序提供资源、取消与模式断言。正式 token 比较覆盖回归和挑战全序列，hidden/KV 位覆盖回归 27 个位置 × 24 层；性能测量入口及结果见下节[正式 Qwen 性能运行](#正式-qwen-性能运行)。
 

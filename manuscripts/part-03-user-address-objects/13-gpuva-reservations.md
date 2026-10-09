@@ -13,7 +13,7 @@ make -C examples/tutorial run UNIT=13 PROFILE=development DEVICES=6
 
 两条命令都用拼接后的 development 源构建真实固件、独立设备镜像与用户 ELF；六卡拓扑不是六个新的程序。历史冻结回放记录表明，按 U00–U13 正文累积生成的隔离开发版曾在单、六卡配置通过 U13，参考版也曾通过；这不是对当前文稿编辑后的重新运行。核对当前运行时先看 U00–U12 累计标记，再看 `TU UNIT PASS unit=13`。
 
-## 为什么先做预留而不是立刻发布 PTE
+## GPUVA预留与PTE
 
 本项目把合法 GPUVA 区间定为 `[0x10000,0x100000000)`，粒度 64 KiB。`address=0` 请求当前 Context 的最低可用连续空档；非零地址要求精确占用指定区间，若该区间已占用则失败。大小必须是非零的 64 KiB 整数倍，端点用减法检查，避免 `address+bytes` 溢出后误穿过 4 GiB 上界。
 
@@ -49,9 +49,9 @@ int tu_gpuva_drop_owner(TuTask *owner);
 
 此接口只管理地址区间，不返回 BO backing 或设备页表根。范围从 0x10000 到 4 GiB 上界，64 KiB 对齐。release 必须精确匹配原预留，不能把 partial free 当成拆分。
 
-## 按 Context 分离的 first-fit 账本
+## Context区间账本
 
-`examples/tutorial/development/kernel/gpuva.c` 由下面四段代码按顺序拼成完整文件，区间记录和 reserve/release 的实现都在这里。
+每个 Context 的预留区间使用独立的 `first-fit` 账本，复用空洞时仍须检查本 Context 的重叠范围。`examples/tutorial/development/kernel/gpuva.c` 由下面四段代码按顺序拼成完整文件，区间记录和 reserve/release 的实现都在这里。
 
 <!-- tu-source unit=13 path=kernel/gpuva.c mode=replace part=1/4 -->
 ```c
@@ -889,7 +889,7 @@ BO copy 入口检查方向不超过 D2H，并把 offset、用户 VA、字节数�
 
 op9 的请求只有输入，copyin 的读权限足够，不能强制要求用户页可写。它把当前 Task 身份传给区间账本，后者再核对 Context 与精确范围；固定检查会用真实只读用户页调用同一分发器。分发器按 op8/9 的 48/40 字节精确大小拒绝错位请求，未知操作仍返回 NOT_SUPPORTED。
 
-## 固定输入、精确输出与失败示例
+## 输入输出与失败示例
 
 真实 U 态程序在每个 Task 中创建两个 Context，使它们都在 `0x20000` 预留 64 KiB，两个返回都必须是这个地址；同一 Context 再占 `0x20000` 则 INVALID，而紧邻 `0x30000` 成功。之后 `address=0` 的 first-fit 应返回 `0x10000`，释放后再次自动预留仍应复用 `0x10000`。两个 Task 都在预留活跃期间真实 yield，不能把 Task 切换错误地当作释放或转移所有权。
 

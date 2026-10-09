@@ -254,7 +254,7 @@ static int tu_u09_cancel(TuRing *ring, DmaBuffer *page)
 
 重置之后重新初始化 Ring 是资源复用的前提。旧 seq 不应被新环误认。把初始化放在可观察的边界上便于定位失败。
 
-## 二、Copy、Ring 与安静边界
+## 二、复制环与静止边界
 
 ### 7. 其他卡隔离
 
@@ -451,7 +451,7 @@ void tu_bo_transfer_end(TuBoTransfer *transfer)
 
 等待返回状态和安静确认是两个独立条件。旧代错误不能被再次等待改写为成功。若环需要重建，代码显式处理而不默默复用脏状态。
 
-### 12. 结束传输
+### 12. 传输结束状态
 
 `examples/tutorial/reference/kernel/bo.c` 第 743–772 行：
 
@@ -490,7 +490,7 @@ int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
 
 只有完成收口才可释放传输持有。U56 在成功 H2D 和错误 D2H 两种情况下都检查 quiet。这样可避免被取消操作泄漏 BO 引用。
 
-## 三、Task、Stream 与 Graph 恢复
+## 三、任务流与图恢复
 
 ### 13. Ring 状态观察
 
@@ -726,7 +726,7 @@ Task 释放前会取消属于自身的异步工作。取消不是立即释放页
 
 调度器在 Task 退出后调用 Stream 与 VM 的 owner cancellation。它随后等待安静再统计退出数。U58 会进一步用两个 Task 走这条真实路径。
 
-## 四、Fast 准备态及六卡隔离
+## 四、Fast状态与隔离
 
 ### 19. Stream owner 定位
 
@@ -923,7 +923,7 @@ static int prepared_hold(u32 card)
 
 U54 的 prepared Fast job 持有模块和 BO；U56 在 reset 取消准备态作业后要求这些引用释放，再运行新负载检查代际隔离。正在执行的 Fast Worker 由原有 quiet 与完成边界收口，本固定探针选择可确定观测的准备态窗口。
 
-### 24. 取消后资源可重建
+### 24. 取消后重建
 
 `examples/tutorial/tests/units/u54.c` 第 31–60 行：
 

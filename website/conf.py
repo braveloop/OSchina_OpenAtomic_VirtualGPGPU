@@ -33,3 +33,12 @@ html_theme_options = {
 html_static_path = ["_static"]
 html_css_files = ["tutorial.css"]
 html_show_sourcelink = False
+
+
+def setup(app):
+    # MyST front matter becomes Sphinx's per-document tocdepth metadata.
+    # Furo uses it for the page TOC; the document headings remain intact.
+    def set_page_tocdepth(app, docname, source):
+        source[0] = "---\ntocdepth: 2\n---\n\n" + source[0]
+
+    app.connect("source-read", set_page_tocdepth)

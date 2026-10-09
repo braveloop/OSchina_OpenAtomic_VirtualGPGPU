@@ -13,7 +13,7 @@ make -C examples/tutorial run UNIT=11 PROFILE=development DEVICES=6
 
 两条命令分别从 U00–U10 前驱源码构建 U11 开发版单卡和六卡固件、用户 ELF 与设备镜像；不会因 reference 已实现而替换开发文件。成功客体在 U10 标记之后输出 `TU UNIT PASS unit=11`，外层汇总 markers=12；若 Create 仍返回 TODO/NOT_SUPPORTED，必须非零失败。reference 单、六卡是另行运行的对照；按正文生成的隔离开发版 U11 单、六卡也已有真实 PASS，原始 development TODO 骨架仍需逐章实现。
 
-## 先区分两种“代际”
+## 双代际定义
 
 Context 表固定为全局 32 槽。用户 handle 的低 32 位是 `slot+1`，高 32 位是该槽的分配代际；低位零或槽外值直接失效，释放后再次使用旧高位也失效。槽代际从零开始，首次分配先变成一，到 `UINT32_MAX` 后退休该槽而不回绕；这阻止旧 handle 在代际回绕后误指新对象。内核查找还同时比较所有者 Task 的 `(slot,generation)`，因此别的 Task 即使获知完整 handle 也不能操作该对象。
 
@@ -43,7 +43,7 @@ void tu_context_drop_owner(TuTask *owner);
 
 头文件把全局容量固定为 32，并让所有原语显式接收已在内核确定的 Task 所有者。`create`、`destroy`、`info` 产生错误码，`rollback` 和 `drop_owner` 属于失败与退出清理，不是新增的用户 op。此层只管理身份与生命周期，没有把 Context 指针、BAR 或 VRAM offset 暴露给用户。
 
-## Context 表如何保证复用不产生旧句柄
+## Context句柄代际
 
 `tu_context_owned` 是唯一的句柄查找点。它先检查低位槽和高位代际，再检查对象是否 active，最后检查 Task 的槽与代际；任一失败统一返回空，由公开操作转成 STALE。这样不向外泄漏“对象存在但属于别的 Task”和“槽已经释放”的区别。该内核原语有显式 owner 参数只是为了复用当前 Task 身份与固定内核测试，真正 UAPI 的 owner 始终由 `tu_task_current()` 确定，不能让用户选择。
 
@@ -174,7 +174,7 @@ Destroy 只有在没有引用时才能清 active，给后续 BO 和 GPUVA 生命
 
 `tu_context_create` 在有效卡号与可用槽之后读取当前卡 BAR0 的 reset generation，再写入所有者与 slot generation 并发布 handle。这个 handle 建立 Context 身份；VRAM、GPUVA 页表和命令引用由后续对象分别取得。`tu_context_destroy` 保留槽代际并清 active；有对象持有 `references` 时返回 BUSY，本章正常路径引用数为零。`tu_context_rollback` 撤销 Create 后的 copyout 失败，Task 退出时 `tu_context_drop_owner` 清理该 Task 的活对象。
 
-## 先接 Task 退出清理，再扩展 UAPI
+## Task清理与UAPI
 
 U10 的 Task 只知道 U10 用户 ELF，退出时只回收页表与用户页。U11 在 Task 释放页表前清掉该所有者仍活着的 Context，并把 U11 ELF 纳入可选择的嵌入资产。下面六段拼接为完整 `examples/tutorial/development/kernel/task.c`，前驱页分配、协作切换与本章新增的 Context 清理同处一文件。保留 `#if TU_UNIT >= 11`，让 U10 独立镜像仍按自身可见代码编译。
 
@@ -474,7 +474,7 @@ cleanup:
 
 本段仍使用 `#if TU_UNIT >= 11` 保护新增引用，因此 U10 独立镜像不会链接不存在的 U11 ELF 或 Context 对象。退出清理只发生在调度器重新获得内核控制之后，不能在当前 Task 的用户页或即将销毁的用户栈上执行。槽代际留给后续复用，不能因本次清理归零。
 
-## UAPI 的检查顺序为何不能倒置
+## UAPI检查顺序
 
 U10 的 Query 已要求头版本一、精确大小、两个 reserved 均零，且所有输出字段输入时为零。U11 的 Create 使用 `TuContextCreate` 32 字节，其中 `device` 是输入、`flags` 必须零、`handle` 输入必须零；Destroy 24 字节只带 handle，Info 40 字节带 handle 且 device/state/device_generation 三个输出字段必须先为零。三者先完整 copyin、预检请求所需用户权限，最后才创建、查询或销毁。长度错误返回 INVALID；映射或权限错误返回 FAULT；外属、已释放或代际错误 handle 返回 STALE。下面四段拼成完整 `examples/tutorial/development/kernel/uapi.c`，保留前驱 Query 路径。
 
@@ -686,7 +686,7 @@ U11 分发分支对 Create、Destroy、Info 分别要求精确结构大小，未
 
 本章的 `task.c` 已接入清理调用；它发生在 Task 已退出、调度器重新获得内核栈控制之后，不在将要释放的用户页或旧用户栈上执行。一个正常退出但没有显式 Destroy 的用户实例不能把 Context 留在全局表里，否则下一次 Task 槽复用会泄漏资源。清理保留 Context 槽代际，不把它重置为零，从而下一次 Create 仍生成新 handle。这个顺序为后续 BO 和映射对象的引用清理提供挂点，但本章尚没有那些对象。
 
-### 请求的字节布局与失败优先级
+### 请求布局与失败优先级
 
 所有请求的前 16 字节都是相同头：`version@0=1`、`size@4=精确结构大小`、`reserved[2]@8=0`。Create 的 `device@16` 必须小于枚举卡数，`flags@20=0`，输入 `handle@24=0`，成功后才把 opaque handle 写回同一位置。Destroy 的 `handle@16` 是唯一对象输入；Info 的 `handle@16` 后还有 `device@24`、`state@28`、`device_generation@32` 三项输出，输入时都必须为零。结构采用自然 8 字节对齐，`support/tu_uapi.h` 的 `sizeof/offsetof/_Alignof` 静态断言防止 RV64 编译器布局漂移。
 
@@ -731,7 +731,7 @@ U11 分发分支对 Create、Destroy、Info 分别要求精确结构大小，未
 
 Task owner 自身也有槽代际。Task 0 退出后即使同槽创建新 Task，新 `(slot,generation)` 仍与旧对象 owner 不匹配；退出路径还须主动 drop 旧 owner。设备 reset generation 是 Context 创建时记录的快照，Info 返回此值，而 handle 高位保存另一种对象代际。后续 BO 与 VM 对象会在此身份边界上定义 reset 后失效与重新绑定。
 
-## 一个 U11 ELF 的两个 Task 实例怎样消费 Context
+## 双任务实例的上下文使用
 
 `tests/user/u11.c` 被编译成一个 U11 ELF，再装载为两个页表独立的 Task 实例。它先执行 U10 Query，再以当前 Task 的设备号创建 Context，并主动让出 CPU；两个 Task 因而都在某一时刻持有自己的活对象。恢复后分别 Info 本人的 handle，验证调度切换后的自有对象仍可查询；本章内核固定测试另以合成 owner 身份检查跨 owner 拒绝。用户程序随后用错误高位测试 STALE、销毁一次再测试重复销毁 STALE、在复用槽后比较新旧 handle。slot0 最终显式 Destroy 第二个对象，slot1 带着第二个活对象正常退出，由 Task 退出清理路径负责。
 

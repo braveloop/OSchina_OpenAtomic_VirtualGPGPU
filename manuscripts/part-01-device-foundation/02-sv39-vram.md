@@ -4,7 +4,7 @@
 
 > 前驱是 [U01](01-pci-enumeration.md) 真正枚举并分配的一张或六张 PCI 端点。本节按路径完整写入 `examples/tutorial/development/kernel/mmio.c` 一段、`kernel/vram.c` 三段和 `device/tu_device.c` 三段；同一文件的多个 part 须依序拼接后覆盖目标。固定消费者是 `tests/kernel/stage02.c` 和 `tests/device/stage02.c`。完成后用 `UNIT=02 PROFILE=development DEVICES=1/6` 跑同一个累计程序，下一步到 [U03](03-ring-dma-irq.md) 才开启 PCI bus master 与命令环。
 
-## 从 U01 的资源地址到可读写的设备状态
+## 设备资源与状态
 
 U01 枚举到一张或六张 PCI 卡，并为每卡填好了 BAR0、BAR2、BAR4 的资源起点；其固定证据主要来自配置空间。U02 用同一 CPU/PCI 前驱构建一份新的累计程序，先建立 RV64 S 态 Sv39 页表，再把每张卡的有限设备窗口映射给内核，实际读控制寄存器、写读 BAR2 哨兵。它还实现一个以显存 offset 为对象的区间分配器，验证分配、精确释放、合并与复用；此时没有 DMA、GPUVA、BO handle 或用户 UAPI。
 
@@ -33,7 +33,7 @@ Sv39 是 RV64 监督态的虚拟地址到物理地址转换方式，页表项（
 
 容量、映射长度和实际卡数分别保存在不同字段。`TU_CARD_COUNT=6` 是数组容量，运行一张卡时 `tu_mmio_map` 遍历实际的一项；若访问 `devices[1]` 就会越界。六卡 BAR2 基址各差 4 GiB，相对 `+0x2000` 一致，可检查 backing 隔离。U02 使用 CPU Sv39 映射；GPUVA 与设备页表由后续章节建立。
 
-## Sv39 安装前后，哪些地址必须仍可到达
+## Sv39地址可达性
 
 固定测试先 `frame_alloctor_init()` 准备 CPU 页框，再 `kvminit()` 建基础内核页表，调用 `tu_mmio_map(tu_devices,count)` 增添 PCI 窗口 PTE。它在切换 satp 前用 `find_pte` 查每卡 BAR0、BAR2、BAR4 起点：必须有 `PTE_V|PTE_R|PTE_W`，且不能有 `PTE_U`。最后 `kvminithart()` 让当前 hart 使用页表，此后才通过 `volatile` 指针真实访问设备寄存器和 BAR2。若把读写测试提前到 PTE 检查之前，Bare 模式的成功不能证明 Sv39 映射正确。
 
@@ -100,7 +100,7 @@ int tu_mmio_map(const TuPciDevice *devices, u32 count)
 
 `<rvos/os.h>` 是页表类型的完整包含入口，孤立包含 `<rvos/address.h>` 会触发循环声明次序问题。`PageTable_map` 接受 CPU 虚/物地址包装，U02 以数值相同的 supervisor identity 方式建表。函数覆盖 BAR0 全 1 MiB、BAR4 全 64 KiB、BAR2 首 16 MiB，且 `PTE_U=0`；4 GiB 是 BAR2 资源容量。返回 0 后固定测试还查 PTE 与设备读回，[U03](03-ring-dma-irq.md) 再增加 ECAM 续映。
 
-## QEMU BAR2 backing 与控制寄存器何时有效
+## BAR2与寄存器生效
 
 S01 的 BAR2 公布资源大小；S02 的 `tu_device_realize` 调用 `memory_region_init_ram` 建 4 GiB 稀疏 RAM backing，失败时通过 QEMU `Error **errp` 报错。稀疏区间只在页面被触碰时占用相应 host 内存，六卡的 24 GiB 是逻辑地址容量。BAR0 read callback 返回设备 ID、阶段版本、CAPS=0 和 VRAM 大小高低；4 GiB 的低 32 位为 0、高 32 位为 1。版本标识开发版 `TU_STAGE`，CAPS 标识当前可用能力。
 
@@ -283,7 +283,7 @@ for (u32 i = 0; i < tu_device_count; ++i) {
 
 BAR4 此时已经注册，故“完全没有地址响应”不是正确的失败模型；真正的边界是写 `doorbell[0]=1` 应产生 `GPGPU_ERR_INVALID_CMD`。设备的 TU_STAGE<3 `tu_unsupported_write` 对该写入计数并发 guest-error 日志，BAR0 ERROR_STATUS 回读可见拒绝。若它静默返回成功或伪造完成，U02 固定设备测试应失败。CAPS 仍为 0，表明未公布有定义的扩展能力位；U03 才开始真正解释 doorbell 和 ring。
 
-## 显存 offset 分配器不是 GPU 页表
+## 显存分配与GPU页表
 
 `TuVram` 用一个有序 free extents 数组和一个 exact allocated 记录数组跟踪 BAR2 相对 offset。`tu_vram_init` 把给定 4 GiB 容量放成 `[0,capacity)` 一个空闲区；它只初始化内核元数据，不清空 QEMU BAR2 RAM。申请 size 必须非零且是 4 KiB 倍数，alignment 至少 4 KiB 且为二的幂；返回的 offset 仍要与该卡 BAR2 base 结合才是 CPU 窗口地址。数组容量各为 64，耗尽元数据槽时应失败而不是覆盖旧记录。
 
@@ -339,7 +339,7 @@ int tu_vram_init(TuVram *vram, u64 capacity)
 
 `tu_power_of_two` 用于稍后拒绝不可按位掩码对齐的请求，`tu_align` 只在前置条件通过后调用。`tu_vram_init` 要求容量为 4 KiB 整数倍，然后把所有 free/allocated 记录归零并放入唯一 `[0,capacity)` free extent。返回 0 表示账本初始化，绝不表示 QEMU 已触碰或预提交 4 GiB 物理 RAM。固定测试用 `TU_VRAM_SIZE` 调它，后面的 exact free 与合并依赖这一初始排序状态。
 
-### first-fit 分裂与合并为何必须成对实现
+### first-fit分裂合并
 
 申请时从低 offset 的空闲区开始找，计算 `aligned=align_up(begin,alignment)`；若 `aligned+size` 落在区间内，就把剩余区间按 prefix/suffix 分裂或缩短。只有分配成功才写 `allocated[]`，避免失败时留下一个“已占用但无地址”的幽灵记录。释放则先在 allocated 中找精确 offset 和 size，再按 offset 插回 free 列表，与左右邻居相接时合并。若只把区间简单 append，后续即使总空闲字节足够，也可能无法申请连续大块。
 
@@ -367,7 +367,7 @@ alloc 4KiB: reused=0, 两段 free 状态再次变化
 
 这组测试针对 offset 账本，large 申请覆盖接近 4 GiB 的数值区间。CPU 实际读写验收限于已映射的 BAR2 前 16 MiB；高 offset 的设备访问由后续地址与权限检查负责。U02 的 `TuVram` 随固定内核测试存在，本阶段尚无异步请求引用其区间，所以释放时核对元数据即可。进入 U03 的 DMA ring 后，暂存页回收另需等待设备 quiet。
 
-## 从源码推导可复现的实现次序
+## 源码实施次序
 
 开发版可先完成 `tu_mmio_map` 的参数检查和三个窗口映射，再在 S02 固定测试中确认 PTE，最后切换 satp 做真正设备读写。若先写 allocator 而 MMIO 还不可访问，后续 BAR2 读回失败时两类逻辑会混在一起。相反，也不能为了让 `+0x2000` 读回先改固定测试绕过 `kvminithart`，那只会在 Bare 模式得到表面成功。用同一 U02 程序的最早失败标记判断定位层级，避免拆成多个不相关的独立测试程序。
 
@@ -384,7 +384,9 @@ U02: frame allocator -> base kernel page table
 
 这条顺序描述一次累计 U02 程序中新增的因果依赖，不能把每一行分别报成一份固件。`tu_mmio_map` 用 U01 给出的实际 `TuPciDevice[]`，不在内部重新假设恰好六张。BAR2 首 16 MiB 内的 `0x2000` 可用于 CPU 哨兵，4 GiB allocator 的末页 offset 则只能验证元数据。设备拒绝 doorbell 与显存读回可同时成立：一项验证未支持的控制路径，另一项验证已存在的 backing。
 
-### `tu_vram_alloc` 的边界从算式而非返回码理解
+### 显存分配边界计算
+
+`tu_vram_alloc` 先用对齐和容量算式限定可分配区间；读下面的判断时，要确认加法不会越过显存末端，不能只凭返回码推断边界正确。
 
 给定空闲区 `[begin,end)`，候选 `aligned=(begin+alignment-1)&~(alignment-1)`，只有 `aligned<=end` 且 `size<=end-aligned` 才能分配。这里用减法比较而不是直接测试 `aligned+size<=end`，避免加法溢出被错误接受。若申请落在区间中间，要保留 prefix 与 suffix 两段；若落在边上，缩短原段即可；恰好占满则删掉原段。记录 allocated 之前还要有空 slot，必要时分裂还要有 free slot，否则写元数据会越过容量 64。
 
@@ -516,7 +518,7 @@ merge right -> [0,4GiB)
 
 这个例子解释固定测试最后申请 `4GiB-4096` 的原因。分配器内部的所有区间都使用半开边界 `[offset,offset+size)`，相邻条件是左 end 等于右 begin。若误写成 `end+1==begin`，4 KiB 页粒度下不会合并，错误会在最后的大块申请暴露。数组排序让 first-fit 具有确定性，复用 offset0 因而成为明确断言。
 
-### 映射权限与显存分配不互相授权
+### 映射与分配权限
 
 `tu_vram_alloc` 返回 offset0，表示当前分配器元数据将该区间标为已占用。supervisor-only PTE 约束 CPU 访问 BAR 窗口；设备侧 GPUVA 权限在后续页表机制中单独验证。BAR2 元数据分配、CPU 虚拟映射和 QEMU backing 分属三个层次，用户 BO/GPUVA 将在其上增加 Task 与 Context 所有权。U02 的固定断言检查当前元数据、映射和 backing 的交会状态。
 
@@ -529,7 +531,7 @@ merge right -> [0,4GiB)
 
 表中每项的正常与负面断言都对应固定程序条件。`PageTable_map` 按页粒度覆盖指定长度；固定测试检查三个 BAR 起点的 PTE，并通过 `+0x2000` 访问 BAR2 内一页。因而门禁覆盖起点权限和实际读写，整段 16 MiB 的无空洞性取决于映射循环；若增加整段门禁，需遍历 PTE 或测试边界页。
 
-### 一次故障如何沿层级回查
+### 故障分层回查
 
 假设 S01 CARD 行显示 BAR2 `0x400000000`、S02 页表检查通过，而写 `+0x2000` 后读回不符。此时配置地址和起点 PTE 已有证据，优先检查 QEMU BAR2 是否在 TU_STAGE=2 使用 RAM backing、当前写入是否指向该卡实例，以及读写环节是否被另一个卡的 MemoryRegion alias。反过来，若连 PTE 起点都找不到，应先检查 `tu_mmio_map` 的实际 count、BAR 大小校验和页表对象，而不是修改哨兵数值。两个错误表面都可能表现为“显存不可用”，但修复层不同。
 

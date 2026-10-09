@@ -7,6 +7,7 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import unicodedata
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,7 +102,7 @@ for source in sorted(catalog):
         raise SystemExit(f"published page depth/structure: {source} lines={lines}")
 
 
-def check_prose(path):
+def check_prose(path, heading_limit=24):
     body = path.read_text()
     lines = body.splitlines()
     fenced = False
@@ -129,6 +130,15 @@ def check_prose(path):
             raise SystemExit(f"malformed heading: {path}:{number}")
         if line.startswith("#") and "\\n" in line:
             raise SystemExit(f"literal newline escape in heading: {path}:{number}")
+        heading = re.match(r"^#{2,3} (.+?)(?: +#+)?$", line)
+        if heading:
+            title = heading.group(1)
+            width = sum(2 if unicodedata.east_asian_width(char) in "WF"
+                        else 1 for char in title)
+            if ("`" in title or re.search(r"\btu_[A-Za-z0-9_]+\b", title) or
+                    re.search(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+", title) or
+                    width > heading_limit):
+                raise SystemExit(f"source heading unsuitable for TOC: {path}:{number} width={width}: {title}")
         if not line.strip():
             if blank and number <= len(lines):
                 raise SystemExit(f"consecutive prose blanks: {path}:{number}")
@@ -170,8 +180,9 @@ def check_prose(path):
 
 duplicates = Counter()
 for document in [ROOT / "README.md", ROOT / "examples/tutorial/README.md",
-                 *(MANUSCRIPTS / source for source in sorted(catalog))]:
-    for paragraph in check_prose(document):
+                 *(MANUSCRIPTS / source for source in sorted(actual_sources))]:
+    limit = 24 if document.is_relative_to(MANUSCRIPTS) else 40
+    for paragraph in check_prose(document, limit):
         duplicates[" ".join(paragraph.split())] += 1
 repeated = [paragraph[:80] for paragraph, count in duplicates.items()
             if count >= 6]
@@ -188,9 +199,45 @@ class Links(HTMLParser):
         self.ids = set()
         self.links = []
         self.navigation = {}
+        self.tags = []
+        self.headings = []
+        self.toc = []
+        self.heading = None
+        self.toc_link = None
+
+    def handle_endtag(self, tag):
+        if tag in ("h2", "h3") and self.heading is not None:
+            level, section_id, words = self.heading
+            self.headings.append((level, "".join(words).strip(), section_id))
+            self.heading = None
+        if tag == "a" and self.toc_link is not None:
+            href, words = self.toc_link
+            self.toc.append(("".join(words).strip(), unquote(urlsplit(href).fragment)))
+            self.toc_link = None
+        for index in range(len(self.tags) - 1, -1, -1):
+            if self.tags[index][0] == tag:
+                del self.tags[index:]
+                break
 
     def handle_starttag(self, tag, attrs):
         fields = dict(attrs)
+        in_article = any(name == "article" and attributes.get("id") ==
+                         "furo-main-content" for name, attributes in self.tags)
+        in_toc = any(name == "div" and "toc-tree" in
+                     attributes.get("class", "").split()
+                     for name, attributes in self.tags)
+        if tag in ("h2", "h3") and in_article:
+            section_id = next((attributes.get("id", "")
+                               for name, attributes in reversed(self.tags)
+                               if name == "section"), "")
+            self.heading = (tag, section_id, [])
+        if tag == "a" and in_toc:
+            self.toc_link = (fields.get("href", ""), [])
+        if tag == "code" and (self.heading is not None or in_toc):
+            raise SystemExit("generated heading or page TOC contains code markup")
+        if tag not in ("area", "base", "br", "col", "embed", "hr", "img",
+                       "input", "link", "meta", "param", "source", "wbr"):
+            self.tags.append((tag, fields))
         if "id" in fields:
             self.ids.add(fields["id"])
         if tag in ("a", "link", "script", "img"):
@@ -199,6 +246,14 @@ class Links(HTMLParser):
                 self.links.append(target)
                 if tag == "link" and fields.get("rel") in ("prev", "next"):
                     self.navigation[fields["rel"]] = target
+
+    def handle_data(self, data):
+        if self.heading is not None and not any(
+                name == "a" and "headerlink" in attributes.get("class", "").split()
+                for name, attributes in self.tags):
+            self.heading[2].append(data)
+        if self.toc_link is not None:
+            self.toc_link[1].append(data)
 
 
 pages = sorted(SITE.rglob("*.html"))
@@ -219,6 +274,29 @@ for page in pages:
     parser = Links()
     parser.feed(page.read_text(errors="replace"))
     parsed[page] = parser
+for source in sorted(catalog):
+    expected_headings = []
+    fenced = False
+    for line in (MANUSCRIPTS / source).read_text().splitlines():
+        if line.startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            match = re.fullmatch(r"(#{2,3}) (.+?)(?: +#+)?", line)
+            if match:
+                expected_headings.append((f"h{len(match[1])}", match[2]))
+    page = SITE / source.with_suffix(".html")
+    headings = parsed[page].headings
+    if [(level, title) for level, title, _ in headings] != expected_headings:
+        raise SystemExit(f"generated heading order differs from source: {source}")
+    if any(not section_id for _, _, section_id in headings):
+        raise SystemExit(f"generated heading lacks section ID: {source}")
+    expected_toc = [(title, section_id) for level, title, section_id in headings
+                    if level == "h2"]
+    source_h1 = re.search(r"(?m)^# (.+)$", (MANUSCRIPTS / source).read_text())
+    toc = parsed[page].toc
+    if (not source_h1 or not toc or toc[0] != (source_h1[1], "") or
+            toc[1:] != expected_toc):
+        raise SystemExit(f"page TOC differs from h2 headings: {source}")
 sequence = [Path("start.md"), *(Path(item["document"]) for item in implemented)]
 for index, source in enumerate(sequence):
     page = SITE / source.with_suffix(".html")
@@ -257,4 +335,4 @@ if set(search["docnames"]) != docnames:
     raise SystemExit("search index contains pending or unknown pages")
 if len(content) != 60 or len(implemented) != 59:
     raise SystemExit("Part 12 site count must be 60 pages and 59 programs")
-print(f"BOOK SITE PASS pages={len(content)} programs={len(implemented)} links=checked anchors=checked search=zh")
+print(f"BOOK SITE PASS pages={len(content)} programs={len(implemented)} links=checked anchors=checked search=zh headings=compact toc=h2")

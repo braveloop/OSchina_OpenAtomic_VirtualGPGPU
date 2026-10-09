@@ -6,7 +6,9 @@
 
 当前完整源码：{download}`pin.h <../../examples/tutorial/reference/kernel/pin.h>`、{download}`pin.c <../../examples/tutorial/reference/kernel/pin.c>`。本章 Pin 绑定 RVOS Task 的 USER 页、逐页 GPA 与在途 DMA 引用，按 owner 退出和设备 quiet 回收。
 
-### tu_pin_register 等接口声明：当前 `kernel/pin.h` 第 1–21 行
+### 页锁定注册等接口声明
+
+`kernel/pin.h` 第 1–21 行声明 `tu_pin_register` 等注册、注销、借用和逐页分段入口；作业引用未退时，Task 不能释放固定页。
 
 ```c
 #ifndef RVOS_TUTORIAL_PIN_H
@@ -34,7 +36,9 @@ int tu_pin_drop_owner(TuTask *owner);
 
 Pin 接口把注册、注销、借用和逐页分段拆成受信动作。句柄编码槽位与代际，lookup 再核对 Task owner；注册时的 GPA 由内核验证用户映射后逐页取得。Task 退出回收已无作业引用的 Pin，在途引用则等 DMA 静止后释放。
 
-### tu_pin_owned：当前 `kernel/pin.c` 第 21–36 行
+### 页锁定所有权
+
+`kernel/pin.c` 第 21–36 行的 `tu_pin_owned` 同时检查句柄槽、generation 与 owner tuple，防止旧 Task 句柄命中新 Pin。
 
 ```c
 static TuHostPin *tu_pin_owned(TuTask *owner, u64 handle)
@@ -57,7 +61,9 @@ static TuHostPin *tu_pin_owned(TuTask *owner, u64 handle)
 
 句柄查找核对槽号、generation 与 owner tuple。旧 Task 的同数值 handle 不会命中新的 Pin。这个函数只给出受信内核指针，不增加作业 uses。
 
-### tu_pin_dispose：当前 `kernel/pin.c` 第 37–51 行
+### 页锁定处置
+
+`kernel/pin.c` 第 37–51 行的 `tu_pin_dispose` 逐个递减真实 USER 页的 pin_refs，计数无误后才释放注册槽。
 
 ```c
 static void tu_pin_dispose(TuHostPin *pin)
@@ -79,7 +85,9 @@ static void tu_pin_dispose(TuHostPin *pin)
 
 dispose 对每个实际 Task USER 页索引递减 pin_refs。计数下溢直接 panic，不能继续释放物理页。最后才把注册槽标记为空闲。
 
-### tu_pin_register（第 1/2 段）：当前 `kernel/pin.c` 第 52–88 行
+### 页锁定注册（上段）
+
+`kernel/pin.c` 第 52–88 行的 `tu_pin_register` 上段先查 VA 跨度、访问位和每页 USER 权限，不提前发布半注册句柄。
 
 ```c
 int tu_pin_register(TuTask *owner, u64 user_va, u64 bytes,
@@ -123,7 +131,9 @@ int tu_pin_register(TuTask *owner, u64 user_va, u64 bytes,
 
 注册先检查 VA 跨度、访问位以及最多覆盖的 4KiB 页数。对每个叶 PTE 要求真实 USER 权限，且物理页必须属于同一 Task。此时只是预检，不发布半注册句柄。
 
-### tu_pin_register（第 2/2 段）：当前 `kernel/pin.c` 第 89–126 行
+### 页锁定注册（下段）
+
+`kernel/pin.c` 第 89–126 行的 `tu_pin_register` 下段确认所有页的引用上界，再一起增加 pin_refs 并交付代际句柄。
 
 ```c
 
@@ -168,7 +178,9 @@ int tu_pin_register(TuTask *owner, u64 user_va, u64 bytes,
 
 每个物理页的引用上界都检查后，才成组增加 pin_refs 并写出新代际句柄。两个不重叠 UVA 范围可以落到同一 owned GPA，但各自增加引用。任何预检失败都不留下部分已固定页面。
 
-### tu_pin_unregister：当前 `kernel/pin.c` 第 127–138 行
+### 页锁定注销
+
+`kernel/pin.c` 第 127–138 行的 `tu_pin_unregister` 只接受原 owner 的当前句柄；CopyJob 仍借用时返回 BUSY。
 
 ```c
 int tu_pin_unregister(TuTask *owner, u64 handle)
@@ -187,7 +199,9 @@ int tu_pin_unregister(TuTask *owner, u64 handle)
 
 注销只接受原 owner 的当前代际句柄。仍被 CopyJob 使用时返回 BUSY，而不是强行归还页引用。uses 为零才调用实际 dispose。
 
-### tu_pin_acquire：当前 `kernel/pin.c` 第 139–159 行
+### 页锁定获取
+
+`kernel/pin.c` 第 139–159 行的 `tu_pin_acquire` 检查完整 offset 范围及 H2D 读或 D2H 写权限，全部通过才增加 uses。
 
 ```c
 int tu_pin_acquire(TuTask *owner, u64 handle, u64 offset, u64 bytes,
@@ -215,7 +229,9 @@ int tu_pin_acquire(TuTask *owner, u64 handle, u64 offset, u64 bytes,
 
 借用检查整个 offset+bytes 位于注册范围内，并匹配 H2D 所需 READ 或 D2H 所需 WRITE。只有全部条件通过才增加 uses。只读 Pin 不会因输出方向而被静默升级为可写。
 
-### tu_pin_put：当前 `kernel/pin.c` 第 160–166 行
+### 页锁定归还
+
+`kernel/pin.c` 第 160–166 行的 `tu_pin_put` 与成功借用逐次配对，引用下溢会 panic，不能静默注销仍被使用的页。
 
 ```c
 void tu_pin_put(TuHostPin *pin)
@@ -229,7 +245,9 @@ void tu_pin_put(TuHostPin *pin)
 
 put 与每一次成功的 acquire 配对，不能重复调用。引用不足时 panic 保留诊断，而不是绕过错误继续销毁注册。最终 Job 退役才会触发这一动作。
 
-### tu_pin_segment：当前 `kernel/pin.c` 第 167–187 行
+### 页锁定分段
+
+`kernel/pin.c` 第 167–187 行的 `tu_pin_segment` 用注册时冻结的页表返回当前 GPA 和页内 chunk，不假设连续 UVA 对应连续 GPA。
 
 ```c
 int tu_pin_segment(TuHostPin *pin, u64 offset, u64 remaining,
@@ -257,7 +275,9 @@ int tu_pin_segment(TuHostPin *pin, u64 offset, u64 remaining,
 
 segment 根据注册时冻结的逐页 GPA 表计算当前 host offset。返回的 chunk 限于当前物理页，连续 UVA 不代表连续 GPA。后续 BO submit 还要核一次 DMA 命令跨度。
 
-### tu_pin_drop_owner：当前 `kernel/pin.c` 第 188–202 行
+### 页锁定移除所有者
+
+`kernel/pin.c` 第 188–202 行的 `tu_pin_drop_owner` 先拒绝仍被 Job 借用的 Pin，再按 owner 槽和代际释放闲置注册。
 
 ```c
 int tu_pin_drop_owner(TuTask *owner)
@@ -283,7 +303,9 @@ Task 退出先拒绝仍被 Job 持有的注册，再逐个释放闲置 Pin。所
 
 当前完整源码：{download}`usercopy.c <../../examples/tutorial/reference/kernel/usercopy.c>`。
 
-### tu_user_page：当前 `kernel/usercopy.c` 第 3–20 行
+### 用户页
+
+`kernel/usercopy.c` 第 3–20 行的 `tu_user_page` 在同一叶 PTE 检查 V、U、读写位及非法 W 无 R 组合，返回物理页基址。
 
 ```c
 static int tu_user_page(PageTable *table, u64 address, u8 flags,
@@ -308,7 +330,9 @@ static int tu_user_page(PageTable *table, u64 address, u8 flags,
 
 叶 PTE 的 V、U 和所需读写位在一个入口统一判断。W 无 R 等非法叶组合直接拒绝。返回的是受信的物理页基址，不是用户可写的页表指针。
 
-### tu_user_resolve_page：当前 `kernel/usercopy.c` 第 22–31 行
+### 用户解析页
+
+`kernel/usercopy.c` 第 22–31 行的 `tu_user_resolve_page` 校验 flags 和 MAXVA 后复用 `tu_user_page`，让 Pin 与用户复制共用权限判断。
 
 ```c
 #if TU_UNIT >= 24
@@ -325,7 +349,9 @@ int tu_user_resolve_page(PageTable *table, u64 address, u8 flags,
 
 U24 提供薄的页解析入口供 Pin 注册复用。它先校验 flags 和 MAXVA，再调用同一 PTE 逻辑。没有另一份独立的 walk 实现需要保持同步。
 
-### tu_user_access：当前 `kernel/usercopy.c` 第 33–47 行
+### 用户访问
+
+`kernel/usercopy.c` 第 33–47 行的 `tu_user_access` 对请求的每一页做权限预检，跨页结构后半页无权时整次请求失败。
 
 ```c
 int tu_user_access(PageTable *table, u64 address, size_t bytes, u8 flags)
@@ -347,7 +373,9 @@ int tu_user_access(PageTable *table, u64 address, size_t bytes, u8 flags)
 
 完整请求 span 必须逐页通过权限检查。即使 UAPI 请求结构跨页，后半页不可写也会让整次输出预检失败。此函数不搬运 payload。
 
-### tu_copy_validated：当前 `kernel/usercopy.c` 第 49–75 行
+### 复制已校验
+
+`kernel/usercopy.c` 第 49–75 行的 `tu_copy_validated` 在完整预检后按页余量复制，每段重新解析物理页，不能把连续 VA 当连续 GPA。
 
 ```c
 /* User mappings stay owned by the selected Task for the whole syscall. */
@@ -381,7 +409,9 @@ static int tu_copy_validated(PageTable *table, void *kernel_buffer,
 
 预检后按页余量移动内核与用户缓冲。每一段再次解析其当前物理页，避免把 VA 连续误认成 GPA 连续。整个请求的权限已在拷贝前统一确认。
 
-### tu_copy_from_user 与 tu_copy_to_user：当前 `kernel/usercopy.c` 第 77–95 行
+### 用户缓冲区双向复制
+
+`kernel/usercopy.c` 第 77–95 行的 `tu_copy_from_user` 先核读权，`tu_copy_to_user` 先核写权，两者再共用逐页搬运逻辑。
 
 ```c
 int tu_copy_from_user(PageTable *table, void *destination,
@@ -410,7 +440,9 @@ from_user 先要求读取权限，to_user 先要求写入权限。两者都复�
 
 当前完整源码：{download}`copy.c <../../examples/tutorial/reference/kernel/copy.c>`。
 
-### tu_copy_job_prepare_shape（第 1/2 段）：当前 `kernel/copy.c` 第 80–125 行
+### 复制作业准备形状（上段）
+
+`kernel/copy.c` 第 80–125 行的 `tu_copy_job_prepare_shape` 上段计算整项 Host/BO 跨度，并依 Context、Pin、BO lease 顺序借资源。
 
 ```c
 static int tu_copy_job_prepare_shape(TuTask *owner,
@@ -463,7 +495,9 @@ static int tu_copy_job_prepare_shape(TuTask *owner,
 
 准备时计算整项 host 与 BO 的覆盖跨度，检验方向和 Context。按 Context、Pin、BO lease 的次序借资源，失败时逆序归还。只检首个 4KiB 片段会漏掉后面跨页和容量错误。
 
-### tu_copy_job_prepare_shape（第 2/2 段）：当前 `kernel/copy.c` 第 126–171 行
+### 复制作业准备形状（下段）
+
+`kernel/copy.c` 第 126–171 行的 `tu_copy_job_prepare_shape` 下段在资源齐备后占 Job 槽并建立 Context hold，此时尚无 DMA 提交。
 
 ```c
     if (status != TU_UAPI_OK)
@@ -516,7 +550,9 @@ put_context:
 
 取得全部资源后才分配作业槽并开始 Context execution hold。代际句柄和冻结请求字段只在完整准备成功时发布。此刻没有 DMA 提交，用户缓冲仍须保持方向允许的访问直到终态。
 
-### tu_copy_job_prepare：当前 `kernel/copy.c` 第 173–192 行
+### 复制作业准备
+
+`kernel/copy.c` 第 173–192 行的 `tu_copy_job_prepare` 将一维请求归一化成 height=1 的形状，复用后续二维 Copy 准备。
 
 ```c
 int tu_copy_job_prepare(TuTask *owner, const TuCopyAsync *request,
@@ -543,7 +579,9 @@ int tu_copy_job_prepare(TuTask *owner, const TuCopyAsync *request,
 
 U24 的一维请求归一化为 height=1 的内部 Copy 形状。宽度、两个 pitch 与 bytes 对齐成同一单行跨度。后续二维章节复用核心，但不改变一维原有 UAPI。
 
-### tu_copy_job_submit_next：当前 `kernel/copy.c` 第 289–345 行
+### 下一复制分段提交
+
+`kernel/copy.c` 第 289–345 行的 `tu_copy_job_submit_next` 重新核 Context/epoch，借 Pin 的真实页内 GPA 后提交一个受界 DMA 段。
 
 ```c
 static int tu_copy_job_submit_next(TuCopyJob *job)
@@ -607,7 +645,9 @@ static int tu_copy_job_submit_next(TuCopyJob *job)
 
 下一段先核 Context 身份和资源 epoch，再通过 Pin 得到真实页内 GPA。BO lease 保持覆盖全 Job，段提交不重复借公开 BO。U27 新引擎分支仍只提交一个受界 DMA 片段。
 
-### tu_copy_job_start：当前 `kernel/copy.c` 第 347–366 行
+### 复制作业启动
+
+`kernel/copy.c` 第 347–366 行的 `tu_copy_job_start` 只启动 PREPARED Job；首段受理后才进入 RUNNING，确定错误则记录终态。
 
 ```c
 int tu_copy_job_start(u64 handle)
@@ -634,7 +674,9 @@ int tu_copy_job_start(u64 handle)
 
 start 只能从 PREPARED 转入 RUNNING。首次描述符若未被硬件接纳，确定错误直接记入终态；虚拟设备提交回压会保留重试状态。它不会把软件已接受的整项作业回滚成未接受。
 
-### tu_copy_job_poll（第 1/2 段）：当前 `kernel/copy.c` 第 368–407 行
+### 复制作业轮询（上段）
+
+`kernel/copy.c` 第 368–407 行的 `tu_copy_job_poll` 上段读真实段票据，设备尚未静止时继续持有 Pin 与 BO 引用。
 
 ```c
 int tu_copy_job_poll(u64 handle)
@@ -681,7 +723,9 @@ int tu_copy_job_poll(u64 handle)
 
 poll 先读取真实段票据或旧 ring 序号；不能确认该段已停止访问时继续持有 Pin 与 BO。U27 的提交回压不等于执行故障，保存同段以待重试。确认成功、执行错误或代际失效后才转成可收获的终态。
 
-### tu_copy_job_poll（第 2/2 段）：当前 `kernel/copy.c` 第 408–444 行
+### 复制作业轮询（下段）
+
+`kernel/copy.c` 第 408–444 行的 `tu_copy_job_poll` 下段在段成功后推进列、行与 copied 字节，并在需要时提交下一页。
 
 ```c
             if (job->copied < job->width_bytes) {
@@ -725,7 +769,9 @@ poll 先读取真实段票据或旧 ring 序号；不能确认该段已停止访
 
 段成功后推进 column、row 与累计 copied 字节，必要时提交下一页段。完整 Job 才会报告结果，已完成的数据前缀不会事务式撤回。卡内 D2D 故障另会标记相关 Context 的保守状态。
 
-### tu_copy_job_reap：当前 `kernel/copy.c` 第 446–455 行
+### 复制作业回收
+
+`kernel/copy.c` 第 446–455 行的 `tu_copy_job_reap` 只收获 TERMINAL Job，随后配对归还 Pin、BO lease 与 Context hold。
 
 ```c
 int tu_copy_job_reap(u64 handle, int *result)
@@ -742,7 +788,9 @@ int tu_copy_job_reap(u64 handle, int *result)
 
 只有终态才能 reap 并向调用者交付结果。资源释放函数成对归还 Pin、BO lease 与 Context hold。未知安静不能通过 reap 绕过静止证明。
 
-### tu_copy_job_cancel：当前 `kernel/copy.c` 第 457–467 行
+### 复制作业取消
+
+`kernel/copy.c` 第 457–467 行的 `tu_copy_job_cancel` 只取消尚未启动的 PREPARED Job，RUNNING 项继续持有 DMA 资源。
 
 ```c
 int tu_copy_job_cancel(u64 handle)
@@ -764,7 +812,9 @@ int tu_copy_job_cancel(u64 handle)
 
 当前完整源码：{download}`bo.c <../../examples/tutorial/reference/kernel/bo.c>`。
 
-### tu_bo_copy_lease_get：当前 `kernel/bo.c` 第 499–512 行
+### BO复制租约获取
+
+`kernel/bo.c` 第 499–512 行的 `tu_bo_copy_lease_get` 先核 BO 全范围，再增加强引用和传输引用供整个 Job 复用。
 
 ```c
 static int tu_bo_copy_lease_get(TuBo *bo, u64 offset, u64 bytes,
@@ -785,7 +835,9 @@ static int tu_bo_copy_lease_get(TuBo *bo, u64 offset, u64 bytes,
 
 BO span 先做全范围检查，再增加 BO 强引用与传输引用。lease 保存物理 BO 和 Ring 指针，供每段复用。Job 终态前 BO 销毁必须被引用门挡住。
 
-### tu_bo_copy_acquire：当前 `kernel/bo.c` 第 514–542 行
+### BO复制获取
+
+`kernel/bo.c` 第 514–542 行的 `tu_bo_copy_acquire` 只借 owner/Context 匹配的 PUBLIC BO，私有 CODE 与 PARAM 角色不可走 HostCopy。
 
 ```c
 int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
@@ -821,7 +873,9 @@ int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
 
 公开借用只允许 PUBLIC BO；后续 Pool BO 还要通过活块 span 检查。私有 CODE、PARAM 角色不能借 HostCopy 入口。owner 和 Context 也必须与 BO 真实归属相符。
 
-### tu_bo_copy_submit：当前 `kernel/bo.c` 第 627–663 行
+### BO复制提交
+
+`kernel/bo.c` 第 627–663 行的 `tu_bo_copy_submit` 对每段复核 offset、GPA 与 4 KiB 描述符上限，提交后保存真实设备票据。
 
 ```c
 int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
@@ -865,7 +919,9 @@ int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
 
 每段重新核相对 offset、GPA 和 4KiB 描述符界限，再提交硬件 DMA。当前 U27 分支保存 Copy engine 票据，旧分支使用全局序号。这里不等待设备，也不调用隐式 Reset。
 
-### tu_bo_copy_release：当前 `kernel/bo.c` 第 665–673 行
+### BO复制释放
+
+`kernel/bo.c` 第 665–673 行的 `tu_bo_copy_release` 仅对活动 lease 配对递减 references 与 transfer_refs，最后清零 lease。
 
 ```c
 void tu_bo_copy_release(TuBoCopyLease *lease)
@@ -881,6 +937,6 @@ void tu_bo_copy_release(TuBoCopyLease *lease)
 
 release 只在仍活跃的 lease 上递减 references 与 transfer_refs。下溢会 panic 并保留错误现场，避免继续改写引用账本。正常释放后清零 lease，使重复释放可被识别。
 
-## 分别运行参考与自主实现
+## 参考与开发版运行
 
 U24 的单/六卡运行分别验证用户页权限、跨页分段、在途 Unpin/Task 退出与真实 Copy 数值；reference 与 development 各自按实际构建和串口判定。异步失败可留下已完成的数据前缀，未完成 lease 要等设备 quiet 后归还。[U25](../part-06-copy-engines/25-pitched-copies.md) 在同一 Pin、BO 和 Stream 寿命上增加二维行跨度和逐行地址计算。

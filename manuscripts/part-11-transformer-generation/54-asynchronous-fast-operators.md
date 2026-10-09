@@ -83,7 +83,7 @@ Fast 标签只属于 U54 的私有设备合同，不进入公开 GPGPU 命令 AB
 错误标签在分配 Module 私有 BO 前被拒绝，不会留下半构造资源。
 普通 RV32 镜像仍保留原来的装载行为。
 
-### 3. 提交前 GPUVA span 校验
+### 3. GPUVA范围校验
 
 `examples/tutorial/reference/kernel/module.c` 第 705–748 行：
 
@@ -303,9 +303,9 @@ Host Fast 不能把 GPUVA 直接当作主机指针。
 参数区也通过 GPU VM 读权限翻译，不能绕过 Module workspace 的映射。
 错误或未翻译的普通镜像退回 RV32 解释器。
 
-### 7. FP32 顺序与 reset 取消
+### 7. FP32顺序与复位
 
-`examples/tutorial/reference/device/tu_fast.c` 第 81–120 行：
+FP32 运算保持受检求值顺序；`reset` 发生时取消未完成的 Fast 工作，对应实现见 `examples/tutorial/reference/device/tu_fast.c` 第 81–120 行：
 
 ```c
                 return 0;
@@ -541,7 +541,7 @@ static TuS64 stream_op(TuU32 op, TuU64 stream)
 私有标签镜像在用户态以四字常量提供，无需生产 Fast 文件。
 输出以 poison 初始化，可识别写出目标范围的错误。
 
-### 11. Stream/Event 与 Module 调用封装
+### 11. 异步调用封装
 
 `examples/tutorial/tests/user/u54.c` 第 49–96 行：
 
@@ -967,9 +967,9 @@ Pin、Event、Stream、Module、只读 BO 与 arena 逐项清理并核对返回�
 
 ## 4. 资源引用与 reset
 
-### 18. 固定 prepared-job 引用
+### 18. 作业引用固定
 
-`examples/tutorial/tests/units/u54.c` 第 1–55 行：
+固定程序在异步作业接受时保留 `prepared-job` 引用，避免提交后资源提前释放；代码见 `examples/tutorial/tests/units/u54.c` 第 1–55 行：
 
 ```c
 #include "tu_test_support.h"
@@ -1034,7 +1034,7 @@ job_prepare 建立 Context 与 Module 引用，但尚未派发；此时 unload �
 取消终态释放执行引用后，卸载、unmap 和销毁才可依次完成。
 这里没有把准备中的工作伪装成已完成的 GPU 计算。
 
-### 19. 计算票据与确定性引用门禁
+### 19. 票据与引用门禁
 
 `examples/tutorial/tests/units/u54.c` 第 56–91 行：
 

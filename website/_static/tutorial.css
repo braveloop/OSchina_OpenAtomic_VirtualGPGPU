@@ -5,6 +5,21 @@
 .content pre { border-radius: .45rem; }
 .content table { display: block; overflow-x: auto; width: max-content; max-width: 100%; }
 .content h1, .content h2, .content h3 { scroll-margin-top: 1.5rem; }
+@media (min-width: 105em) {
+  .page {
+    --tutorial-sidebar-width: clamp(16rem, 16vw, 17rem);
+    width: calc(100% - 12rem);
+    max-width: 94rem;
+    margin-inline: auto;
+  }
+  .sidebar-drawer, .toc-drawer {
+    width: var(--tutorial-sidebar-width);
+    flex-shrink: 0;
+  }
+  .sidebar-drawer, .main, .content { min-width: 0; }
+  .sidebar-container { width: 100%; }
+  .content { width: auto; flex: 1; }
+}
 @media (max-width: 67em) {
   .content { overflow-wrap: anywhere; }
   .content pre { overflow-x: auto; }

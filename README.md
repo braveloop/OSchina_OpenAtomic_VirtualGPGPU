@@ -14,7 +14,7 @@
 
 ## 从这里开始
 
-先在仓库页面切换到 **`tutorial/gpgpu-os` 分支并直接 Fork**，再克隆自己的 Fork。该分支就是后续自主实现使用的起点；克隆后沿 `examples/tutorial/development/` 累计完成 U00–U58，不需要修改主仓的生产实现。
+先在仓库页面切换到 **`tutorial/gpgpu-os` 分支并直接 Fork**，该分支就是后续自主实现使用的起点，克隆后沿 `examples/tutorial/development/` 累计完成 U00–U58，不需要修改主仓的生产实现。
 
 ```bash
 git clone --branch tutorial/gpgpu-os <你的-fork-URL> virtual-gpgpu

@@ -4,7 +4,7 @@
 
 本章 op46 `TuCopy2DAsync` 接收 104 字节私有请求，分别验证二维 pitch、方向、边界与异步寿命。共享文件中的 D2D、Pool 和双引擎分支由各自后续 `TU_UNIT` 启用。`tests/user/u25.c` 发起实际请求，`tests/units/u25.c` 提供受信边界输入；下文沿相同对象与票据解释两条路径。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 CopyJob 持有形状、行列进度与租约；Stream 只决定 FIFO 先后；Pin 将用户虚址跨度对应到固定物理页。下面链接到当前完整实现，页面代码按函数定位。
 
@@ -21,7 +21,9 @@ CopyJob 持有形状、行列进度与租约；Stream 只决定 FIFO 先后；Pi
 
 先计算首偏移到最后一行有效字节的完整跨度，再取得 Pin 与 BO backing。只检查第一行会让末行越界，先入队再检查则会破坏接受序号和引用配对。
 
-### `tu_copy_job_prepare_shape` · `kernel/copy.c`
+### 复制作业准备形状
+
+`kernel/copy.c` 的 `tu_copy_job_prepare_shape` 校验宽高、pitch 和末行跨度的溢出；形状不合法时不借 Pin 或 BO。
 
 同一函数，第 1/2 段。
 
@@ -129,7 +131,9 @@ put_context:
 
 形状通过后取得同 owner 的 Context，再按方向取得 READ 或 WRITE Pin 与 BO 完整跨度租约。全跨度包括行间 padding，边界须覆盖最后一行。Job 槽不足时按逆序退回引用，不推进 Stream 尾序。成功保存偏移、宽高、pitch、设备和 epoch，产生代际句柄。Job 仍是 PREPARED，未提交 DMA。后继 D2D 与 Pool 条件分支不属于 U25。
 
-### `tu_copy_job_prepare_2d` · `kernel/copy.c`
+### 复制作业准备二维
+
+`kernel/copy.c` 的 `tu_copy_job_prepare_2d` 保留二维宽高与 pitch 并复用形状检查，成功仅交付待入队的 Job 句柄。
 
 ```c
 int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
@@ -141,7 +145,9 @@ int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
 
 二维受信入口复用统一形状准备函数，仍保持本章独立的宽高和 pitch。它返回 Job 句柄与设备，让 Stream 负责是否有接受容量。准备成功不等于数据已移动；后续入队失败要取消 PREPARED Job 以退引用。
 
-### `tu_copy_2d_async_request` · `kernel/uapi.c`
+### 复制二维异步请求
+
+`kernel/uapi.c` 的 `tu_copy_2d_async_request` 先按 104 字节结构与可读用户页复制请求，再交给受信 Stream 入口。
 
 ```c
 static TuS64 tu_copy_2d_async_request(TuTask *task, u64 address)
@@ -164,7 +170,9 @@ UAPI 先按确切结构长度和用户页读取许可复制 104 字节请求，�
 
 FIFO 接受建立同 Stream 的先后关系，但真实 DMA 可能被前驱作业或物理 Ring 容量阻塞。CopyJob 只提交当前行中能覆盖的连续 Pin 段，不能一次假定跨页 GPA 连续。
 
-### `tu_stream_copy_accept` · `kernel/stream.c`
+### 流复制请求接纳
+
+`kernel/stream.c` 的 `tu_stream_copy_accept` 核 Task、Context 和 FIFO 容量，入队失败时取消已准备的 CopyJob 并退引用。
 
 ```c
 static int tu_stream_copy_accept(TuTask *owner, u64 context, u64 handle,
@@ -231,7 +239,9 @@ static int tu_stream_copy_accept(TuTask *owner, u64 context, u64 handle,
 
 接受入口先核 Stream 与请求 Context 同属该 Task，再调用 Job 准备取得引用。FIFO 满或关闭时不能留下一个脱离队列的 PREPARED Job；接受成功才增加软件尾序。后继阶段的整体 Context closing 检查不改变 U25 原先顺序。
 
-### `tu_stream_copy_2d_async` · `kernel/stream.c`
+### 流复制二维异步
+
+`kernel/stream.c` 的 `tu_stream_copy_2d_async` 将原始二维形状交给共用接纳逻辑，返回 OK 只说明 FIFO 已接受。
 
 ```c
 int tu_stream_copy_2d_async(TuTask *owner, const TuCopy2DAsync *request)
@@ -249,7 +259,9 @@ int tu_stream_copy_2d_async(TuTask *owner, const TuCopy2DAsync *request)
 
 此薄入口把 104 字节形状请求交给共用 Stream 接受逻辑。复制方向、宽高和 pitch 在此前 UAPI 复制后保持不变，不由 Stream 重写为线性拷贝。返回 OK 只表示 Job 被接受，仍须 Sync/Event 判终态。
 
-### `tu_copy_job_submit_next` · `kernel/copy.c`
+### 下一复制分段提交
+
+`kernel/copy.c` 的 `tu_copy_job_submit_next` 以 row、column 和各自 pitch 计算 Host/BO 偏移，再限制本次 DMA 不越过页边界。
 
 ```c
 static int tu_copy_job_submit_next(TuCopyJob *job)
@@ -313,7 +325,9 @@ static int tu_copy_job_submit_next(TuCopyJob *job)
 
 每次先核 Context identity 与 epoch，避免旧 Job 在新对象上继续提交。Host 路径按 `host_offset + row*host_pitch + column` 取得 Pin 当前 GPA 片段。BO 侧按自身 pitch 定位同一有效列。DMA 只覆盖当前宽度剩余字节和真实物理连续段。已接受段保存字节数供终态推进，未接受时不能越过 padding。后继 D2D 分支不属于 U25 Host Pin 路径。
 
-### `tu_copy_job_start` · `kernel/copy.c`
+### 复制作业启动
+
+`kernel/copy.c` 的 `tu_copy_job_start` 从 PREPARED 提交首段，设备受理后才置 RUNNING；提交失败保存终态错误。
 
 ```c
 int tu_copy_job_start(u64 handle)
@@ -344,7 +358,9 @@ int tu_copy_job_start(u64 handle)
 
 每个已发布段要等设备真实终态，成功才推进列位置；列到宽度边界才转下一行。错误的首个段不能被后续段的成功掩盖，未证明静止时必须留住资源。
 
-### `tu_copy_job_poll` · `kernel/copy.c`
+### 复制作业轮询
+
+`kernel/copy.c` 的 `tu_copy_job_poll` 等当前段设备票据到终态后才推进有效字节，未静止时继续持有 Job、Pin 和 BO。
 
 同一函数，第 1/2 段。
 
@@ -437,7 +453,9 @@ int tu_copy_job_poll(u64 handle)
 
 成功段把 column 加上实搬字节，到 `width_bytes` 才归零并增加 row。未到最后一行就按各自 pitch 寻找下一段；行间空隙从不作为有效数据提交。错误使 Job 进入 TERMINAL，并保留最先真实失败的结果。
 
-### `tu_copy_job_reap` · `kernel/copy.c`
+### 复制作业回收
+
+`kernel/copy.c` 的 `tu_copy_job_reap` 只处理 TERMINAL Job，交付结果并配对释放 Pin、BO 与 Context 引用。
 
 ```c
 int tu_copy_job_reap(u64 handle, int *result)
@@ -454,7 +472,9 @@ int tu_copy_job_reap(u64 handle, int *result)
 
 只有 TERMINAL Job 才能读出最终状态并释放 Pin、BO 与 Context 引用。软件 Query 见到设备静止不意味着资源已由另一处自动回收。重复 reap 通过失效句柄拒绝，避免二次 put。
 
-### `tu_copy_job_cancel` · `kernel/copy.c`
+### 复制作业取消
+
+`kernel/copy.c` 的 `tu_copy_job_cancel` 仅撤销 PREPARED Job 的资源，RUNNING 状态还需经过真实 poll/reap。
 
 ```c
 int tu_copy_job_cancel(u64 handle)
@@ -472,7 +492,9 @@ int tu_copy_job_cancel(u64 handle)
 
 取消只适用于尚未开始的 PREPARED Job，此时尚无设备段需要等待。RUNNING Job 仍持租约，返回 BUSY 而不是早退 Pin 页。真正活动工作必须走 poll/reap 终态。
 
-### `tu_stream_cancel_entry` · `kernel/stream.c`
+### 流取消条目
+
+`kernel/stream.c` 的 `tu_stream_cancel_entry` 按队列项种类归还软件引用，已启动的 Copy 留在活动槽等待完成。
 
 > **示意片段**：说明取消单个 Stream 条目时撤销作业并释放持有引用。
 
@@ -504,7 +526,9 @@ static void tu_stream_cancel_entry(TuStreamEntry *entry)
 
 真正的用户路径要证明 H2D、D2H 各行有效字节正确，两个 pitch 的 padding 与前后 guard 原值不变。非连续 GPA 必须由 Pin 分段处理，不能在测试中拿 CPU memcpy 替设备做载荷。
 
-### `tu_task_release` · `kernel/task.c`
+### 任务释放
+
+`kernel/task.c` 的 `tu_task_release` 先收口已接受的异步复制；Pin、BO 或 Context 仍被借用时不能归还 Task 页。
 
 同一函数，第 1/2 段。
 
@@ -596,7 +620,9 @@ Task 退出先让已接受的异步 Job 和 Stream 走到可安全清理状态�
 
 对象依赖退出之后再检查每页 pin 引用，并归还用户 ELF、栈及页表页。用户主动 yield 不取消 DMA，也不锁住其 CPU 源缓冲；同步前修改源是调用者的竞态。两真实 Task 的退出码和资源基线应分别核验。
 
-### `tu_stream_sync` · `kernel/stream.c`
+### 流同步
+
+`kernel/stream.c` 的 `tu_stream_sync` 以调用时接受尾序为目标推进 Copy 直至最后一段终结，并把 Job 错误传回用户。
 
 ```c
 int tu_stream_sync(TuTask *owner, u64 handle)

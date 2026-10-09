@@ -2,7 +2,7 @@
 
 [U39](39-resident-indirect-buffers.md) 已让 GraphExec 持有 resident IB 并以受限 outer INDIRECT 启动；U40 为同拓扑参数更新增加两个私有版本 bank。每个 bank 独立持有参数 BO/GPUVA 与 IB 页，Job 排队时取得当前 bank 引用；更新只准备空闲 bank，成功后原子切换 active。已排队 V1 Job 继续用 V1，新 Launch 才取 V2；两 bank 都被引用则返回 BUSY，不覆盖在途参数。
 
-## 模板、Exec、Version 和 Job 分层
+## Graph四层对象
 
 模板只有捕获的拓扑与值；Exec 复制结构并持有 Module、pin、BO、Context 静态引用；Version 固定参数和命令页；Job 持有一次执行的 Version 指针及执行期 VM hold。公开 ExecDestroy 仅关闭以后 Launch 可解析的代际 handle。若已有排队实例，Job 完成并执行最后一次 put 后才释放私有 BO/VA、IB 页和静态资源。这样用户销毁操作不会把已经接纳的执行变成悬空地址。
 
@@ -166,7 +166,7 @@ static int tu_graph_hold_resources(TuGraphExec *exec)
 }
 ```
 
-## 同拓扑更新与公开 handle 关闭
+## 同拓扑更新与关闭
 
 更新比较同索引节点的拓扑和资源身份，选择 inactive bank，先查 refs，再重编译；只有 ready 才切 active_bank。ExecDestroy 关闭 public_handle 后即刻使新 Launch stale，尚未完成的 Job 不受影响。
 
@@ -252,9 +252,9 @@ int tu_graph_exec_destroy(TuTask *owner, u64 exec)
 }
 ```
 
-## 作业引用、Bank 绑定与最终 put
+## 作业引用与Bank绑定
 
-Job prepare 在接受 Stream FIFO 项时增加 Version 和 Exec 的 refs，而不是实际启动时才选择版本。完成路径销毁 Fence、放执行 hold、递减两个引用；最后一个 Job 完成后才允许已关闭 Exec 的实际释放。
+Job prepare 在接受 Stream FIFO 项时增加 Version 和 Exec 的 refs，而不是实际启动时才选择版本。完成路径销毁 Fence、放执行 hold、递减两个引用并执行最终 `put`；最后一个 Job 完成后才允许已关闭 Exec 的实际释放。
 
 ```c
 #if TU_UNIT >= 38
@@ -523,7 +523,7 @@ int tu_graph_job_cancel(u64 handle)
 #endif
 ```
 
-## Task、Primary 与 Reset 的收口
+## Task与Primary复位
 
 Task exit 先取消未启动 Stream 队尾，再等已启动作业安静，才释放 Graph owner。Primary/Device Reset 先做有在途 Job 的 preflight，再按 Scope 顺序销毁版本和模板；Resource epoch 使旧 handle 即使数值相同也不能跨 Reset 误用。
 
@@ -667,7 +667,7 @@ static void tu_stream_cancel_suffix(TuStream *stream, u32 keep,
 
 ```
 
-## V1/V2 数值和双 bank 固定测试
+## 双版本双Bank核验
 
 固定数值测试把 V1 输出写到 BO2，V2 写到 BO3。它先尝试不兼容更新并确认旧 Exec 保持可用；随后排队 V1、发布 V2、排队 V2，再尝试切回 V1，因 inactive bank 被引用而得到 BUSY。公开 Exec 销毁后新 Launch stale，但两张输出 BO 最终都含逐 lane 正确的加法值。接着用 Managed 映射作为 Kernel 参数，确认 Graph outer seq 出现在缺页等待、服务后同一 Warp 恢复并写出数值。最后再排入尚未启动的一次执行，走 Task-exit 使用的 `StreamCancelOwner → GraphDropOwner` 顺序，要求 Ring tail 不变、所有资源引用归零且旧 Exec handle stale。
 

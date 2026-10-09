@@ -4,7 +4,7 @@ U16 的影子页表绑定在调用返回前完成；U17 保留同步路径，另
 
 GPUVM 持有 shadow 页表和输入 Fence 依赖，Ring/Fence 持有真实设备序号，BO backing 在相关 DMA quiet 前继续受引用保护。`u17.c`、用户 ELF 与 `bind_dependency.S` 分别观察接受返回、依赖完成和后续访问；未发布时旧根继续可用。实现时沿这些身份与状态变化核对同名 `development/` 模块，避免让 Fence Query 误触发全局进度。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 Fence 持有输出完成状态，GPUVM 持有影子页表和 input 依赖，Ring 负责真实设备序号；BO 的 backing 引用仍不能在 DMA 未静止时释放。以下路径指向当前完整参考源码。
 
@@ -23,7 +23,9 @@ Fence 持有输出完成状态，GPUVM 持有影子页表和 input 依赖，Ring
 
 输出句柄必须在拷回给用户前预留，若输出指针不可写，准备阶段应撤销预留而不是留下一个无人可观察的工作。输入 Fence 也需在受理时获取强引用。
 
-### `tu_fence_reserve_adopt` · `kernel/fence.c`
+### 栅栏预留与接管
+
+`kernel/fence.c` 的 `tu_fence_reserve_adopt` 把已有的 Context 强引用接入空 Fence 槽，并固定 owner 与代际；容量不足时不复用旧句柄。
 
 ```c
 int tu_fence_reserve_adopt(TuTask *owner, TuContext *context,
@@ -68,7 +70,9 @@ int tu_fence_reserve_adopt(TuTask *owner, TuContext *context,
 
 预留入口把 owner、调用方已经取得引用的 Context 和当前代际写进空 Fence 槽。`reserve_adopt` 接管这份 Context 引用，不再自行 acquire；外层 `reserve` 包装入口才负责 acquire，并在预留失败时归还。容量不足返回 NO_MEMORY，不偷用旧句柄槽位；尚未 arm 的预留可在 copyout 失败时撤销。
 
-### `tu_fence_arm_ring` · `kernel/fence.c`
+### 栅栏布防命令环
+
+`kernel/fence.c` 的 `tu_fence_arm_ring` 将 Fence 绑定到实际 Ring 序号和 Reset 代际，使后续查询能识别同一条提交。
 
 ```c
 void tu_fence_arm_ring(TuFence *token, TuRing *ring, u64 seqno)
@@ -84,7 +88,9 @@ void tu_fence_arm_ring(TuFence *token, TuRing *ring, u64 seqno)
 
 Ring 类型的 Fence 绑定实际设备序号，之后的查询不再依赖调用者临时传入的 seqno。它只关联本次提交的 Ring 与 Reset 代际，不把另一个 Context 的完成当成自己的终态。绑定页表的输出 Fence 则走独立状态，不能混用两个完成域。
 
-### `tu_fence_query` · `kernel/fence.c`
+### 栅栏查询
+
+`kernel/fence.c` 的 `tu_fence_query` 先核 owner 和句柄代际，再读取该 Fence 缓存的 pending、成功或失败状态。
 
 ```c
 int tu_fence_query(TuTask *owner, u64 handle, u32 *state, int *result)
@@ -103,7 +109,9 @@ int tu_fence_query(TuTask *owner, u64 handle, u32 *state, int *result)
 
 查询先验证 owner 和句柄代际，再返回 pending、成功或失败。pending 不表示设备空闲，只表示这个 Fence 尚不能宣布终态。调用方在销毁前还须考虑其他已接受依赖持有的引用。
 
-### `tu_fence_destroy` · `kernel/fence.c`
+### 栅栏销毁
+
+`kernel/fence.c` 的 `tu_fence_destroy` 只在 Fence 已终结且内部引用归零时释放 Context；在途依赖仍在时返回 BUSY。
 
 ```c
 int tu_fence_destroy(TuTask *owner, u64 handle)
@@ -127,7 +135,9 @@ Fence 仍为 PENDING 或内部引用未退时，Destroy 返回 BUSY，记录和 
 
 设备完成序号是 Fence 的证据之一，但故障和 Reset 使“头尾相等”不足以证明对象可以释放。BO 传输页也须等明确 quiet 后退引用。
 
-### `tu_ring_poll` · `kernel/ring.c`
+### 命令环轮询
+
+`kernel/ring.c` 的 `tu_ring_poll` 联合读取 completed、fault 和 Reset generation，以免把故障后的高序号误判为成功。
 
 ```c
 int tu_ring_poll(TuRing *ring, u64 seqno)
@@ -176,7 +186,9 @@ int tu_ring_poll(TuRing *ring, u64 seqno)
 
 轮询读取真实 completed、fault 和 Reset generation，区分尚未完成、已完成与旧代失效。故障不能推进成功完成前缀越过 fault seqno。它不隐式清 Ring 错误，调用方必须分别处理失败状态和资源寿命。
 
-### `tu_fence_observe_ring` · `kernel/fence.c`
+### 栅栏观测命令环
+
+`kernel/fence.c` 的 `tu_fence_observe_ring` 把真实 Ring 轮询结果写回对应 Fence，序号与设备代际都匹配才宣布成功。
 
 ```c
 int tu_fence_observe_ring(TuTask *owner, u64 handle)
@@ -197,7 +209,9 @@ int tu_fence_observe_ring(TuTask *owner, u64 handle)
 
 观察入口把硬件轮询结果映射到本 Fence 的 pending 或终态。只有对应序号和设备代际都匹配才可宣布成功，不能借更高的无关序号跨越故障。错误结果被保存在票据中供后续 Query 与清理一致读取。
 
-### `tu_fence_progress` · `kernel/fence.c`
+### 栅栏推进
+
+`kernel/fence.c` 的 `tu_fence_progress` 主动轮询尚未终结的票据，并在终态归还执行 hold，Context 强引用仍留到 Destroy。
 
 ```c
 int tu_fence_progress(void)
@@ -219,7 +233,9 @@ int tu_fence_progress(void)
 
 推进以 Fence 自身状态为准；Query 只读取缓存结果，实际进度由这里的 poll 路径取得。执行 hold 可在真实终态退还，但 Fence 持有的 Context 强引用继续保存到 Destroy。结果锁定后，重复查询不会重新执行或改写 owner 身份。
 
-### `tu_bo_transfer_wait` · `kernel/bo.c`
+### BO传输等待
+
+`kernel/bo.c` 的 `tu_bo_transfer_wait` 同时报告 DMA 票据结果与页是否静止；即使返回失败，页未静止时仍不能释放 bounce。
 
 ```c
 int tu_bo_transfer_wait(TuBoTransfer *transfer)
@@ -248,7 +264,9 @@ int tu_bo_transfer_wait(TuBoTransfer *transfer)
 
 准备阶段完整预检批次和输入 Fence，保留影子页表所需资源，但不立即切根。真正执行由安全点观察输入完成与设备静止条件后触发。
 
-### `tu_gpu_vm_async_prepare` · `kernel/gpu_vm.c`
+### GPU VM异步准备
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_async_prepare` 检查语法、owner 与依赖 Fence，拒绝 unsafe 或已有批次在途的空间而不改可见页表。
 
 同一函数，第 1/2 段。
 
@@ -352,7 +370,9 @@ put_context:
 
 映射对象预检后，准备独立影子根和输出 Fence，并在静态状态机记录 owner generation。成功返回仍只是 PREPARED，UAPI 需要先把句柄安全写给用户才 arm。任何准备失败都退临时 BO/GPUVA/Fence 引用，旧根不被切换。
 
-### `tu_gpu_vm_async_arm` · `kernel/gpu_vm.c`
+### GPU VM异步布防
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_async_arm` 在输出句柄交付后把 PREPARED 转成 WAIT_DEP，并使输出 Fence 进入可查询的 pending 状态。
 
 ```c
 void tu_gpu_vm_async_arm(TuFence *output)
@@ -367,7 +387,9 @@ void tu_gpu_vm_async_arm(TuFence *output)
 
 输出句柄已交付后才把 PREPARED 转为 WAIT_DEP，并将输出 Fence 置于可观察 pending。状态与票据身份不匹配属于内核协议错误，会直接 fail-stop。arm 不 DMA 写 PTE，也不等待输入 Fence。
 
-### `tu_gpu_vm_async_progress` · `kernel/gpu_vm.c`
+### GPU VM异步推进
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_async_progress` 等输入 Fence 成功才执行影子页表发布；依赖失败则把错误传给输出 Fence。
 
 ```c
 int tu_gpu_vm_async_progress(void)
@@ -417,7 +439,9 @@ int tu_gpu_vm_async_progress(void)
 
 推进先查询输入 Fence 终态；仍 pending 就保持影子资源与输出票据。输入失败或 owner epoch 失效时，将同一失败结果传给输出，不执行切根。依赖成功且外部工作已静止后才调用影子执行，输出 Fence 保存实际发布结论。
 
-### `tu_vm_async_discard` · `kernel/gpu_vm.c`
+### VM异步丢弃
+
+`kernel/gpu_vm.c` 的 `tu_vm_async_discard` 退还未提交的影子资源和依赖引用；已布防的输出 Fence 保留失败终态供查询。
 
 ```c
 static void tu_vm_async_discard(int result, bool armed)
@@ -454,7 +478,9 @@ static void tu_vm_async_discard(int result, bool armed)
 
 用户指针只能在 UAPI 完整复制后进入受信状态机，Task 退出则必须反向处理它留下的 Fence、影子页表和 BO 引用。此处的同步 VM_BIND 仍可独立使用。
 
-### `tu_vm_bind_async_request` · `kernel/uapi.c`
+### VM绑定异步请求
+
+`kernel/uapi.c` 的 `tu_vm_bind_async_request` 先复制并准备整批输入，确认输出句柄已写给用户后才 arm 后台工作。
 
 ```c
 static TuS64 tu_vm_bind_async_request(TuTask *task, u64 address)
@@ -497,7 +523,9 @@ static TuS64 tu_vm_bind_async_request(TuTask *task, u64 address)
 
 请求入口校验有界操作数组、输入 Fence 和输出用户地址，先把所有输入拷入内核。准备成功后再尝试 copyout 输出句柄；若 copyout 失败，必须走未 arm 回滚。只有输出可见才 arm，避免后台工作指向调用方永远不知道的票据。
 
-### `tu_gpu_vm_bind` · `kernel/gpu_vm.c`
+### GPU VM 绑定入口
+
+`kernel/gpu_vm.c` 的 `tu_gpu_vm_bind` 沿同步路径直接执行影子页表并返回终态，不要求调用者再查询异步 Fence。
 
 ```c
 int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
@@ -561,7 +589,9 @@ int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
 
 同步入口继续进行同一批次语法、对象与 Context 检查。它直接执行影子页表发布并返回终态，不要求用户查询异步 Fence。后继代码的外部活动守卫不改变 U17 同步与异步两条路径的区分。
 
-### `tu_fence_drop_owner` · `kernel/fence.c`
+### 栅栏移除所有者
+
+`kernel/fence.c` 的 `tu_fence_drop_owner` 按 Task 代际检查票据，pending Bind 或内部引用未退时保持记录并返回 BUSY。
 
 ```c
 int tu_fence_drop_owner(TuTask *owner)
@@ -617,7 +647,9 @@ int tu_fence_drop_owner(TuTask *owner)
 
 Task 退出按 owner 代际遍历票据，并核输入依赖和内部引用。pending Bind 或内部引用仍在时返回 BUSY，不为腾槽强行置成功。Ring 型 pending 可经有界 poll/wait 收口；U17 的旧分支可能在设备条件允许时显式 Reset ACK 并得出 STALE，后继恢复门禁更严格。无法确认设备静止时仍须保留引用。
 
-### `tu_task_release` · `kernel/task.c`
+### 任务释放
+
+`kernel/task.c` 的 `tu_task_release` 先收口异步 VM、Fence 和 BO，再处理用户页；任一对象不静止都不能跳过。
 
 同一函数，第 1/2 段。
 

@@ -6,7 +6,7 @@ U06 从 [U05 的分歧控制流](05-simt-control-flow.md)继续构建一个新�
 
 这里的 CTA 是一次 `grid=1`、`block=32..128` 的执行单元，最多由四个 32-lane 软件 warp 组成。QEMU 为每个 CTA 建立独立零初始化共享内存，生命周期止于该次 DISPATCH；屏障按指令位置和代际收集原始 CTA 的全部 lane。只有同代参与者到齐才释放等待者，错位、越界或预算耗尽须进入故障完成路径。
 
-## 从 U05 到 U06 要保持什么
+## U05前驱约束
 
 本页所有完整源码都写入 `examples/tutorial/development/`：`kernel/dispatch.c` 共两段，`kernel/ring.c` 共四段，`device/tu_cta.h` 一段，`device/tu_cta.c` 两段，`device/tu_simt.c` 七段。同一路径片段按编号拼接后覆盖该文件，包含前驱已有函数，不需要额外寻找被省略的实现。`support/tu_device_abi.h`、RV32 固定程序与 `tests/units/u06.c` 是本仓库提供的接口和消费者，它们不代替此处的设备实现。最后构建 U06 累计镜像，使之前各单元的固定断言与本单元一起执行。
 
@@ -29,7 +29,7 @@ make -C examples/tutorial run UNIT=06 PROFILE=development DEVICES=1
 
 表中的 BAR2 偏移是设备显存地址，不是 RVOS CPU 的虚拟地址。主机侧固定测试中的 `input[]` 和 `output[]` 位于 RVOS 的内核 RAM；单页 DMA staging 通过 `dma_alloc_pages` 提供可提交的 guest 物理地址。设备执行 `pci_dma_read/write` 时访问该物理地址，然后解释器才在 BAR2 读写 GPU 程序数据。共享内存既不是这张 DMA 页，也不是 BAR2 的一个全局偏移，dispatch 结束后不得被下一条命令继续引用。
 
-### 几何参数仍从一个受检入口发布
+### 几何参数发布入口
 
 先改写 U04 已有的 `kernel/dispatch.c` 几何检查。U05 没改动它，所以旧入口只允许 grid1、block32、shared0；U06 仍固定 grid1，但允许最多四个 warp 和 4096 字节 shared。命令字段 y/z 维度继续由原函数显式置 1，包装入口 `tu_dispatch_launch` 保持 `(1,32,0)`，因此前驱固定测试不会被新几何参数意外改变。
 
@@ -345,7 +345,7 @@ tu_dispatch_launch_geometry(ring, TU_U06_SHARED_CODE,
 
 第一个地址指定 GPU 代码在 BAR2 中的偏移，第二个地址指定三个 `u32` 参数所在的 BAR2 偏移。`shared=1024` 为两个各 512 字节的 bank，按整个 CTA 分配。返回 0 表示 descriptor 入环；`tu_ring_wait(seqno)` 观察同代成功 fence 后才消费 D2H 结果。无效几何由内核入口拒绝；编码与共享内存负例使用合法 descriptor，进入设备解释器检查。
 
-### 三种地址不要混用
+### 三类地址边界
 
 同一个正向调用涉及至少三套坐标：内核 RAM 的 `page.phys_addr` 是 DMA 的 guest 物理地址，BAR2 的 `0x90000` 等数值是设备显存偏移，`t4` 在 GPU 程序中则是 CTA 共享内存相对字节地址。内核只把代码字节和参数字通过 H2D 拷贝到 BAR2；设备执行期间的 LDS.W/STS.W 不经 PCI DMA，也不接受 CPU 物理地址。把 `t4=284` 误加到 `BAR2.base`，可能在某些数值下仍能读到内存，却完全失去 CTA 私有、初始化与边界检查。下表给出实际固定测试使用的分区，各偏移均与命令环 `0x10000` 分离。
 
@@ -359,7 +359,7 @@ tu_dispatch_launch_geometry(ring, TU_U06_SHARED_CODE,
 
 这些偏移相隔一页，使最多 128 个 `u32` 的数组与参数和代码互不交叠。它们都位于 U02 映射的 BAR2 前 16 MiB；设备的 4 GiB 资源容量与 CPU 页表映射长度仍是不同字段。`tu_dispatch_upload` 将编译后的 `.text` 装入一页 staging，经 ring DMA 写入代码区；结果区先写 `0xdeadbeef` sentinel。执行 SW 后 D2H 读回逐项比较，未写槽仍保留 sentinel 并导致失败。
 
-## 一个 thread ID 怎样区分 warp 与 lane
+## 线程与warp编号
 
 RV32 程序通过允许的 CSR 形式 `CSRRS rd,mhartid,x0` 取得模拟线程编号。U06 因 `grid=1`，block ID 为 0，编号等于 `warp_id*32+lane`；U05 的 0..31 仍是 warp0 的同一组值。设备端按 `(block_id<<13)|(warp_id<<5)|lane` 形成该模型编号；可读 CSR 集合保持为此 `mhartid` 形式。将编号低五位取出得到 lane，右移五位得到 warp，才能给每个线程指定不冲突的共享槽。
 
@@ -374,7 +374,7 @@ slli    t4, t0, 2           /* u32 slot byte offset */
 
 这是 `tests/gpu/shared_barrier.S` 中实际编入 RV32 ELF 的取号片段。`slli` 乘以四，是因为每槽存一个 32 位整数；它并未把共享内存地址转成 CPU 指针。一个 96-thread CTA 中，warp2 的 lane7 得到编号 71，对应首 bank 的字节偏移 284。若解释器错误地让每个 warp 的 `mhartid` 都从 0..31 重新开始，不同 warp 将覆盖同一槽，固定数值断言会在多 warp 几何下失败。
 
-## 自定义指令只在本设备的 U06 子集有效
+## U06自定义指令
 
 共享内存访问与屏障使用本项目在 RISC-V `custom-1` 空间定义的 opcode `0x2b`，编码见 `support/tu_device_abi.h`。`funct3=1` 的 LDS.W 把共享内存的一个字读到寄存器，`funct3=2` 的 STS.W 把寄存器字写入共享内存，`funct3=0` 且其它字段全零为 BAR。LDS.W 使用 I 型有符号 12 位 offset，STS.W 使用 S 型有符号 12 位 offset；两者以寄存器与立即数相加后的 u32 位型为共享相对地址。设备检查四字节对齐及 `command.shared_mem_size` 范围，即使 LDS.W 目的寄存器为 x0 也执行同样检查。
 
@@ -389,7 +389,7 @@ slli    t4, t0, 2           /* u32 slot byte offset */
 
 [RISC-V 官方 opcode 表](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv-32-64g.html)列出 `custom-1` 编码空间以及 I 型、S 型字段布局；本设备在此定义 `BAR/LDS.W/STS.W`。设备屏障固定为原 CTA 参与者在同一 PC site 到达后发布共享数据。[NVIDIA PTX 的 CTA barrier 文档](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#parallel-synchronization-and-communication-instructions-bar)提供线程集合等待的概念参照，具体参与者和顺序由本章的私有 ISA 与固定程序约束。
 
-### 屏障是有参与者集合的状态，不是空操作
+### 屏障参与者状态
 
 先新增 `device/tu_cta.h`，把存储、参与者和屏障代际放在同一个对象里。对象由一次 `tu_simt_execute` 的栈帧持有，而不是放进全局 PCI 卡状态；下一个 DISPATCH 必须重新初始化，六卡也各有自己的实例。`TU_CTA_MAX_WARPS` 只描述本阶段最多四个软件 warp，不是 QEMU 宿主线程数。
 
@@ -540,7 +540,7 @@ for (uint32_t w = 0; w < cta->warp_count; ++w) {
 
 这段摘录把到达位置和释放条件并排展示；完整代码还会检查重复到达，并在第一次到达时设 `barrier_pc`。同一代的不同分支可以分批到达同一指令地址，但分别到达两个不同 BAR 位置会失败。本项目没有命名屏障、动态参与者减少或跨 CTA 同步，不能把任意不同 PC 的 BAR 自动视为一组。`TU_STAGE=6` 的 4096 issue 预算覆盖整个 CTA，不是每个 warp 各有 4096 次；无界循环也必须有界返回故障。
 
-## 把 CTA 对象接入 RV32 解释器
+## CTA解释器接入
 
 接下来把 CTA 对象接入解释器，不改早期设备 ring 的成功与故障退休规则。下面七段按编号拼接成完整 `examples/tutorial/development/device/tu_simt.c`，其中既有取指/ALU 路径和新增屏障路径一同可见；它不预装 U07 的 pending load 或未来多 CTA 功能。`tu_cta.h` 已由上面的完整文件提供，私有 opcode 与 warp 位偏移由本仓库提供的 `support/tu_device_abi.h` 定义。代码块不包括固定 RV32 程序；固定程序仍由构建器作为真实 ELF32 `.text` 上传。
 
@@ -912,7 +912,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
 
 最后一块让 LDS.W/STS.W 真正访问每次 dispatch 的 shared 数组，而不是将地址误作 BAR2 偏移。`mhartid` 的 warp 位使 64/96/128-thread 几何获得不同槽位，同时保持 U05 warp0 的 0..31 编号。所有 warp 退出后还要确认没有屏障等待者，才能将解释器结果视为成功。若某 lane 在 fault 前已写 VRAM，旧内容可能部分可见；此子集只保证不推进故障命令的完成 fence。
 
-### 等待线程并没有继续执行下一条指令
+### 屏障等待与取指
 
 `tu_simt_execute` 在每次 issue 前从 ready mask 扣掉本 warp 已抵达屏障的 lane，再用其余线程的最小 PC 选下一组。一个 warp 的部分 lane 可以先到达 BAR，同 warp 另一条分支仍能运行；若整 warp 都在等待，调度器转到其它 warp。BAR 把到达 lane 的 PC 指向下一条，但这些 lane 须等 `tu_cta_release_if_complete` 清空 arrived mask 后才继续。若全部活跃线程被等待 mask 排除或预算耗尽，解释器返回 false，设备发布 KERNEL_FAULT。
 
@@ -933,7 +933,7 @@ if (opcode == TU_GPU_OPCODE_CUSTOM1 &&
 
 这是 `reference/device/tu_simt.c` 中调度与 BAR 路径的相邻逻辑节选，中间省略了取指和解码。`ready` 与 `issue_mask` 是每 warp 的 32 位 lane 位图，位 0 对 lane0。第一代释放以后，下一代再次遇到 BAR 时 `arrived` 已清零、`generation` 已递增；旧等待者不会自动算作新一代到达。本单元只有一个 CTA，轮转选择 warp 定义软件执行顺序。
 
-## 为什么正向程序要把共享数据分成两个 bank
+## 共享数据双bank
 
 第一个正向程序的目标是让每个 warp 先发布自己的输入，再读取前一个 warp 的输入，并写出结果供下一个 warp 使用。若第二阶段把结果覆盖在输入原址，warp0 可能已覆写自己的输入而 warp1 尚未来得及读取它；屏障只保证前阶段写入完成，不保证下一阶段所有读取在任何写入之前。固定程序因此把 bank0 保持只读，所有第二阶段写入转到 bank1，然后再设第二代屏障。这个布局让两次交换与设备选择 warp 的先后无关，而不是靠当前 round-robin 顺序碰巧得到正确数值。
 
@@ -962,7 +962,7 @@ add     t4, t4, t5
 
 取 `card=0,round=1,block=64` 的 lane7 为例，输入公式是 `card*10000+round*317+warp*97+lane*3`。warp0/lane7 为 `317+21=338`，warp1/lane7 为 `317+97+21=435`；两者第一轮和都是 773，因此第二代屏障后两 warp 的 lane7 都应输出 773。块大小为 32 时前一 warp 和下一 warp 都是自己，预期则为 `2*input[lane]`。固定测试每轮每 lane 逐项比较，不以“有一个值非零”代替跨 warp 交换证据。
 
-### 第二份程序核对编号与两代可见性
+### 编号与两代可见性
 
 `tests/gpu/barrier_probe.S` 不与第一程序重复数值公式。每个 lane 首先从位于全部线程槽末尾的 spare 字读取初值到私有 `s0`，随后才发生本程序的任何 STS；第一代 BAR 之前，线程把 `bias + warp*256 + lane` 写入自己的共享槽。第一代 BAR 后，每个线程读出并加一、覆写自己的槽，仅 thread0 另外把 spare 改成 1；第二代 BAR 后，各线程读取前一 warp 同 lane 的槽，把结果加上先前的 `s0`，再写到 BAR2。spare 在每条 dispatch 创建时应为零，所以结果仍符合下方公式；连续运行第二轮而不 reset，能检出错误的跨 dispatch spare 残留。
 
@@ -1001,7 +1001,7 @@ add     t5, t5, s0
 
 这些具体值用于手工核对公式与错误日志，设备仍执行上传的 RV32 指令。第一行只有一个 warp，前一 warp 仍是自身；第二、三行验证两个 warp 的回绕方向。最后一行叠加六卡中的最高 ordinal、第二轮输入和三 warp 几何，因此能揭露遗漏卡号或轮次的错误。固定门禁逐项比较全部输出元素，表中四格用于定位。
 
-## 固定验证如何穿过 DMA、ring 与 IRQ
+## DMA环与IRQ验证
 
 `tests/units/u06.c` 对枚举到的 1 或 6 张卡分别建立 `TuRing`，上传两份 RV32 blob，并在每卡上以四种 block 大小、两轮输入运行两个正向程序。输入、参数和结果 sentinel 经单页 H2D DMA 进入 BAR2；DISPATCH 完成后等待 fence，再以 D2H DMA 取回最多 128 个结果。正向运行前记录本卡 `tu_irq_count`，完成后要求计数增加，以验证 KERNEL_DONE 经设备、PLIC 和本地 ISR 到达。等待方式为有界轮询，Task 阻塞/唤醒由后续异步运行时章节实现。
 
@@ -1023,7 +1023,7 @@ for (u32 block = 32U; block <= 128U; block += 32U) {
 
 这段展示当前固定测试的关键循环顺序：同一 block 先连跑两轮共享交换，再连跑两轮 spare 零态 probe。后两轮之间没有其它 DISPATCH 或 reset，若 shared 错误跨 dispatch 保留，第二轮会读到上一轮写入的 spare=1。每卡四种几何各运行四次正向 DISPATCH；外层 `card` 由实际 PCI 枚举数确定，不能把容量 `TU_CARD_COUNT=6` 当作始终插了六张卡。`tu_u06_shared` 和 `tu_u06_probe` 都逐线程比较数值，故障编码则只在 card0 执行，不能称六卡的每个错误场景都逐卡覆盖。
 
-## 让错误进入设备后仍不误发布 fence
+## 设备错误与fence
 
 正向完成后，固定测试通过 H2D 上传若干真实坏指令字，使用合法的几何和参数提交 DISPATCH。它先记录当前 `COMPLETED_SEQ`，再要求 `tu_ring_wait` 返回失败、`GPGPU_ERR_KERNEL_FAULT` 置位、`FAULT_SEQ` 等于本次命令 seqno，且旧的完成水位原样保持。每一条坏命令后都执行 `tu_ring_init`，让 sticky fault 经 reset 后才开始下一条；不允许沿用已有错误状态制造虚假的负例通过。部分坏程序可能在 fault 前写过数据；测试要求的是不发布成功 fence，而不是已写 BAR2 自动回滚。
 

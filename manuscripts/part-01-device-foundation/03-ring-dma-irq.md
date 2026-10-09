@@ -2,7 +2,7 @@
 
 > 本页 `tu-source mode=replace` 保留 U03 命令环、DMA 和 IRQ 的历史完整文件片段，按 `part` 重放本章状态；现行参考实现以 `examples/tutorial/reference/` 为准。
 
-## 目标与前驱：从“地址可读写”走向“设备主动工作”
+## 设备执行路径
 
 U02 已把 PCI BAR 映射为监督态 CPU 可访问窗口，并给每卡 BAR2 建了 4 GiB backing；U03 在此基础上加入设备主动读取 guest RAM 的提交/完成协议。累计程序新增内核 ring/IRQ 模块和 QEMU endpoint 的命令执行分支。内核写入 64 字节 DMA 描述符，设备经 PCI bus master 在一页 guest RAM 与本卡 BAR2 之间搬数据；成功后公布 64 位 fence，并以 INTx 通知 RVOS S 态处理程序。
 
@@ -18,7 +18,7 @@ U02 已把 PCI BAR 映射为监督态 CPU 可访问窗口，并给每卡 BAR2 �
 
 本单元在 development 源中实现 ring、IRQ 与设备命令执行逻辑。`PROFILE=reference` 是阶段对照实现，与 development 使用同一固定测试、共享 ABI 和独立机器副本。U03 的累计固件与 QEMU 设备二进制由所选 profile 构建；`DEVICES=1` 与 `DEVICES=6` 检查同一实现的两种拓扑。
 
-## 从 U02 的文件树继续写：先补 Sv39 的 ECAM 窗口
+## Sv39 下的 ECAM 窗口
 
 本页每个 `tu-source` 块都给出本章目标文件的真实源码，路径相对 `examples/tutorial/development/`。本章目标为 `kernel/mmio.c` 一段、`kernel/ring.c` 四段、`kernel/irq.c` 三段、`kernel/tu_irq_entry.S` 两段、`device/tu_device.c` 十一段；同一路径的多个 part 按编号连成一份完整文件，再覆盖开发版同名文件；旁边未标记的测试节选不能混入源码。U02 的 `kernel/mmio.c` 只映射 BAR0、BAR2 前 16 MiB 与 BAR4，因而进入 Sv39 后不能直接再次访问 ECAM。U03 初始化 ring 要读写 PCI Command 的 BME 位，必须先把当前板的 1 MiB ECAM 窗口作监督态 identity 映射。
 
@@ -67,7 +67,7 @@ int tu_mmio_map(const TuPciDevice *devices, u32 count)
 
 新增的 ECAM PTE 给监督态 CPU 提供配置空间的专用地址翻译。PCI 配置访问仍由 `tu_pci_discover` 和下面的 `tu_config_command` 根据 BDF 算地址，而 BAR2 4 GiB 容量与首 16 MiB CPU 映射范围保持分离。PLIC 使用另一片中断控制器窗口，由后续 `irq.c` 单独映射；ECAM 与 PLIC 必须分别完成映射检查。
 
-## 写完整的内核环模块
+## 内核命令环源码
 
 把以下四块按 `part=1/4` 到 `4/4` 顺序拼接，完整替换 `development/kernel/ring.c`。第一块统一把 BAR0 寄存器读写定位到本卡，64 位 fence 采用“高、低、高”的稳定读取；reset 读回 generation 增量并执行 acquire 后，才允许释放或复用 DMA 页。此文件只支持 U03 的单页物理 DMA，不提前放入 U04 的 DISPATCH 分支。
 
@@ -250,7 +250,7 @@ int tu_ring_wait(TuRing *ring, u64 seqno)
 
 64 字节描述符先写入本卡 VRAM 槽，release 保证槽先于 TAIL 发布，随后 MMIO 屏障保证 TAIL/CTRL 先于 doorbell；这不是 CPU 自己复制数据。`tu_ring_wait` 先读同代 generation、sticky error 与 fault，再接受 `completed>=target`，成功前 acquire 才能消费 D2H 写回页。当前 wait 有界轮询，没有把 Task 挂起，超时也不能自动推出 DMA 页已可释放。下面设备 reset 的确认步骤才给失败收尾提供可回收边界。
 
-## 把电平中断接入 S 态而不代替 fence
+## S态IRQ与fence
 
 把下面三块拼为完整的 `development/kernel/irq.c`。PLIC 把外设 IRQ 送给指定 Hart 权限上下文，INTx 则是设备保持的电平，设备 ACK 后才会撤。当前板把 priority window 起点配置为 `PLIC_PRIORITY_BASE=0x04`，因此 priority 地址是 `PLIC_BASE+PLIC_PRIORITY_BASE+irq*4`。本章中断处理范围为监督态外部中断，用户 Task 等待由后续调度章节接入。
 
@@ -472,7 +472,7 @@ tu_irq_entry:
 
 恢复顺序与保存槽逐项对应，不需要依靠 C 函数主动保护 caller-saved 寄存器。设备 ACK/PLIC complete 已在返回前完成，`sret` 才重新进入原内核指令流。这里没有把 `sepc` 或 `sstatus` 另存到软件栈，也没有定义嵌套中断所需的第二层栈帧。U03 的 IRQ 固定测试只证明当前外部中断和共享线 fan-out，不外推到定时器或用户陷入。
 
-## 在 U02 设备文件上增加 ring、PCI DMA 与 INTx
+## 设备命令环与中断扩展
 
 下面十一个 part 按编号拼成完整的 `development/device/tu_device.c`，覆盖 U02 留下的同名文件。本章文件保留 PCI 身份与三 BAR，同时加入每卡 ring 状态、单页 PCI DMA、命令 BH、控制寄存器、门铃及退出清理。每个片段只是一段连续源码，不能单独当成设备文件；最后一个 part 的类型注册也是 QEMU 找到该设备的必要条件。U03 还没有 RV32 指令解释器，不能把后续 reference 的执行逻辑提前混入此文件。
 
@@ -978,7 +978,7 @@ type_init(tu_device_register)
 
 设备退出时取消并删除本卡 BH，撤去可能尚置位的 INTx；这条路径负责 PCI 对象销毁，命令 reset 负责运行中重新建环。PCI class 增设 exit hook，保留 vendor/device/class 和三个 BAR 布局。当前验证覆盖固定一/六卡拓扑与受检 DMA 错误；[U04](04-rv32-simt.md) 会在同一命令环上加入 RV32 DISPATCH。
 
-## 三种地址必须先写在纸上
+## 三类地址的边界
 
 `dma_alloc_pages(0,&page)` 返回 `DmaBuffer`：`cpu_addr` 供 RV64 内核读写，`phys_addr` 交给 QEMU PCI DMA API；`bar[2].addr+offset` 是 CPU 访问本卡 BAR2 的地址，而 DMA descriptor 只存相对 BAR2 的 offset。三者虽然都是数值，解释它们的主体和访问权限完全不同。S02 的 Sv39 BAR 映射没有自动把 CPU 指针变成设备物理地址，也没有创建 GPU 虚拟地址。
 
@@ -1011,7 +1011,7 @@ command.flags = from_vram ? GPGPU_CMD_FLAG_DMA_FROM_VRAM : 0;
 
 零初始化让未用字段明确为零，设备有理由拒绝非零的其它模式。`seqno` 不在这里手填，`tu_ring_submit` 依据当前 reset generation 给每个请求严格递增的编号。数据长度还受单页约束：不超过 4096 字节，且 `bytes <= 4096-(phys_addr & 4095)`，不能跨页。设备再次独立检查 RAM 上下界、BAR2 越界、与命令环重叠以及 Bus Master Enable，不能只信内核曾校验过。
 
-## 环状态：HEAD 不等于成功 fence
+## HEAD与成功fence
 
 本实例在 BAR2 offset `0x10000` 放四个 64 字节槽，占区间 `[0x10000,0x10100)`。内核持有 `TuRing.tail`，设备 BAR0 持有 `RING_HEAD` 和 `RING_TAIL`；占用量以 32 位无符号差值计算。槽地址是 `ring_base + (tail & (entries-1))*64`，所以 entries 必须是二的幂。固定测试连续提交六个单字节命令，在四槽下标边界外再次使用槽 0/1，不能靠前四次碰巧正确就通过。
 
@@ -1042,7 +1042,7 @@ if (!(tu_config_command(card) & PCI_CMD_BUS_MASTER))
 
 这是 `reference/kernel/ring.c:tu_ring_init` 的关键顺序，完整函数还写 base 高低位、IRQ enable、MMIO 屏障并读回 size。设备端 `tu_ring_configured` 检查 size 在共享范围且为二的幂、base 64 字节对齐、槽数组不越过 4 GiB BAR2。直接 MMIO 负例让一个未消费槽存在时修改 base/size，设备必须置 ring fault 而不是把既有槽重新解释。配置有效与可执行命令是两层条件，不能以读回 size 正确代替 DMA 结果。
 
-## 发布的三个写入与设备的真实复制
+## 命令发布与设备复制
 
 内核提交前检查参数、环占用、同代际和 sticky error，填 `command.seqno` 后先写 BAR2 槽，再写 BAR0 TAIL，最后写 BAR4 doorbell。`mmio_release()` 约束描述符先于 TAIL 被观察，`mmio_mb()` 约束 TAIL/CTRL 写先于 doorbell。doorbell 值 1 是通知，不是本次复制长度；设备收到空环 doorbell 可以不退休命令，也不得凭空发布 fence。
 
@@ -1073,7 +1073,7 @@ return result == MEMTX_OK;
 
 这段是 `reference/device/tu_device.c:tu_dma_command` 的 H2D 主干。`guest` 已经检查落在当前开发版内核可接受 RAM 窗口，bytes 限在一页内，offset 不越过 BAR2 且不踩环区域。设备还直接读 PCI Command 的 BME，关闭该位的原始负例必须失败。当前固定矩阵未给所有 QEMU host `MemTxResult` 异常做故障注入，所以正常 PASS 不能扩大成所有总线失败方式均已验证。
 
-## 等待、IRQ 与共享线路各给一份独立证据
+## 等待与共享中断证据
 
 成功 DMA 的当前设备源码先置 DMA 完成原因，随后更新 `last_seq/completed_seq`，最后调用 `tu_update_intx` 更新对外中断电平；不能把外部 INTx 电平说成早于成功 fence。`tu_ring_wait` 轮询 generation、error、fault 和高低 32 位完成 seq，只有同代无错且 `completed>=target` 才 `mmio_acquire()` 返回 0。这个 acquire 使随后 CPU 读取 D2H 页遵守完成先于消费的顺序；等待方式仍是早期有界轮询，不是用户任务睡眠/唤醒。
 
@@ -1107,7 +1107,7 @@ mmio_write32(claim, irq);
 
 这段来自 `tu_irq_trap` 的关键顺序，完整代码会遍历所有与 claim 路由相同的卡。设备 ACK 到 PLIC complete 之间的屏障让电平先撤下，否则同一源可能再次触发。六卡测试先屏蔽 SIE 和两卡 IRQ enable，待两张卡的 DMA status 都 pending 后再使能，从而稳定要求第零/第四张卡的 hit 和共享处理计数增长。读 PLIC claim 本身会改变状态，所以失败诊断只读 priority、pending、enable、`sie/sip/sstatus`，不拿 claim 当无副作用探针。
 
-## 数据断言、错误矩阵与释放时机
+## 数据断言与释放
 
 固定内核测试对每张实际卡在同一 `0x20000` 偏移写不同模式：第 i 张卡第 j 字节为 `(u8)(17*i+j)`，H2D 后清空 CPU 页，再 D2H 回来检查全部 256 字节。六卡同偏移不同值能暴露意外共用 BAR2 backing；只看返回码或只比第一个字节不能证明复制完整。第零卡另做六次一字节命令跨越四槽下标，并要求 HEAD 至少达到 8，和前面的两次大复制对应。
 
@@ -1123,7 +1123,7 @@ mmio_write32(claim, irq);
 
 `tu_ring_reset` 取消待执行 bottom half，清 ring/error/IRQ、递增 generation，并去断言 INTx；内核读回增量并 acquire 后，旧 seq wait 失败。固定测试在一次提交后主动 reset，确认在途访问结束。统一出口逐张 reset 所有已初始化 ring，全部确认后才 `dma_free_pages`；任一 reset 失败就打印 cleanup FAIL 并保留页。这个取消合同依赖当前 QEMU BH/BQL 执行模型，后续独立 Worker 需另有 quiet/join 边界。
 
-## 从状态例子反推实现顺序
+## 状态与实施顺序
 
 假设四槽环 HEAD=0、TAIL=0，内核准备提交第一条 DMA。它先向 BAR2 offset `0x10000` 写完整 64 字节 descriptor，发布 TAIL=1，再敲门；设备取槽后 HEAD=1。若总线复制成功，设备先置 DMA 完成原因，随后更新 `last_seq/completed_seq`，最后更新对外 INTx；若 BME 被关闭，设备仍可能已经把 HEAD 推到 1，但完成 seq 保持旧值、error/fault 指向失败请求。于是“环空了”与“任务成功”在这条负例里同时不能互相替代。
 
@@ -1167,7 +1167,7 @@ if ((u32)(target_seq >> 32) != ring->generation)
 
 这组转移对应 `reference/device/tu_device.c` 的接纳、执行与完成顺序。每次失败留下可定位的 error/fault seq，设备在非法 descriptor 后停止退休更高 seq。`tests/device/stage03.c` 直接写原始 MMIO，验证设备端也执行字段和状态检查。capabilities 为 0，版本标识当前开发阶段。
 
-## 清理不是测试末尾的形式动作
+## 资源清理时机
 
 内核测试申请一页后，在统一 `done` 记录 `ring_count`，它只覆盖本轮已经设置 card 指针的环。失败可能发生在第一张卡的 ring 初始化、六卡中途 DMA、原始负例或 IRQ 检查，因而不能只 reset 最近提交的一张。每个 reset 必须确认 `RESET_GENERATION` 增一并执行 acquire；只有所有相关卡都确认后，才能释放 staging 页。如果任何一张卡确认失败，返回失败同时保留页，比让设备写回已交还分配器的物理页安全。
 
@@ -1187,7 +1187,7 @@ if (page.cpu_addr)
 
 这段来自 `tests/kernel/stage03.c` 的统一退出路线，成功与失败都要经过它。`tu_ring_reset` 会取消 QEMU BH、清队列并去断言 INTx；当前 QEMU 的 BH/BQL 模型使 reset 确认可作为本阶段停止 DMA 的边界。不能把一次 `tu_ring_wait` 超时直接等同 reset，也不能把这段用在未建立的并发 worker 终止模型。设备固定测试也采用先逐环 reset、再释放它自己 staging 页的同一原则。
 
-## 复现一个程序的两种拓扑
+## 单双卡拓扑复现
 
 在阅读运行结果前，可以用“谁能够改变哪一个状态”反查自己的实现。CPU 只能在 descriptor 尚未交给设备前改槽；设备负责 HEAD、fault、完成 fence 和 IRQ status；ISR 只 ACK IRQ 并计数，不替设备补完成 fence。`tu_ring_wait` 是观察者，不应在循环里偷偷写 `COMPLETED_SEQ`。若这些职责交叉，单张卡的 H2D/D2H 也许仍能凑出正确字节，但 reset 和原始 MMIO 负例会把状态不一致暴露出来。
 
@@ -1202,7 +1202,7 @@ if (page.cpu_addr)
 
 开发版内核实施时，先让单卡 reset/init 读回稳定，再加入一条 256 字节 H2D；接着在同一页 D2H 回读并逐字节比对，最后开启 PLIC/INTx 及六卡共享线检查。这些步骤归入同一个 U03 累计程序的完成条件。若数据正确而 ISR hit 不增，检查 `IRQ_STATUS & IRQ_ENABLE`、priority window 和 SIE；若 IRQ hit 增而数据错，检查 DMA 方向、physical address、BAR2 offset 和完成前消费顺序。完成态与中断态分别观察，最终要求两者同时成立。
 
-### 为什么本阶段仍是内核单页 DMA
+### 单页DMA边界
 
 内核借 `dma_alloc_pages(0, ...)` 获得一页可提交给设备的物理 RAM，并由固定测试全程持有。U03 还没有 pin 用户页、为进程建立 GPUVA 或提供异步 stream，所以不能把 `page.phys_addr` 换成 U 态缓冲区指针。设备端即使拿到数字也不能按 CPU 虚拟地址翻译，只能通过 PCI DMA 读写受检的 guest physical RAM。单页约束使长度和页末边界可直接检查，也给 reset 后再释放的所有权证明一个明确对象。
 

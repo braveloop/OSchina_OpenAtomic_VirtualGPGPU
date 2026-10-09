@@ -15,7 +15,7 @@ make -C examples/tutorial run UNIT=15 PROFILE=development DEVICES=6
 
 历史参考版快照 `b75475102d49f4d0` 的单卡与六卡运行记录分别为 `TU RUN PASS unit=15 profile=reference devices=1 markers=16` 和 `TU RUN PASS unit=15 profile=reference devices=6 markers=16`。当时串口记录 `TU U15 CHECK two-worker TLB range, context and permission`，随后为 `TU UNIT PASS unit=15`。旧格式文稿曾在隔离快照 `279995a4…` 从 U00 累计回放，并以 development U15 单卡、六卡运行，得到 `TU DOC REPLAY PASS mode=cumulative through=15 executed_units=15 runs=2`；该记录不表示当前完整文件版已重新运行，也不涵盖 U00–14 每个独立镜像。
 
-## 前驱状态与本章唯一新增的持久状态
+## TLB持久状态
 
 U14 的 `TuVmSpace` 存了 Context、页表根、VM generation、DMA 中转页与 `allocated/enabled/poisoned/unsafe` 状态。`enabled` 只表示当前设备配置是否放行新 VM 提交，更新页表之前会暂时清零，因此不能用它判断“这个空间是否已经发布过 ROOT/GENERATION”。本章增加 `configured`，只在首次 ROOT/GENERATION 写入、核对并成功启用之后置真；Context 销毁时整项清零。这样首次 MAP 仍走完整配置，后续 MAP/UNMAP 才能走同根同代的范围失效路径。
 
@@ -30,7 +30,7 @@ U14 的 `TuVmSpace` 存了 Context、页表根、VM generation、DMA 中转页�
 
 表中“只改受影响 L2”仍需遵守 U14 的真实 DMA 读改写和 Fence：更新同一 L2 页时不能清除其它预留的表项。首次 MAP 的根表写入仍必要，因为尚无已发布的页表根；后续 MAP/UNMAP 不重写 ROOT/GENERATION 才使稳态 TLB 测试有意义。若把每次 MAP 都伪装成“新根”，缓存总被全清，后续 `misses=2` 会退化成 `misses=10`。
 
-## 发布顺序不能跳过设备静止与读回
+## 静止读回与发布
 
 页表修改仍先通过 U14 的对象与范围预检，真实 BO 与 GPUVA 映射引用先获取，设备静止后才将目标 Context `CONTROL` 置零。KMD 用同一张 4 KiB guest DMA 中转页读、改、写显存 PTE，等待每个 DMA Fence 并取得 acquire 可见性，再确认 Context 设备代未变。首次发布 ROOT/GENERATION 并读回；已配置的空间则把变动 GPUVA 起点和页数写入范围寄存器，发布 `INVALIDATE=RANGE` 后检查 serial 恰增加一次、SELECT/ROOT/GENERATION/CONTROL 仍对应目标 Context，并确认 ERROR 仍为零。
 
@@ -38,7 +38,7 @@ U14 的 `TuVmSpace` 存了 Context、页表根、VM generation、DMA 中转页�
 
 范围失效的输入是 KMD 刚更新的完整映射区间，不接受用户直接传入 TLB slot、页表根或 serial。KMD 从当前 Task 的 opaque Context 验证 owner/设备代，再用可信的 Context 槽号选配置；若 Reset 让该 Context 过期，旧映射只能静止后清理，不能借旧 ROOT/GENERATION 再启用。一个未被真正提交或未等 Fence 的 PTE 写入不属于本章的成功发布。
 
-## 同根发布与 GPUVM 完整文件
+## 同根发布与GPUVM
 
 `examples/tutorial/development/kernel/gpu_vm.c` 共十二段，按顺序拼接后写入该路径。文件保留 U14 的 owner、BO、VA、DMA 和失败清理路径，同时增加 `configured` 与变动范围发布。读者可以沿空间状态、首次发布、范围失效和 MAP/UNMAP 调用点，核对同根同代更新的因果链。
 
@@ -752,7 +752,7 @@ int tu_gpu_vm_submit(TuTask *owner, u64 context_handle, u64 code_va,
 
 固定内核提交 helper 验证代码与参数 GPUVA、几何及当前 Task 的 Context 代际，再要求空间已分配、启用且非 poisoned/unsafe。它从可信 Context 对象取得设备槽，编码 VM flag 与地址并经 ring 提交；U 态请求不能直接写槽号或页表根。提交成功只返回 seqno，仍要等待设备 Fence、检查 fault 和读回结果才能证明执行。MAP 与 UNMAP 都在前段把各自变动的区间传给同一个发布函数，旧设备代的 UNMAP 则不会重新启用旧配置。
 
-## 两 CTA 程序怎样数出 10、0、2
+## 双CTA计数核验
 
 固定 RV32 程序用 `mhartid` 的高位取得 CTA index，低五位取得 lane。`linear=CTA×32+lane`，因此两 CTA 的 64 个输出槽互不重叠；U14 的单 CTA `vec_add` 使用另一套索引。每个 CTA 在 `block=32` 下运行一个 warp，U09 的两个 Worker 各启动一项。`WORKER0_JOBS=1`、`WORKER1_JOBS=1` 与 `CTA_COMPLETIONS=2` 联合核对两条执行路径和最终结果。
 
@@ -804,7 +804,7 @@ round1 与 round2 之间只用既有单页 PCI DMA 改写输入，不重置设�
 
 不同输入不是装饰性的 round 标签：同一页表地址在 round1 与 round2 之间保持不变，只有 DMA 写入的内容变化，故稳态 `misses=0` 仍必须输出新的数值。只换 A 时，VA 仍是 `0x30000`，但 BO handle 和实际显存 backing 都不同；若设备错误沿旧缓存翻译取数，`C=A+B` 的逐项断言应失败。第二个 Context 沿相同 VA 但不同 BO 的验证发生在主序列之后，不参与 cold→warm→A-only 的 10/0/2 比较。
 
-## 缓存权限与显存 PTE 不一致时怎样区分 walker
+## 缓存与页表权限分歧
 
 单纯让已缓存的 R-only A 遇到一次 `SW` 不能证明命中权限真的起作用：即便设备重新步进页表，仍会看见 R-only 并报错。本章采用受信固定内核的原始 PTE 注入，故意制造缓存条目与显存页表不同；它只用于验证模型边界，不是允许公开 MAP 绕过失效的 API。另一个 fresh fixture 先正常运行，让 W-only C 的条目进入 worker 缓存；固定内核在 `CONTROL=0` 后以真实 4 KiB DMA 读出 C 的 L2 页，仅给该叶项 OR 上 R 位，再 DMA 写回并读回逐字核对，证明物理页地址和其它 PTE 位未变。
 

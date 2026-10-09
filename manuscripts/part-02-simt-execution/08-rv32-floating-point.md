@@ -14,7 +14,7 @@ make -C examples/tutorial run UNIT=08 PROFILE=development DEVICES=1
 
 本章只接受显式 RNE 舍入的 `FADD.S`、`FSUB.S`、`FMUL.S`，以及 `FLW`、`FSW`、`FMV.W.X`、`FMV.X.W`。RNE 是“最接近，正好居中取偶数”的 IEEE 舍入方式；它不能被默认宿主 CPU 当前舍入状态代替。`f0` 是可写浮点寄存器，与整数 `x0` 恒零的规则不同。`FDIV`、FMA、FCSR、动态舍入模式和完整 RISC-V F 扩展都不在这个镜像的能力边界内。
 
-## 前驱条件与本章的可观察结果
+## 前驱与观察结果
 
 U08 的内核侧仍使用 [U03](../part-01-device-foundation/03-ring-dma-irq.md) 的 ring、PCI DMA 和 64 位成功 fence，也沿用 [U06](06-cta-shared-barrier.md) 的 `grid=1`、`block=32/64/128` 几何。本章不引入新的用户态 GPU UAPI，也不把 RV32 程序编译成 RV64 内核函数。新增 GPU `.S` 文件单独按 RV32IF+Zicsr/ILP32 编译成 ELF32，再只提取 `.text` 并作为只读 blob 链入 RV64 固定测试；U04–U07 的 RV32I+Zicsr 程序仍保持原来的 ISA 选项。一次成功的 U08 运行必须先通过全部前驱固定测试，随后才打印自己的 `TU UNIT PASS unit=08`。
 
@@ -542,7 +542,7 @@ PCI 类绑定 realize/exit、vendor/device ID 与 3D 显示类别，`type_init` 
 
 这个私有偏移使用已提供的 `TU_REG_FP_FLAGS=0xF001C`，位于现有 BAR0 的受检控制窗口。内核在本条 DISPATCH 的 fence 成功后读取它，DMA 命令既不产生 FP 异常也不清上一条统计。若非法指令触发 fault，计数可以反映之前实际执行的操作，但不代表命令成功退休。复位后应读回零，再提交已知正确的程序证明下一代没有沿用旧异常。
 
-### 为什么“输入位型”比十进制输入更适合此处
+### 输入位型与数值
 
 FP32 的一个字由符号位、八位指数和二十三位尾数组成；十进制书写往往先经宿主语言解析和舍入，容易把测试对象提前改掉。例如 `0x00000001` 是最小正 subnormal，不应为了构造输入而在 RV64 C 中写一个浮点字面量；`0x80000000` 是负零，按普通整数打印或浮点相等比较都不足以保留它与正零的差异。固定测试把这些值作为 `u32` 搬入 DMA staging 页，设备里的 `FLW` 才解释其 FP32 含义。结果同样按 `u32` 回传与比较，测试代码无需实现第二套浮点运算来“验证”第一套。
 
@@ -560,9 +560,9 @@ FP32 的一个字由符号位、八位指数和二十三位尾数组成；十进
 
 每个偏移都小于 `TU_MAPPED_VRAM_SIZE=16MiB`，单段不超过 `TU_DMA_PAGE_BYTES=4096`，因此既符合当前 CPU 映射，也符合 U03 的单页 DMA 约束。参数中的地址指向本卡 BAR2 偏移；若把卡0的绝对 CPU BAR2 base 放进卡1参数头，设备地址检查会拒绝。坏代码复用固定上传区但保持正向代码字节，故障和 reset 后原 probe 程序仍可检验恢复。这个布局负责固定程序隔离，BO/GPUVA 的用户可见所有权由后续单元定义。
 
-## 指令编码怎样进入当前解释器
+## 指令编码接入
 
-### 对现有解释器做受检 FP 增量
+### 解释器FP增量
 
 下面十一段按编号拼接成完整的 `examples/tutorial/development/device/tu_simt.c`，覆盖 U07 同名文件。每次 DISPATCH 的 `TuWarp` 保存原始 FP32 寄存器位，原有整数 pending LW、分歧、CTA shared 与两代屏障仍在同一解释器中。这里只加入列明的 FP 指令和跨域 GPR RAW/WAW 关系，不预装其它 RISC-V F 指令。reference 的既有单/六卡结果不能替代本页 development 源码的独立验证。
 
@@ -1233,7 +1233,9 @@ ebreak
 
 两条 `FLW` 将数组中的 32 位原值放入 `f1/f2`，之后三条算术各产生独立结果，三个 `FSW` 分别写入独立输出数组。RNE 明写在 `.S` 中，设备须按实际编码字段选择舍入方式。最后的 `EBREAK` 在本软件 GPU 模型中使当前 lane 退出。全部活动 lane 正常退休且无故障后，ring 发布成功 fence 和 KERNEL_DONE。
 
-### 为什么不能直接用宿主 C `float`
+### 宿主浮点运算的限制
+
+下面对照 RV32 浮点语义说明为什么不能直接用宿主 C `float` 代替：舍入、异常标志和特殊值处理都必须由指令实现明确约束。
 
 先新增一个窄接口，让每条算术以两个原始 32 位输入和 `funct7` 进入 QEMU SoftFloat，并返回原始结果及本项目的五位标志。它不接收 C `float`，也不在全局进程里更改宿主舍入模式。当前只允许 FADD/FSUB/FMUL 的三个 funct7，译码器负责先拒绝不支持的 rm 和其它字段。
 
@@ -1329,7 +1331,7 @@ SoftFloat 状态里的 exception bit 编码和本项目的五个 MMIO 位不一�
 
 这张时序表把 DMA seq 与 DISPATCH seq 分开，防止“已经复制完输入”被读成“GPU 计算已经结束”。`FP_FLAGS` 在 fence 成功后读取，外层用 `mmio_acquire()` 保证可见性；随后才执行 D2H 复制结果。D2H 会再推进 DMA 命令自己的成功水位，但不能清掉刚才的 FP 统计。发生 fault 时只记录 fault_seq 和错误原因，不能用最后一次正常 FP 输出代替本次失败命令的完成证据。
 
-## 普通算术：各卡各 lane 的输入如何变化
+## 各卡各lane算术
 
 `tests/units/u08.c` 的普通轮逐卡使用 `card`、`round` 和 `lane` 选取四个二进制精确的 A 值，B 固定为 `2.25`。每个 block=32/64/128 做两轮，输出数组先写 `0xdeadbeef`，再通过 H2D 送入 BAR2；这个 sentinel 防止未写位置碰巧保留上轮正确结果。设备执行后，内核先等待 fence 并读 `FP_FLAGS` 与 U07 整数 Load 计数，再 D2H 回收三组结果。普通输入均不会产生舍入异常，所以标志必须为零。
 
@@ -1366,7 +1368,7 @@ if (add[lane] != tu_u08_normal[row][1] ||
 
 节选把一个 lane 的输入选择和末端断言放在一起，完整 `tu_u08_arithmetic` 会逐项检查每次传输和 fence 的返回值。`row` 同时改变三种运算的期望，而 B 不变，因此表中每行都能独立复算。输出不是 CPU 直接写出的预期：CPU 只灌 sentinel 和检查回传，实际三份结果必须由 RV32 FP 指令生成。若 D2H 或 wait 失败，函数返回非零，不应继续把尚未完成的数据当成结果比较。
 
-## 特殊位型：原样搬运和浮点运算是两条路径
+## 位型搬运与FP运算
 
 普通分数不能检验 NaN 传播、subnormal 舍入、符号零或异常映射，所以第二个真实 GPU 程序 `fp_probe.S` 在同一 dispatch 内同时做原样搬运与选定算术。参数头有六条整数 `LW`，分别指向 A、B、算术结果、原样 FP 存储、原样整数存储以及运算选择位。程序先 `FLW` 两个 FP 源，再由 `LW t4` 与 `FMV.W.X f0,t4` 构造整数待完成 Load 的 RAW；`FSW f1` 独立观察 FLW 读出的原始位。随后 `LW t5` 与 `FMV.X.W t5,f0` 构造 WAW，经同位置 CTA BAR 排空在途响应后才把 t5 写到输出，再根据选择位做一次 FADD 或 FMUL。
 
@@ -1411,13 +1413,13 @@ ebreak
 
 `fp_probe.S` 除最终算术结果外还回传 `raw` 和 `integer` 两组 A 位，故 D2H 后每 lane 有三个独立观察点。`raw` 来自 `FLW f1` 后的 `FSW f1`，`integer` 则经过整数 LW、`FMV.W.X f0` 和 `FMV.X.W`，两条原样路径来源不同。假设 A 是 sNaN、B 是普通 1.0，`raw` 和 `integer` 仍应为 `0x7f800001`，`result` 则为 `0x7fc00000`，flags 为 NV。若三个输出全变成 canonical NaN，说明原样路径被算术化；若只有 `integer` 变成 B，说明整数 t5 的 WAW 控制失效。若结果和值都正确而 flags=0，则 SoftFloat 异常传播到 BAR0 的路径有问题。
 
-### IEEE 标志为何要按原始位断言
+### IEEE原始位断言
 
 `0x00800000 * 0x3f000000` 正好得到 `0x00400000`，尽管结果是 subnormal，仍是精确运算，故不设 UF。最小 subnormal 乘二分之一则无法保留非零 bit，舍入为正零并置 UF|NX；只测结果零而不测标志会漏掉这个差别。最大有限值乘二得到无穷，不能把 OF 单独置起却忘了 NX。负零乘正二仍应输出负零位型，若通过十进制 `==0.0` 检查就失去符号信息。
 
 QEMU SoftFloat 的内部标志位编码不是这里 BAR0 `NX/UF/OF/DZ/NV` 的公开位序，因此不能直接把内部 status 整数写进 MMIO 寄存器。对每个参与算术的 lane，应先获取本次操作的 SoftFloat flags、按对应关系映射，再 OR 到 dispatch 统计；原样 FMV/FLW/FSW 不触发算术异常。当前没有除法，故 DZ 位在全部正向案例中都必须为零，而不是虚构一个已通过的除零演示。更多指令和舍入模式要有独立实现与测试后才能扩展能力声明。
 
-## 错误命令与完成水位分开观察
+## 错误与完成水位
 
 `tests/units/u08.c` 只在 card0 运行坏代码，六卡矩阵中的其它卡仍跑完整普通数值与 IRQ。六项故障分别覆盖未对齐 FLW、未对齐 FSW、已定义但不支持的 rm=001、保留 rm=101、不支持的 FDIV 和 `FMV.W.X` 的非零 rs2。坏指令字经 `tu_dispatch_upload` 的真实 DMA 路径写入单独的 BAR2 代码区，再以合法 `grid=1,block=32,shared=0` 提交。因此若命令失败，应归因于 GPU 指令译码或地址，不应是内核提前拒绝了几何。
 
@@ -1450,7 +1452,7 @@ tu_ring_init(ring, ring->card, TU_RING_OFFSET, TU_RING_ENTRIES);
 
 这是固定负例的关键状态序列，完整函数逐项核对返回值并标注 `item`。旧完成水位在坏 DISPATCH 提交前读出，不能在 fault 后拿新的 seq 当基线。`tu_unit_expect_fault` 同时检查设备错误位、faultseq 和完成水位，任何一项不符都返回失败。reset 后读零标志并重跑正常程序，才能把“本次没有误完成”与“下一代还能工作”分开验证。
 
-## 从 development 模块推进到可执行程序
+## development执行路径
 
 `development/device/tu_simt.c` 的未实现部分必须在已完成 U01–U07 前驱后，扩展每 lane FP 原始寄存器与受检译码，而不能从生产设备目录直接链接现成实现。先确认整数 LW 与 GPR scoreboard 的读取/写入集合：`FLW` 读整数 rs1，`FSW` 读整数 rs1、FP rs2；三种算术不读写 GPR；`FMV.W.X` 读 GPR rs1；`FMV.X.W` 写 GPR rd，但 rd=x0 不构成 WAW。每个参与 lane 在自己的 FLW/FSW 访问前检查对齐与范围；实现按 lane 依次读写，较后 lane 失败时较前 lane 的 store 可能已可见。本章不提供整组回滚，故 fault 只保证不发布成功 fence，不能说明输出未变；最后还须接通标志、reset 清理与非法编码拒绝。
 
@@ -1465,7 +1467,7 @@ tu_ring_init(ring, ring->card, TU_RING_OFFSET, TU_RING_ENTRIES);
 
 表中各项由固定程序或坏代码约束，验收范围是列出的 RV32F opcode、位型和 flags。`f0` 与 `x0` 的差异、同步 `FLW` 与延迟整数 `LW` 的差异，都由 probe 程序及完成计数联合检查。模型按软件 Warp 执行并记录确定性结果；编码、舍入及异常位的参照是 [RISC-V F 扩展官方规范](https://docs.riscv.org/reference/isa/unpriv/f-st-ext.html)。后续数值算子会在这个已验收子集上建立各自的形状和容差。
 
-## 复现命令、断言与未验证状态
+## 复现与未验证状态
 
 ```bash
 make -C examples/tutorial run UNIT=08 PROFILE=development DEVICES=1

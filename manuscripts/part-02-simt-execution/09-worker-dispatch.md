@@ -4,7 +4,7 @@ U08 的单 CTA 执行器已能处理分歧、共享内存、延迟依赖与 FP32
 
 实现路径从 Ring 的描述符发布、Worker 的 CTA 领取，走到设备完成回调的命令级退休；`tests/units/u09.c` 与 `worker_dispatch.S`、`worker_cancel.S`、`worker_fault.S` 分别观察数据隔离、取消和故障。当前 `reference/` 中的 `TU_STAGE` 分支继续服务前驱累计测试，读者在同名 `development/` 模块实现时要保留这些阶段选择与错误返回。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 设备 Worker、SIMT 和 Ring 的职责分开：Ring 先发布描述符，Worker 领取 CTA，设备完成回调才决定命令级错误与中断。下面链接指向仓库内当前完整参考文件，页面仅展开决定性函数。
 
@@ -18,11 +18,13 @@ U08 的单 CTA 执行器已能处理分歧、共享内存、延迟依赖与 FP32
 
 U09 所需的 `development` 文件有同名路径；这些下载文件是核对实现的参考，不是已经写入 `development` 的结果。下列代码块按函数定位，引用的页表、双引擎等较高 `TU_STAGE` 分支只在对应后续级别启用，不能倒称 U09 已具备它们。
 
-## 从上传到接受一条多 CTA 命令
+## 多CTA命令接纳
 
 CPU 先把代码与参数置于设备可见显存，再提交一条带 grid/block 几何的描述符。提交成功只说明设备接纳；命令级结果仍须经完成序号确认。
 
-### `tu_dispatch_upload` · `kernel/dispatch.c`
+### 派发上传
+
+`kernel/dispatch.c` 的 `tu_dispatch_upload` 校验代码长度和显存范围，再通过受信 DMA 分段上传；任何分段失败都不能继续提交引用该代码的命令。
 
 ```c
 int tu_dispatch_upload(TuRing *ring, u64 offset, const u8 *code, u32 bytes)
@@ -51,7 +53,9 @@ int tu_dispatch_upload(TuRing *ring, u64 offset, const u8 *code, u32 bytes)
 
 上传入口约束代码字节数和显存范围，再借受信 DMA 路径分段传输。它不执行 RV32 指令，也不生成 Kernel 成功序号。若任一分段失败，调用方不能继续提交引用残缺代码的命令。
 
-### `tu_dispatch_launch_geometry` · `kernel/dispatch.c`
+### 派发启动几何参数
+
+`kernel/dispatch.c` 的 `tu_dispatch_launch_geometry` 把 grid、block 和 shared 大小写进同一派发描述符，并在提交前拒绝无效的执行几何。
 
 ```c
 int tu_dispatch_launch_geometry(TuRing *ring, u64 code_offset,
@@ -88,7 +92,9 @@ int tu_dispatch_launch_geometry(TuRing *ring, u64 code_offset,
 
 几何入口把 grid、block 与 shared 大小编码到同一 `DISPATCH` 描述符。它先拒绝零维、越界或不支持的组合，再交给 Ring 做版本和序号检查。每个 CTA 的实际执行仍由 Worker 分配，CPU 不在这里循环伪造多次 launch。
 
-### `tu_ring_wait` · `kernel/ring.c`
+### 命令环等待
+
+`kernel/ring.c` 的 `tu_ring_wait` 以完成序号和设备错误判定目标命令的终态；head 与 tail 相等本身不足以证明执行成功。
 
 ```c
 int tu_ring_wait(TuRing *ring, u64 seqno)
@@ -116,11 +122,13 @@ int tu_ring_wait(TuRing *ring, u64 seqno)
 
 等待入口以设备完成序号和错误状态判终态，不能只看物理 head 与 tail 已相等。Reset 换代或故障使旧目标无法成功完成，必须让调用方看到失败。该函数不替代 Worker 的 CTA 数值和取消检查。
 
-## Worker 领取、执行和汇总 CTA
+## Worker执行与汇总
 
 每个 Worker 按固定跨距取 CTA，取号和汇总都在池锁下，真正的 SIMT 指令运行离开锁进行。这样一张卡的两个线程不会重复领取同一 CTA，也不会因长内核阻塞状态读口。
 
-### `tu_worker_init` · `device/tu_worker.c`
+### 工作线程初始化
+
+`device/tu_worker.c` 的 `tu_worker_init` 为两条 Worker 建立池状态、条件变量和完成回调；线程此时已可等待任务，但尚未领取 CTA。
 
 ```c
 void tu_worker_init(TuWorkerPool *pool, uint8_t *vram, uint64_t vram_size,
@@ -162,7 +170,9 @@ void tu_worker_init(TuWorkerPool *pool, uint8_t *vram, uint64_t vram_size,
 
 初始化为两条线程建立独立的池状态、唤醒条件与完成 BH。VRAM、内存对象与 Cycle capture 指针在池寿命内保持有效，各自在对应阶段才启用。第 26 级还在创建每条 Worker 线程前初始化其 Fast 映射缓存，Reset 路径会清理这份状态。线程启动不等于已经接收某条 GPU 命令。
 
-### `tu_worker_thread` · `device/tu_worker.c`
+### 工作线程主循环
+
+`device/tu_worker.c` 的 `tu_worker_thread` 在池锁下领取互不重复的 CTA，再复制描述符并进入实际执行，锁内计数用于判断何时能收口结果。
 
 同一函数的领取与运行状态准备如下。两段保持当前源码中的原始顺序。
 
@@ -342,7 +352,9 @@ Worker 离开池锁后运行 Host Fast 或 SIMT；低于第 25 级只走 SIMT �
 
 执行返回后重新持锁，只有本代未撤销、未故障的 CTA 才并入统计与完成数。真实 fault 会阻止继续分配 CTA，并改变工作代际让并行线程停止；Reset 只统计实际观察到的取消。最后一个活动 Worker 停写后才安排完成 BH，单 CTA 的成功不提前发布命令 fence。
 
-### `tu_worker_submit` · `device/tu_worker.c`
+### 工作线程提交
+
+`device/tu_worker.c` 的 `tu_worker_submit` 只在旧命令不活动时保存新描述符，并重置本次统计与代际状态，最后唤醒 Worker 领取 CTA。
 
 ```c
 bool tu_worker_submit(TuWorkerPool *pool, const GPGPUCommand *command
@@ -415,7 +427,9 @@ bool tu_worker_submit(TuWorkerPool *pool, const GPGPUCommand *command
 
 提交时要求池未活动且命令几何可承载，再清本次统计并保存完整描述符。两个 Worker 的 next-CTA 起点不同，接受后同时被唤醒。若已有活动命令或处于撤代过程，返回失败而不覆盖原工作的引用。
 
-### `tu_worker_take_result` · `device/tu_worker.c`
+### 工作线程提取结果
+
+`device/tu_worker.c` 的 `tu_worker_take_result` 要等所有 Worker 停止运行后才交出故障与统计；提前清池会让迟到的 CTA 写入已复用状态。
 
 ```c
 bool tu_worker_take_result(TuWorkerPool *pool, bool *faulted,
@@ -450,7 +464,9 @@ bool tu_worker_take_result(TuWorkerPool *pool, bool *faulted,
 
 设备从物理 Ring 消费描述符并安排 Worker；完成回调把 Worker 的整条命令结论折回设备序号与 IRQ。Reset 是一次跨线程的所有权切换，而非仅清几个寄存器。
 
-### `tu_dispatch_complete` · `device/tu_device.c`
+### 派发完成
+
+`device/tu_device.c` 的 `tu_dispatch_complete` 从 Worker 池取得静止结果，再按原命令序号发布成功或故障，防止旧代回调污染新命令。
 
 同一函数，第 1/2 段。
 
@@ -538,7 +554,9 @@ static void tu_dispatch_complete(void *opaque)
 
 若执行 fault，错误和 fault 序号锁存而成功完成前缀不越过故障。成功路径才发布命令级完成与中断，之后 Ring 才能继续受理工作。统计信息随同实际完成结果返回，不从寄存器读口拼出。
 
-### `tu_reset` · `device/tu_device.c`
+### 复位
+
+`device/tu_device.c` 的 `tu_reset` 先阻止新命令接纳并撤销回调，再通知 Worker 放弃旧代工作；显存访问未静止前不能公布新代际。
 
 同一函数，第 1/2 段。
 
@@ -622,7 +640,9 @@ Reset 首先停止新接纳并取消排队设备回调，随后要求 Worker 放
 
 Worker 确认静止后再清 Ring、错误和记录，并取消可能迟到的完成 BH。最后写出新 Reset generation ACK，旧票据因此只能报告 stale 而不能伪作新代完成。这里的 ACK 是设备实际新代状态，不是内核单方面递增计数。
 
-### `tu_worker_reset` · `device/tu_worker.c`
+### 工作线程复位
+
+`device/tu_worker.c` 的 `tu_worker_reset` 在锁下发出撤代请求并等待活动 CTA 停止写显存，静止确认之后才重新允许接收任务。
 
 ```c
 void tu_worker_reset(TuWorkerPool *pool)
@@ -672,7 +692,9 @@ void tu_worker_reset(TuWorkerPool *pool)
 
 池在锁下发出撤代请求并唤醒所有线程，等待活动 CTA 不再写 VRAM。取消统计仅在真实执行路径观察到代际变化时增加，不靠测试延时制造。静止确认后，池才可接收新命令。
 
-### `tu_worker_shutdown` · `device/tu_worker.c`
+### 工作线程关闭
+
+`device/tu_worker.c` 的 `tu_worker_shutdown` 停止任务领取、唤醒并 join 宿主线程，然后才销毁锁和条件变量，避免线程访问已释放的池。
 
 > **示意片段**：说明 Worker 停机按 quiet、线程退出、条件变量销毁的顺序收尾。
 
@@ -698,7 +720,9 @@ void tu_worker_shutdown(TuWorkerPool *pool)
 
 每卡独立的 WorkerPool 由 QOM 设备对象持有；六卡检查必须见到六份实际设备状态。计数和错误寄存器是执行证据的辅助，不能替代 RV32 结果与 fence。
 
-### `tu_device_realize` · `device/tu_device.c`
+### 设备实例化
+
+`device/tu_device.c` 的 `tu_device_realize` 为每张卡注册 BAR、显存和完成回调，并创建独立 Worker 池；初始化失败通过 `errp` 拒绝设备实例。
 
 > **示意片段**：说明设备实例化时初始化 Worker 池并绑定卡身份。
 
@@ -757,7 +781,9 @@ static void tu_device_realize(PCIDevice *pdev, Error **errp)
 
 设备 realize 注册 BAR、VRAM、完成 BH 与 Worker 池，错误时经 `errp` 拒绝半初始化设备。每张卡有独立显存、线程与 CTA 队列。U09 的设备级别启用本章 Worker 池；后续双引擎和 stripe 辅助分支分别由更高 `TU_STAGE` 接入。
 
-### `tu_device_exit` · `device/tu_device.c`
+### 设备退出
+
+`device/tu_device.c` 的 `tu_device_exit` 先等待 Worker 离开显存访问区，再撤销完成回调，使 QOM 释放设备对象时不再有线程引用它。
 
 > **示意片段**：说明设备退出时停止 Worker、释放队列并撤销卡级资源。
 
@@ -785,7 +811,9 @@ static void tu_device_exit(PCIDevice *pdev)
 
 退出入口先关闭 Worker 并等待线程离开 VRAM 访问区，再撤销完成 BH。命令 seqno 仍按真实终态记录，清零字段不替代 Worker join。设备框架随后销毁 QOM 对象及其 MemoryRegion，回调引用的内存在退出边界之后释放。
 
-### `tu_worker_jobs` · `device/tu_worker.c`
+### 工作线程作业
+
+`device/tu_worker.c` 的 `tu_worker_jobs` 在锁下读取指定 Worker 的接收计数；测试据此检查 CTA 分配，数值结果仍要由 D2H 比较确认。
 
 ```c
 uint32_t tu_worker_jobs(TuWorkerPool *pool, uint32_t worker)
@@ -801,7 +829,9 @@ uint32_t tu_worker_jobs(TuWorkerPool *pool, uint32_t worker)
 
 受锁读取指定 Worker 的接收计数，供固定程序确认两个线程都领到 CTA。数值结果由 D2H 逐项比较，Worker 计数只标记调度分配。非法 Worker 编号被拒绝，两个合法计数均须符合固定程序的 CTA 分配。
 
-### `tu_worker_reset_aborted` · `device/tu_worker.c`
+### 复位后的工作中止
+
+`device/tu_worker.c` 的 `tu_worker_reset_aborted` 只统计执行路径中真实被 Reset 打断的工作，读口持锁返回计数，不把未启动命令算作中止。
 
 ```c
 uint32_t tu_worker_reset_aborted(TuWorkerPool *pool)

@@ -6,7 +6,9 @@
 
 当前完整源码：{download}`pool.h <../../examples/tutorial/reference/kernel/pool.h>`、{download}`pool.c <../../examples/tutorial/reference/kernel/pool.c>`。代码中的 `TU_UNIT>=30` 分支是当前参考版后续 FREE 控制项，不应误当作 U29 首版必须额外发出的硬件命令。
 
-### Pool interface：当前 `kernel/pool.h` 第 1–45 行
+### 内存池接口
+
+`kernel/pool.h` 第 1–45 行声明 Pool 容量、块句柄与作用域清理入口；一份 BO/VA/映射支撑多次 Alloc，后续 FREE 走条件声明。
 
 ```c
 #ifndef RVOS_TUTORIAL_POOL_H
@@ -58,7 +60,9 @@ bool tu_pool_context_closing(TuContext *context);
 
 Pool 接口把容量、活块句柄与作用域清理分开。一个 Pool 借一份 BO、VA 和映射，Alloc 不重新创建背书对象。后续 FREE 控制项用条件声明接入同一对象。
 
-### Pool handle：当前 `kernel/pool.c` 第 43–47 行
+### 内存池句柄
+
+`kernel/pool.c` 第 43–47 行把全局槽位与 generation 编成 Pool handle，槽位重用后旧句柄不能命中新对象。
 
 ```c
 static u64 tu_pool_handle(const TuPool *pool)
@@ -70,7 +74,9 @@ static u64 tu_pool_handle(const TuPool *pool)
 
 Pool handle 把全局槽索引与 generation 组成不透明值。槽位重用以后旧 handle 不能碰到新的 Pool。用户不能把 BO 句柄伪装为 Pool 句柄。
 
-### Pool epoch：当前 `kernel/pool.c` 第 49–63 行
+### 内存池代际
+
+`kernel/pool.c` 第 49–63 行同时比对 Context 资源 epoch 和设备 Reset generation，旧 Pool 因而不能继续 Alloc。
 
 ```c
 static int tu_pool_epoch(const TuPool *pool)
@@ -92,7 +98,9 @@ static int tu_pool_epoch(const TuPool *pool)
 
 epoch 同时核对 Context 资源代际与卡级 Reset generation。Reset 后旧 Pool 即使结构仍可追踪，也不能继续 Alloc。静止后的清理由独立退役路径负责。
 
-### owned Pool lookup：当前 `kernel/pool.c` 第 65–78 行
+### 所属内存池查找
+
+`kernel/pool.c` 第 65–78 行按 owner 槽、代际与 Pool 槽查对象，另一 Task 猜中数值 handle 也拿不到指针。
 
 ```c
 static TuPool *tu_pool_owned(TuTask *owner, u64 handle)
@@ -113,7 +121,9 @@ static TuPool *tu_pool_owned(TuTask *owner, u64 handle)
 
 查找按 owner slot、generation 与 Pool 槽代际筛选。另一个 Task 即使猜到数值 handle 也不会得到 Pool 指针。此处不修改硬件或引用。
 
-### Pool quiet：当前 `kernel/pool.c` 第 80–95 行
+### 内存池静止检查
+
+`kernel/pool.c` 第 80–95 行先排除 poisoned，再核 Context hold 和 BO 传输引用，全部安静才允许改变活块位。
 
 ```c
 static int tu_pool_quiet(TuPool *pool)
@@ -136,7 +146,9 @@ static int tu_pool_quiet(TuPool *pool)
 
 安静门先拒绝 poisoned 对象，再查看 Context hold 与 BO 传输引用。错误状态不靠隐式 Reset 变成 OK。只有实际软件和硬件引用都安静，Free 才能修改活块位。
 
-### Pool retire：当前 `kernel/pool.c` 第 98–147 行
+### 内存池退役
+
+`kernel/pool.c` 第 98–147 行拒绝带 pending FREE 或残留 token 的 Pool，然后按映射、VA、BO 顺序退役子资源。
 
 ```c
 static int tu_pool_retire(TuPool *pool)
@@ -193,7 +205,9 @@ static int tu_pool_retire(TuPool *pool)
 
 retire 先排除 pending FREE 与中毒或残留的子对象 token。随后依次解除映射、释放 VA、销毁 BO；任何不确定阶段保留 Pool/Context 引用。末尾再次扫描 BO/VM token，防止半构造资源被当作已释放。
 
-### Pool create（第 1/2 段）：当前 `kernel/pool.c` 第 149–187 行
+### 内存池创建（上段）
+
+`kernel/pool.c` 第 149–187 行的内存池创建上段检查 64 KiB 块容量、Context 与 Ring 代际，先占槽但尚不交付句柄。
 
 ```c
 int tu_pool_create(TuTask *owner, u64 context_handle, u64 capacity_bytes,
@@ -239,7 +253,9 @@ int tu_pool_create(TuTask *owner, u64 context_handle, u64 capacity_bytes,
 
 Create 校验容量是固定 64KiB 块的整数倍，且不超过单 Pool 的上限。它取得 Context、Ring 代际并选空槽，记录 owner tuple 和容量。还未完成 BO/VA/VM 取得前不会返回可用句柄。
 
-### Pool create（第 2/2 段）：当前 `kernel/pool.c` 第 188–225 行
+### 内存池创建（下段）
+
+`kernel/pool.c` 第 188–225 行的内存池创建下段依次取得私有 POOL BO、VA 和 RW 映射，失败沿退役路径回收。
 
 ```c
     pool->block_count = (u32)(capacity_bytes / TU_POOL_BLOCK_BYTES);
@@ -284,7 +300,9 @@ Create 校验容量是固定 64KiB 块的整数倍，且不超过单 Pool 的上
 
 第二段创建私有 POOL BO、VA reservation 和整段 RW 映射。每成功一层就设置对应标志，失败走同一个 retire 逆序路径。若底层安全状态未知，Pool 保留 poisoned token 而不复用槽位。
 
-### Pool destroy：当前 `kernel/pool.c` 第 227–241 行
+### 内存池销毁
+
+`kernel/pool.c` 第 227–241 行要求所有块已释放且异步引用静止，才允许销毁整份 Pool backing。
 
 ```c
 int tu_pool_destroy(TuTask *owner, u64 handle)
@@ -308,7 +326,9 @@ Destroy 解析当前 owner 的 Pool，并检查没有任何 live block。仍有�
 
 ## 活块和单块跨度
 
-### Pool alloc：当前 `kernel/pool.c` 第 243–277 行
+### 内存池分配
+
+`kernel/pool.c` 第 243–277 行从 bitmap 取一个 64 KiB 空块，递增块代际并返回同一 backing 派生的 BO、offset 和 GPUVA。
 
 ```c
 int tu_pool_alloc(TuTask *owner, u64 handle, u64 bytes, u64 *block,
@@ -350,7 +370,9 @@ int tu_pool_alloc(TuTask *owner, u64 handle, u64 bytes, u64 *block,
 
 Alloc 只接受一块 64KiB，按 bitmap 找空块并递增该块代际。返回的 BO、BO offset 和 GPU VA 均由一份 Pool 背书派生。块 handle 的低位编码全局 8×16 槽，不会与别的 Pool 的首块相同。
 
-### Pool free：当前 `kernel/pool.c` 第 279–310 行
+### 内存池释放
+
+`kernel/pool.c` 第 279–310 行验证 block 确属给定 Pool 且代际有效，设备静止后才把该块标为空闲。
 
 ```c
 int tu_pool_free(TuTask *owner, u64 handle, u64 block)
@@ -389,7 +411,9 @@ int tu_pool_free(TuTask *owner, u64 handle, u64 block)
 
 Free 先解码全局 block slot，明确验证它属于给定 Pool。旧 generation、跨 Pool 句柄或不活跃块都不能修改 bitmap。实际 quiet 后才把该块标成 free，新一轮内容不承诺保留。
 
-### Pool span：当前 `kernel/pool.c` 第 449–466 行
+### 内存池地址跨度
+
+`kernel/pool.c` 第 449–466 行要求整段 Copy/BO 范围落在同一活块，越过块边界即使仍在 Pool 容量内也拒绝。
 
 ```c
 int tu_pool_span_check(const TuPool *pool, const TuContext *context,
@@ -414,7 +438,9 @@ int tu_pool_span_check(const TuPool *pool, const TuContext *context,
 
 每次 Copy/BO 借用都确认整个跨度落在同一 live block。越过块边界即便仍在 Pool 总容量内也返回 INVALID。Context epoch 与 Pool 身份仍要保持一致。
 
-### scope preflight：当前 `kernel/pool.c` 第 468–489 行
+### 作用域预检
+
+`kernel/pool.c` 第 468–489 行逐个检查目标 Context 的 Pool，pending FREE、poisoned 或传输未静止会挡住 Primary Reset。
 
 ```c
 int tu_pool_scope_preflight(TuContext *context)
@@ -443,7 +469,9 @@ int tu_pool_scope_preflight(TuContext *context)
 
 Primary Reset 先对目标 Context 的所有 Pool 做整体预检。pending FREE、poisoned 或真实传输未静止会阻止作用域清理。它不会扫掉同卡别的 Context 的 Pool。
 
-### scope drop：当前 `kernel/pool.c` 第 491–502 行
+### 作用域清理
+
+`kernel/pool.c` 第 491–502 行只在预检通过后按 Context 退役 Pool，某项失败便保留后续对象供诊断。
 
 ```c
 int tu_pool_scope_drop(TuContext *context)
@@ -462,7 +490,9 @@ int tu_pool_scope_drop(TuContext *context)
 
 通过预检后，scope drop 才按 Context 逐个 retire。某个 Pool 释放失败会停止，保留后续对象可追踪。这里不通过 owner-wide 删除来误伤 peer Context。
 
-### owner drop：当前 `kernel/pool.c` 第 504–522 行
+### 所有者清理
+
+`kernel/pool.c` 第 504–522 行按 owner tuple 清理 Pool，pending FREE 必须先取消或退休，不能直接丢 token。
 
 ```c
 int tu_pool_drop_owner(TuTask *owner)
@@ -492,7 +522,9 @@ Task 退出按 owner tuple 清理所拥有的 Pool。pending FREE 控制项需�
 
 完整当前文件：{download}`bo.c <../../examples/tutorial/reference/kernel/bo.c>`、{download}`gpuva.c <../../examples/tutorial/reference/kernel/gpuva.c>`、{download}`gpu_vm.c <../../examples/tutorial/reference/kernel/gpu_vm.c>`。
 
-### Pool BO create：当前 `kernel/bo.c` 第 215–222 行
+### 池内 BO 创建
+
+`kernel/bo.c` 第 215–222 行在创建 POOL BO 前写入受信 Pool token，使失败后 retained 扫描仍能追溯对象归属。
 
 ```c
 int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
@@ -507,7 +539,9 @@ int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
 
 POOL 角色在 BO 初始化前写入受信 Pool token。失败时就算 BO 槽被隔离，retained 扫描仍可找回原 Pool。普通 PUBLIC BO 不使用这个私有入口。
 
-### Pool BO destroy：当前 `kernel/bo.c` 第 274–281 行
+### 池内 BO 销毁
+
+`kernel/bo.c` 第 274–281 行要求 BO 角色与原 Pool token 精确匹配，普通 BO 句柄不能越过私有销毁门。
 
 ```c
 int tu_bo_pool_destroy(TuTask *owner, u64 context_handle, u64 handle,
@@ -522,7 +556,9 @@ int tu_bo_pool_destroy(TuTask *owner, u64 context_handle, u64 handle,
 
 销毁要求精确的 Pool token 与 BO 角色配对。单靠同 Context 或 BO 数值相等不足以越过私有门。失败不会清除 retained 证据。
 
-### Pool VA reserve：当前 `kernel/gpuva.c` 第 115–122 行
+### 池内 VA 预留
+
+`kernel/gpuva.c` 第 115–122 行为整份 Pool 容量建立带私有 token 的 VA reservation，Alloc 不重复预留地址。
 
 ```c
 int tu_gpuva_pool_reserve(TuTask *owner, u64 context_handle, u64 bytes,
@@ -537,7 +573,9 @@ int tu_gpuva_pool_reserve(TuTask *owner, u64 context_handle, u64 bytes,
 
 POOL VA reservation 保存同一个私有 token。容量对应整份 Pool，不按每次 Alloc 重走 VA 分配。公开 VA 路径没有这个 token。
 
-### Pool VA release：当前 `kernel/gpuva.c` 第 179–186 行
+### 池内 VA 释放
+
+`kernel/gpuva.c` 第 179–186 行只按原 Pool token 释放 reservation，仍有 VM 映射引用时不能归还 VA。
 
 ```c
 int tu_gpuva_pool_release(TuTask *owner, u64 context_handle, u64 address,
@@ -552,7 +590,9 @@ int tu_gpuva_pool_release(TuTask *owner, u64 context_handle, u64 address,
 
 释放只接受与原 reservation 对应的 Pool token。仍有映射引用时不能把 VA 还给别的对象。该动作发生在 VM unmap 之后。
 
-### Pool VA map acquire：当前 `kernel/gpuva.c` 第 296–304 行
+### 池内 VA 映射获取
+
+`kernel/gpuva.c` 第 296–304 行在建映射前核私有 VA token 与完整容量，公开 MAP 请求不能冒充 Pool 映射。
 
 ```c
 int tu_gpuva_pool_map_acquire(TuTask *owner, u64 context_handle,
@@ -568,7 +608,9 @@ int tu_gpuva_pool_map_acquire(TuTask *owner, u64 context_handle,
 
 创建映射前再次核对私有 VA token 和完整容量。Public MAP 请求不能伪装成 Pool 的受信内部映射。成功借用结束后由 VM 路径成对释放。
 
-### Pool VM map：当前 `kernel/gpu_vm.c` 第 1295–1303 行
+### 池内 VM 映射
+
+`kernel/gpu_vm.c` 第 1295–1303 行经私有入口把 Pool 全容量映射为 RW，并把 Pool token 留在 mapping 供清理校验。
 
 ```c
 int tu_gpu_vm_pool_map(TuTask *owner, u64 context_handle, u64 address,
@@ -584,7 +626,9 @@ int tu_gpu_vm_pool_map(TuTask *owner, u64 context_handle, u64 address,
 
 Pool 创建时通过私有入口把整段容量映射为 RW。mapping 中保存 Pool token 供之后的 span 与清理检查。外部 VM_BIND、MAP 或 UNMAP 不能改写这份私有映射。
 
-### Pool VM unmap：当前 `kernel/gpu_vm.c` 第 1491–1496 行
+### 池内 VM 解映射
+
+`kernel/gpu_vm.c` 第 1491–1496 行只让正常 Pool retire 以精确 token 解映射，先于 VA 与 BO 的归还。
 
 ```c
 int tu_gpu_vm_pool_unmap(TuTask *owner, u64 context_handle, u64 address,
@@ -601,7 +645,9 @@ int tu_gpu_vm_pool_unmap(TuTask *owner, u64 context_handle, u64 address,
 
 完整当前用户程序：{download}`u29.c <../../examples/tutorial/tests/user/u29.c>`。
 
-### numeric word：当前 `tests/user/u29.c` 第 196–199 行
+### 数值测试数据
+
+`tests/user/u29.c` 第 196–199 行按 card、slot、round 和 lane 生成可复算输入，后续逐项比较实际输出。
 
 ```c
 static TuU32 word(TuU32 card, TuU32 slot, TuU32 round, TuU32 lane)
@@ -612,7 +658,9 @@ static TuU32 word(TuU32 card, TuU32 slot, TuU32 round, TuU32 lane)
 
 用户例程按 card、Task slot、round 和 lane 构造可复算输入值。每轮输出用同一公式逐项比较，避免只检查完成标记。这个小函数不搬运 GPU 数据。
 
-### numeric kernel round：当前 `tests/user/u29.c` 第 249–285 行
+### 数值内核轮次
+
+`tests/user/u29.c` 第 249–285 行按 FIFO 串起 HostCopy、D2D、RV32 Launch 与回读，Sync 后逐 lane 核结果。
 
 ```c
 static int kernel_round(TuU32 card, TuU32 slot, TuU32 round,
@@ -656,7 +704,9 @@ static int kernel_round(TuU32 card, TuU32 slot, TuU32 round,
 
 一轮按 FIFO 接受 HostCopy、卡内 D2D、真实 RV32 Launch 与回读。Sync 之后逐 lane 检查数学结果。Pool 对象在作业运行期间仍由 Context 和 BO 引用保护。
 
-### two-Pool card workflow（第 1/2 段）：当前 `tests/user/u29.c` 第 287–338 行
+### 双池单卡流程（上段）
+
+`tests/user/u29.c` 第 287–338 行的双池单卡流程上段为每 Task 建两 Pool、Context、Pin 和 Stream，准备真实数值链。
 
 ```c
 static int one_card(TuU32 card, TuU32 slot, int keep_live)
@@ -715,7 +765,9 @@ static int one_card(TuU32 card, TuU32 slot, int keep_live)
 
 每个 Task 在每张卡创建两个 Pool 和多个块，用实际 BO offset/GPU VA 做两轮数值链。首卡资源活跃时会产生真实 yield，满足 Task 调度观察。此段先建立 Context、模块、Pin 和 Stream，后续段才检查复用。
 
-### two-Pool card workflow（第 2/2 段）：当前 `tests/user/u29.c` 第 339–389 行
+### 双池单卡流程（下段）
+
+`tests/user/u29.c` 第 339–389 行的双池单卡流程下段检查 guards 与块代际，再释放并重新 Alloc 以验证旧 handle 失效。
 
 ```c
         for (TuU32 index = 0; index < 3U; ++index)
@@ -777,13 +829,15 @@ static int one_card(TuU32 card, TuU32 slot, int keep_live)
 
 参考版分别用 `make -C examples/tutorial run UNIT=29 PROFILE=reference DEVICES=1` 和 `DEVICES=6` 验证两种拓扑。development 完成后，以相同命令改用 `PROFILE=development` 独立运行，记录对应源码指纹和串口结果。Pool 在未知静止或部分构造失败时保留 token，直到持有资源的作业完成或确认 quiet；失败不会隐式触发 Reset。
 
-## 补充：跨对象引用链和显式释放顺序
+## 跨对象引用与释放
 
 Pool 的 64 KiB block 只是生命周期单位，不是另一份物理分配。创建先为整个 Pool 取得专用 BO，然后预留同样跨度的 GPUVA，再安装 VM leaf；任一阶段失败都逆序释放已取得的 token。下面的 BO 路径显示专用角色如何阻止普通 Destroy 越权释放；`quiet` 同时核对 Copy 引用和在途执行，不把“未见错误”误当成安静。
 
 这条引用链也解释了为什么内存池章节必须排在双引擎之后：双引擎接纳窗口与全局前缀先独立建立，Pool 才能复用已有的安静判定。在任一生产者仍持有 BO/VA/VM lease 时，销毁只能返回 BUSY；不能只观察 ring head 或把 reset 当作隐式清理。
 
-### BO 角色及安静边界（当前 `reference/kernel/bo.c`）
+### BO 角色与静止边界
+
+当前 `reference/kernel/bo.c` 展示 BO 角色与静止边界：Pool 的活块和映射退尽、设备确已安静后，`tu_bo_destroy` 才能回收 backing。
 
 ```c
 int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
@@ -886,7 +940,9 @@ bool tu_bo_pool_retained(const TuPool *pool)
 
 BO 的 `pool` 指针与 handle 代际形成双向身份检查。特别是 `tu_bo_pool_destroy` 只让相同 owner、Context 与 Pool 销毁；普通 BO 接口没有这个权限。失败时保留对象而非释放 backing，所以后续完成路径仍可归还引用。
 
-### GPUVA 预留 token（当前 `reference/kernel/gpuva.c`）
+### GPUVA 预留凭据
+
+当前 `reference/kernel/gpuva.c` 的 GPUVA 预留 token 绑定原 Context 与 Pool；`tu_gpuva_release` 必须核实私有背书已撤下。
 
 ```c
 int tu_gpuva_pool_reserve(TuTask *owner, u64 context_handle, u64 bytes,
@@ -964,7 +1020,9 @@ int tu_gpuva_pool_release(TuTask *owner, u64 context_handle, u64 address,
 
 GPUVA 的 reservation 在 Pool 创建时一次性占用整段地址。块的 Alloc/Free 不重新预留地址；这避免同一块被不同 Context 或普通 VA reservation 偷换。释放前必须确认映射引用和 Pool 身份，而不是拿数值相等的 VA 代替 token。
 
-### VM 映射入口（当前 `reference/kernel/gpu_vm.c`）
+### VM 映射入口
+
+当前 `reference/kernel/gpu_vm.c` 的 VM 映射入口同时核 BO、VA、Context 和 Pool 身份，成功发布 PTE 后保留独立映射引用。
 
 ```c
 int tu_gpu_vm_pool_map(TuTask *owner, u64 context_handle, u64 address,
@@ -1030,7 +1088,9 @@ static int tu_gpu_vm_unmap_inner(TuTask *owner, u64 context_handle,
 
 VM 层核对 BO、VA、Context 三者的 owner 与 Pool，之后发布 PTE。发布失败保留可诊断状态；成功后映射的独立引用使 Pool Destroy 等待显式 unmap。BO 约束物理 backing，GPUVA 约束虚拟范围，VM 将两者绑定到同一 Context。
 
-### 固定门禁与清理（当前 `tests/units/u29.c`）
+### 固定验证与清理
+
+当前 `tests/units/u29.c` 的固定门禁与清理先记录各卡 BO 空闲字节和 Reset 代际，执行后逐卡复核，再压测 Pool 与块句柄复用。
 
 ```c
 int tu_test_unit29(void)

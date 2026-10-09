@@ -6,7 +6,9 @@
 
 完整当前源码：{download}`stream.h <../../examples/tutorial/reference/kernel/stream.h>`、{download}`stream.c <../../examples/tutorial/reference/kernel/stream.c>`。长函数按语句或分支边界分段，首尾连续构成原函数。
 
-### Stream declarations（第 1/2 段）：当前 `kernel/stream.h` 第 1–37 行
+### 流接口声明（上段）
+
+`kernel/stream.h` 第 1–37 行的流接口声明上段列出创建、查询、同步和异步接纳入口，句柄仍受 owner 与代际校验。
 
 ```c
 #ifndef RVOS_TUTORIAL_STREAM_H
@@ -50,7 +52,9 @@ int tu_stream_sync(TuTask *owner, u64 handle);
 
 头文件先声明创建、查询、同步和异步接受入口。Stream 句柄仍按 owner 与代际校验，用户不能写内部 FIFO。其余声明在下一段接入事件、取消与作用域收口。
 
-### Stream declarations（第 2/2 段）：当前 `kernel/stream.h` 第 38–75 行
+### 流接口声明（下段）
+
+`kernel/stream.h` 第 38–75 行的流接口声明下段接入 Copy、WaitEvent、排队取消和设备推进，控制项不占物理引擎槽。
 
 > **示意片段**：说明 Stream 条目记录队列状态、票据、资源引用和完成结果。
 
@@ -97,7 +101,9 @@ u64 tu_stream_free_retire_count(void);
 
 第二段声明 Copy、WaitEvent、CancelQueued 与设备推进的受信函数。控制项不会占用 Copy 或 Compute 硬件活跃槽。头文件只提供调用边界，不暴露可写的设备完成计数。
 
-### prefix capture：当前 `kernel/stream.c` 第 182–229 行
+### 前缀捕获
+
+`kernel/stream.c` 第 182–229 行在捕获时固定 accepted tail、最早错误和 Context 引用，让后续 Event 观察同一段历史。
 
 ```c
 int tu_stream_prefix_capture(TuTask *owner, u64 handle,
@@ -152,7 +158,9 @@ int tu_stream_prefix_capture(TuTask *owner, u64 handle,
 
 捕获保存当时 accepted tail、最早错误与 Context 强引用。Event 和 WAIT_GPU 因此可在原 Event 销毁后继续观察旧前缀。只读查询不会借捕获动作偷偷推进设备。
 
-### prefix poll：当前 `kernel/stream.c` 第 252–299 行
+### 前缀轮询
+
+`kernel/stream.c` 第 252–299 行把快照尾序与真实 retired tail 比较，未退休仍为待定，退休后返回前缀内最早错误。
 
 ```c
 int tu_stream_prefix_poll(TuStreamPrefix *prefix)
@@ -209,7 +217,9 @@ poll 核对快照 owner 与 Context 仍可用，然后比较真实 retired tail�
 
 ## 身份、同步与新作业接受
 
-### Stream create：当前 `kernel/stream.c` 第 302–337 行
+### 流创建
+
+`kernel/stream.c` 第 302–337 行取得 Context 并分配带代际的 Stream 槽，接受与退休尾序从同一起点开始。
 
 ```c
 int tu_stream_create(TuTask *owner, u64 context_handle, u64 *handle)
@@ -252,7 +262,9 @@ int tu_stream_create(TuTask *owner, u64 context_handle, u64 *handle)
 
 创建先取得 Context 并选空的有代际 Stream 槽。accepted_tail 和 retired_tail 从同一起点开始。句柄发布前还要记录卡号和 owner tuple。
 
-### Stream destroy：当前 `kernel/stream.c` 第 339–351 行
+### 流销毁
+
+`kernel/stream.c` 第 339–351 行只销毁原 owner 的静止 Stream；FIFO 或引擎工作未退时保留 Context 引用。
 
 ```c
 int tu_stream_destroy(TuTask *owner, u64 handle)
@@ -272,7 +284,9 @@ int tu_stream_destroy(TuTask *owner, u64 handle)
 
 销毁只接受原 owner 的当前句柄。队列或活跃硬件工作未安静时不能放开 Context。所有检查成功后才清空 Stream 槽。
 
-### Stream query：当前 `kernel/stream.c` 第 353–364 行
+### 流查询
+
+`kernel/stream.c` 第 353–364 行读取已接受与已退休的边界，不修改 FIFO，也不会把在途任务报告成完成。
 
 ```c
 int tu_stream_query(TuTask *owner, u64 handle)
@@ -291,7 +305,9 @@ int tu_stream_query(TuTask *owner, u64 handle)
 
 query 读取 Stream 当前前缀状态，不会修改 FIFO。它把软件 accepted 与真实 retired 区分开。运行中的任务不会被假报为完成。
 
-### Stream sync：当前 `kernel/stream.c` 第 375–393 行
+### 流同步
+
+`kernel/stream.c` 第 375–393 行有界推进目标 tail 并返回前缀错误；预算用尽时报告未就绪，而非清空队列。
 
 ```c
 int tu_stream_sync(TuTask *owner, u64 handle)
@@ -317,7 +333,9 @@ int tu_stream_sync(TuTask *owner, u64 handle)
 
 sync 有界重复调用真实 Stream 进度并核对所需 tail。最早错误沿该前缀传回调用者。超出预算时返回未就绪，而非隐式 Reset。
 
-### Launch accept：当前 `kernel/stream.c` 第 395–438 行
+### 启动请求接纳
+
+`kernel/stream.c` 第 395–438 行先核 Stream、Context 与 FIFO 容量，ModuleJob 成功入队后才推进软件接受尾序。
 
 > **示意片段**：示意异步 launch 在 Stream 中登记 ticket、资源引用与提交顺序。
 
@@ -372,7 +390,9 @@ Launch 先核对 Stream 与 Context 身份及 FIFO 容量，再准备 ModuleJob�
 
 ## WAIT 和取消后缀
 
-### WaitEvent accept：当前 `kernel/stream.c` 第 582–612 行
+### 事件等待接纳
+
+`kernel/stream.c` 第 582–612 行固定 Event 前缀快照并插入 WAIT 控制项；入队失败必须归还快照引用。
 
 > **示意片段**：示意跨 Stream 等待 Event 时的 owner、设备和完成序号检查。
 
@@ -412,7 +432,9 @@ int tu_stream_wait_event(TuTask *owner, u64 handle,
 
 Wait 捕获 Event 快照并把控制项加入 Stream FIFO。等待对象是不可变前缀，不是 Event 当前句柄的浮动尾部。若队列没空位就成对归还快照引用。
 
-### cancel suffix：当前 `kernel/stream.c` 第 635–678 行
+### 后缀取消
+
+`kernel/stream.c` 第 635–678 行按 Job、WAIT 和 FREE 的种类取消尚未启动的后缀，并逐项退还各自引用。
 
 > **示意片段**：说明首个失败后的 Stream 队列后缀逐项取消与引用释放。
 
@@ -465,7 +487,9 @@ static void tu_stream_cancel_suffix(TuStream *stream, u32 keep,
 
 后缀取消区分尚未启动的 Job、WAIT 快照与 FREE 意图。owner_exit 计数只在真实取消对应资源时递增。已经开始的硬件作业不能作为 PREPARED 后缀强行 put。
 
-### CancelQueued：当前 `kernel/stream.c` 第 680–699 行
+### 排队项取消
+
+`kernel/stream.c` 第 680–699 行检查原 owner 后撤销排队项；它不会中断已经进入设备的活动头。
 
 ```c
 int tu_stream_cancel_queued(TuTask *owner, u64 handle)
@@ -494,7 +518,9 @@ int tu_stream_cancel_queued(TuTask *owner, u64 handle)
 
 ## 控制项与两个软件引擎头
 
-### retire controls（第 1/2 段）：当前 `kernel/stream.c` 第 702–742 行
+### 控制项退役（上段）
+
+`kernel/stream.c` 第 702–742 行的控制项退役上段先识别 FIFO 头的 WAIT 前缀或 FREE 意图，条件不成立时阻住后续 Job。
 
 ```c
 static bool tu_stream_retire_controls(u32 device)
@@ -544,7 +570,9 @@ static bool tu_stream_retire_controls(u32 device)
 
 ## 控制项与两个软件引擎头
 
-### retire controls（第 2/2 段）：当前 `kernel/stream.c` 第 743–780 行
+### 控制项退役（下段）
+
+`kernel/stream.c` 第 743–780 行的控制项退役下段归还快照或令牌，推进软件 head，并分别记录正常 FREE 退休与退出取消。
 
 ```c
 #if TU_UNIT >= 23
@@ -589,7 +617,9 @@ static bool tu_stream_retire_controls(u32 device)
 
 控制项退休后释放自己的快照或令牌，再推进 Stream 软件 head。FREE 正常退休计入真实退休观察；TaskExit 的取消另计。它们都不占一个物理引擎活跃槽。
 
-### next engine head：当前 `kernel/stream.c` 第 810–833 行
+### 下一引擎队首
+
+`kernel/stream.c` 第 810–833 行只从同卡各 Stream 的队首挑选目标 Copy/Compute 作业，不越过未退休的 WAIT。
 
 > **示意片段**：说明调度器从 Stream 队头选取与目标引擎匹配的作业。
 
@@ -622,7 +652,9 @@ static TuStream *tu_stream_next_engine(u32 device, bool copy)
 
 选择器扫描同卡 Stream 的队首并按 Copy/Compute 种类筛选。单 Stream 只运行自己的当前 head。另一个引擎空闲也不能跨过尚未退休的 WAIT。
 
-### retire engine：当前 `kernel/stream.c` 第 835–876 行
+### 引擎退役
+
+`kernel/stream.c` 第 835–876 行根据目标引擎完成票据退休原队项，释放 Job，并更新 Stream 的最早错误。
 
 > **示意片段**：说明引擎完成后退休对应条目并推进 Stream 完成水位。
 
@@ -673,7 +705,9 @@ static int tu_stream_retire_engine(TuStreamCard *card, bool copy)
 
 完成项按原软件尾序写入结果并释放对应 Job。Copy 与 Compute 使用各自的完成票据，不能由全局前缀替代。失败还更新 Stream 的最早错误。
 
-### start engine：当前 `kernel/stream.c` 第 878–903 行
+### 引擎启动
+
+`kernel/stream.c` 第 878–903 行尝试启动目标引擎队首；硬件 BUSY 时保留软件序号和引用，实际受理后才占活动槽。
 
 > **示意片段**：说明引擎启动时选择 Copy 或 Compute 作业并保持票据依赖。
 
@@ -708,7 +742,9 @@ static int tu_stream_start_engine(TuStreamCard *card, u32 device, bool copy)
 
 启动只取目标引擎当前选中的头项。硬件 BUSY 时保留引用和软件序号，稍后重试。真正受理以后才占该引擎的活动槽。
 
-### Stream progress（第 1/2 段）：当前 `kernel/stream.c` 第 906–961 行
+### 流推进（上段）
+
+`kernel/stream.c` 第 906–961 行的流推进上段先轮询两个活动引擎头，再处理已完成的控制项，保持已接受 FIFO 顺序。
 
 ```c
 int tu_stream_progress(void)
@@ -771,7 +807,9 @@ int tu_stream_progress(void)
 
 第一段依次处理卡上的两个活动头与已完成控制项。队列已接纳但硬件仍回压时维持原 FIFO 顺序。发生错误要先保存原 tail 的结果。
 
-### Stream progress（第 2/2 段）：当前 `kernel/stream.c` 第 962–1017 行
+### 流推进（下段）
+
+`kernel/stream.c` 第 962–1017 行的流推进下段继续挑选 Copy/Compute 新队首；一次 progress 返回并不表示用户工作全已结束。
 
 ```c
                     }
@@ -836,7 +874,9 @@ int tu_stream_progress(void)
 
 ## Task 与 Context 收口
 
-### owner cancel：当前 `kernel/stream.c` 第 1077–1132 行
+### 所有者取消
+
+`kernel/stream.c` 第 1077–1132 行按 owner 槽与代际取消未启动后缀，已开始的引擎工作继续等待真实退休。
 
 ```c
 int tu_stream_cancel_owner(TuTask *owner)
@@ -899,7 +939,9 @@ int tu_stream_cancel_owner(TuTask *owner)
 
 TaskExit 先取消仍 PREPARED 的队列后缀，已开始项继续真实排干。按 slot 与 generation 精确过滤，不影响别的 Task。留在队首的前缀在下一轮进度中仍占原顺序。
 
-### owner quiet：当前 `kernel/stream.c` 第 1134–1147 行
+### 所有者静止检查
+
+`kernel/stream.c` 第 1134–1147 行同时检查 FIFO、Copy 头与 Compute 头，三者全静止才允许 Task 释放页和 Context。
 
 ```c
 bool tu_stream_owner_quiet(TuTask *owner)
@@ -920,7 +962,9 @@ bool tu_stream_owner_quiet(TuTask *owner)
 
 安静检查同时看 Stream FIFO、Copy 头和 Compute 头。句柄是否还能被用户查询不等于设备已经停止访问。只有全部对象静止，Task 才能释放页和 Context。
 
-### owner drop：当前 `kernel/stream.c` 第 1149–1166 行
+### 所有者清理
+
+`kernel/stream.c` 第 1149–1166 行只清理已安静的 owner Stream 和强引用，卡上其他 Task 的队列继续保留。
 
 ```c
 int tu_stream_drop_owner(TuTask *owner)
@@ -945,7 +989,9 @@ int tu_stream_drop_owner(TuTask *owner)
 
 drop_owner 只释放该 Task 已安静的 Stream 及其强引用。取消和真实退休必须先于该步骤完成。它不清除其他 owner 的卡级队列。
 
-### scope preflight：当前 `kernel/stream.c` 第 1168–1175 行
+### 作用域预检
+
+`kernel/stream.c` 第 1168–1175 行检查目标 Context 是否仍有队列或活动头，决定 Primary 作用域能否安全清理。
 
 ```c
 int tu_stream_scope_preflight(TuContext *context)
@@ -960,7 +1006,9 @@ int tu_stream_scope_preflight(TuContext *context)
 
 Primary 作用域预检拒绝仍有队列或活动头的 Context。该操作只回答能否安全清理。它不会帮调用者自动取消未完成的工作。
 
-### scope drop：当前 `kernel/stream.c` 第 1177–1194 行
+### 作用域清理
+
+`kernel/stream.c` 第 1177–1194 行在预检通过后按 Context 身份释放对应 Stream 槽，不清除 peer Context 的引用。
 
 ```c
 int tu_stream_scope_drop(TuContext *context)
@@ -985,6 +1033,6 @@ int tu_stream_scope_drop(TuContext *context)
 
 通过预检后才清理目标 Context 的 Stream 槽。释放按对象身份进行，不能扫除 peer Context。Reset 和 TaskExit 都依赖同一引用配对边界。
 
-## 参考与 development 分别运行
+## 双配置运行
 
 U21 的单/六卡运行分别核对接受票据、FIFO 退休、错误传播与 Context/Task 清理；reference 和自行实现的 development 必须各用自身构建结果判断。Stream 槽在仍有头部作业或被引用的前缀时保持对象身份，Reset 与 Task 退出沿同一引用配对路径收口。[U22](22-events.md) 将某一时刻已接受的 Stream 前缀记录为 Event，使另一条 Stream 能等待固定完成点。

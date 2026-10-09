@@ -4,7 +4,7 @@
 
 下面选取当前参考树的完整关键函数，长函数按逻辑语句连续分段。完整文件通过下载链接核对；其中 Stream、Event、Pool 条件分支属于后续单元，U19 只启用其已到阶段。`tests/user/u19.c` 与 `tests/units/u19.c` 分别见证用户请求和受信清理边界。
 
-## 可核对的完整文件与输入边界
+## 源码文件与输入边界
 
 Primary 登记在 Task slot×device 的表里，不直接以 TuContext 结构承载 retain 策略。UAPI 做输入输出许可检查，Context 表负责真实 owner、代际和资源 epoch。
 
@@ -20,7 +20,9 @@ Primary 登记在 Task slot×device 的表里，不直接以 TuContext 结构承
 
 登记数组按 Task 槽和设备定位，仍需核 owner generation，避免 slot 复用后继承前一 Task 的 retain 次数。已有 Primary 要重新核 Context 身份，新建成功才发布记录。
 
-### `tu_primary_record` · `kernel/primary.c`
+### 主上下文记录
+
+`kernel/primary.c` 的 `tu_primary_record` 按 Task 与设备找到登记槽，并拒绝沿用另一 owner generation 的旧记录。
 
 ```c
 static int tu_primary_record(TuTask *owner, u32 device,
@@ -42,7 +44,9 @@ static int tu_primary_record(TuTask *owner, u32 device,
 
 先核 Task、设备号与输出位置，再定位 owner 槽的设备登记。槽中已有不同 Task generation 时拒绝继续使用，不能把旧 retain 次数交给新 Task。此函数只返回受信记录指针，不创建 Context。
 
-### `tu_primary_ensure` · `kernel/primary.c`
+### 主上下文惰性创建
+
+`kernel/primary.c` 的 `tu_primary_ensure` 验证已有 Primary 的归属与设备；首次需要时创建对象，验证失败则回滚。
 
 ```c
 static int tu_primary_ensure(TuTask *owner, u32 device,
@@ -86,7 +90,9 @@ static int tu_primary_ensure(TuTask *owner, u32 device,
 
 已有句柄须验证仍属于 owner、为 Primary 且绑定所选设备。首次使用则创建真实 Primary Context，验证成功后记录 owner generation、句柄和初始 retain 状态。创建后再验证失败会回滚新 Context，不能留下半发布登记。
 
-### `tu_primary_snapshot` · `kernel/primary.c`
+### 主上下文快照
+
+`kernel/primary.c` 的 `tu_primary_snapshot` 保存变更前的栈顶、设备选择、retain 数和 active 状态，供本次请求失败时恢复。
 
 ```c
 static void tu_primary_snapshot(TuTask *owner, TuPrimaryUndo *undo,
@@ -111,7 +117,9 @@ static void tu_primary_snapshot(TuTask *owner, TuPrimaryUndo *undo,
 
 变更前保存当前栈顶、设备选择、retain 次数和资源 active 状态。这个快照只服务本次请求的回滚，不是第二个长期 Primary 对象。刚创建的 Context 与原有对象按不同 previous_active 处理。
 
-### `tu_primary_rollback` · `kernel/primary.c`
+### 主上下文回滚
+
+`kernel/primary.c` 的 `tu_primary_rollback` 先核快照身份，随后撤销本次新建对象或恢复原有登记和 current 选择。
 
 ```c
 void tu_primary_rollback(TuTask *owner, const TuPrimaryUndo *undo)
@@ -144,11 +152,13 @@ void tu_primary_rollback(TuTask *owner, const TuPrimaryUndo *undo)
 
 回滚先核原 owner、设备和句柄仍与快照一致，不在身份错乱时盲目写旧值。若本次创建了 Primary，则撤销新 Context 和登记；否则恢复 retain、runtime_owned、当前栈与 active 状态。它是请求输出失败等场景的受信反向步骤，不是设备 Reset。
 
-## Retain、Release 与定向资源 Reset
+## Primary保留与复位
 
 显式 Retain 递增登记次数，最后一次 Release 可收口目标 Context 的资源。定向 Reset 不等于对整卡写硬件 Reset；它要先逐类证明目标空间和卡上的必要静止条件。
 
-### `tu_primary_retain` · `kernel/primary.c`
+### 主上下文保留
+
+`kernel/primary.c` 的 `tu_primary_retain` 在 ensure 与快照后检查计数和激活状态，成功才增加 retain 并输出稳定句柄。
 
 ```c
 int tu_primary_retain(TuTask *owner, u32 device, u64 *handle,
@@ -182,7 +192,9 @@ int tu_primary_retain(TuTask *owner, u32 device, u64 *handle,
 
 先 ensure 并拍快照，再检查 retain 计数溢出与 Context 激活结果。成功才递增次数并把同一稳定句柄输出给调用者。失败利用快照回滚，不能留下活动但不可见的 Primary。
 
-### `tu_primary_card_quiet` · `kernel/primary.c`
+### 主上下文卡静止
+
+`kernel/primary.c` 的 `tu_primary_card_quiet` 读取 GLOBAL_STATUS、Ring head/tail 和错误寄存器，只有目标卡静止且无故障才通过。
 
 ```c
 static int tu_primary_card_quiet(TuContext *context)
@@ -208,7 +220,9 @@ static int tu_primary_card_quiet(TuContext *context)
 
 读取目标卡 GLOBAL_STATUS、Ring head/tail 与错误状态，拒绝仍忙或仍有故障的卡。寄存器读屏障确保这些观察按设备顺序成立。卡已静止是必要条件，却不替代每个 Context 资源域的引用预检。
 
-### `tu_primary_scope_reset` · `kernel/primary.c`
+### 主上下文作用域复位
+
+`kernel/primary.c` 的 `tu_primary_scope_reset` 依赖顺序预检目标 Context 的 Fence、VM 和 BO，任一 BUSY 都阻止资源释放。
 
 同一函数，第 1/2 段。
 
@@ -302,7 +316,9 @@ static int tu_primary_scope_reset(TuTask *owner, u32 device,
 
 全部预检和卡级安静通过后才逐类 drop 目标 Context 资源，最后 deactivate 以推进资源 epoch。这里不触物理设备 Reset，也不清另一个 Context 或另一卡的 backing。若已经进入 drop 而某一类失败，标 poisoned 并报告 EXECUTION，不能假称可重试。
 
-### `tu_primary_release` · `kernel/primary.c`
+### 主上下文释放
+
+`kernel/primary.c` 的 `tu_primary_release` 在最后一次显式 retain 释放前检查资源；清理失败时保持原计数和隐式 Runtime 所有权。
 
 ```c
 int tu_primary_release(TuTask *owner, u32 device)
@@ -336,7 +352,9 @@ int tu_primary_release(TuTask *owner, u32 device)
 
 没有显式 retain 时返回 STALE；普通 Release 只递减本 Task 对该卡的次数。最后一次且没有 runtime_owned 时，若资源仍活动就先走目标 scope_reset，失败则 retain 数保持原值。成功之后才减少次数，不把隐式 Runtime 所有权也抹掉。
 
-### `tu_primary_reset` · `kernel/primary.c`
+### 主上下文复位
+
+`kernel/primary.c` 的 `tu_primary_reset` 只对已有 Primary 句柄执行作用域清理；没有登记时返回 NOT_READY，也不触发硬件 Ring Reset。
 
 ```c
 int tu_primary_reset(TuTask *owner, u32 device)
@@ -357,7 +375,9 @@ int tu_primary_reset(TuTask *owner, u32 device)
 
 Runtime 可把某卡 Primary 设为当前，也可在用户未给显式 Context 时解析当前栈。资源 epoch 与稳定句柄同时返回，阻断目标资源已被定向清理后旧 BO 继续使用。
 
-### `tu_primary_runtime` · `kernel/primary.c`
+### 主上下文运行时
+
+`kernel/primary.c` 的 `tu_primary_runtime` 激活 Primary，按 select 决定是否设为 current；失败用快照恢复原选择。
 
 ```c
 static int tu_primary_runtime(TuTask *owner, u32 device, bool select,
@@ -395,7 +415,9 @@ static int tu_primary_runtime(TuTask *owner, u32 device, bool select,
 
 ensure 后拍快照并激活 Primary；select 为真时才把句柄设到当前栈。激活或选择失败恢复快照，成功才标记 runtime_owned 并输出设备、句柄和 epoch。重复选择不会凭数值相同省略资源状态检查。
 
-### `tu_primary_set_device` · `kernel/primary.c`
+### 主上下文设置设备
+
+`kernel/primary.c` 的 `tu_primary_set_device` 复用 Runtime 选择与回滚流程，只有成功后才保留新的目标设备。
 
 ```c
 int tu_primary_set_device(TuTask *owner, u32 device)
@@ -408,7 +430,9 @@ int tu_primary_set_device(TuTask *owner, u32 device)
 
 SetDevice 复用 Runtime 选择流程而不直接写 selected_device 裸字段。这个入口创建受信回滚快照，失败仍保留原选择。它不把设备选择等同于全卡硬件 Reset。
 
-### `tu_primary_runtime_resolve` · `kernel/primary.c`
+### 主上下文运行时解析
+
+`kernel/primary.c` 的 `tu_primary_runtime_resolve` 先看当前栈顶，只有空栈才激活所选设备的默认 Primary，旧代栈顶不会静默回退。
 
 ```c
 int tu_primary_runtime_resolve(TuTask *owner, u32 *device, u64 *context,
@@ -454,7 +478,9 @@ int tu_primary_runtime_resolve(TuTask *owner, u32 *device, u64 *context,
 
 先读取当前 Task 栈顶，旧代栈顶失败不能悄悄回退到 selected_device。空栈才按已选择设备激活默认 Primary 并返回句柄和 epoch。非 Primary 的有效 Context 直接沿其身份，Primary 则再核登记句柄并记录 Runtime 所有权。
 
-### `tu_primary_state` · `kernel/primary.c`
+### 主上下文状态
+
+`kernel/primary.c` 的 `tu_primary_state` 清零输出并验证 owner 与句柄后，返回 active、retain、handle 和资源 epoch；查询不推进 GPU。
 
 ```c
 int tu_primary_state(TuTask *owner, u32 device, u32 *active,
@@ -488,11 +514,13 @@ int tu_primary_state(TuTask *owner, u32 device, u32 *active,
 
 状态查询先清所有输出，再核 owner 与 Primary 句柄身份。返回 active、显式 retain 次数、句柄与资源 epoch，不能把存在登记等同于资源仍活动。查询不执行清理或 GPU 进度。
 
-## 公开请求、Task 退出与复现
+## 公开请求与Task退出
 
 用户页权限和完整请求结构由 UAPI 检查，Primary 表只接收受信 Task。Task 退出时清登记需要跟随依赖对象，而非只清 selected_device 数值。
 
-### `tu_primary_retain_request` · `kernel/uapi.c`
+### 主上下文保留请求
+
+`kernel/uapi.c` 的 `tu_primary_retain_request` 先验证用户页和设备号，输出句柄写回失败时按快照撤销刚增加的 retain。
 
 ```c
 static TuS64 tu_primary_retain_request(TuTask *task, u64 address)
@@ -526,7 +554,9 @@ static TuS64 tu_primary_retain_request(TuTask *task, u64 address)
 
 UAPI 先核请求头、用户页权限和设备号，再调用受信 Retain。输出句柄写回失败时应使用保存的快照回滚刚发生的变更。不能把用户地址直接存进 Primary 表。
 
-### `tu_primary_device_request` · `kernel/uapi.c`
+### 主上下文设备请求
+
+`kernel/uapi.c` 的 `tu_primary_device_request` 共用输入校验后分派 Release、Reset 或 SetDevice，并保留各入口的真实错误结果。
 
 ```c
 static TuS64 tu_primary_device_request(TuTask *task, u64 address,
@@ -550,7 +580,9 @@ static TuS64 tu_primary_device_request(TuTask *task, u64 address,
 
 Release、Reset 与 SetDevice 共用设备请求的输入校验，再按操作分派给目标 Task 的受信入口。失败不应切换当前设备或偷偷做整卡 Reset。返回值须反映 retain 变化或目标 Context 的真实清理状态。
 
-### `tu_primary_state_request` · `kernel/uapi.c`
+### 主上下文状态请求
+
+`kernel/uapi.c` 的 `tu_primary_state_request` 从可读请求页取设备号，再把状态快照写到可写用户页，不暴露内核对象指针。
 
 ```c
 static TuS64 tu_primary_state_request(TuTask *task, u64 address)
@@ -582,7 +614,9 @@ static TuS64 tu_primary_state_request(TuTask *task, u64 address)
 
 状态查询从可读输入复制目标设备，再把 active、retain、handle 和 epoch 写到允许输出的用户页。只读请求页不能伪装为可写输出。它返回的是请求时的快照，不给用户内核对象指针。
 
-### `tu_primary_drop_owner` · `kernel/primary.c`
+### 主上下文移除所有者
+
+`kernel/primary.c` 的 `tu_primary_drop_owner` 只清当前 Task 代际的 Primary 登记，避免 slot 重用继承旧 runtime_owned 状态。
 
 ```c
 void tu_primary_drop_owner(TuTask *owner)

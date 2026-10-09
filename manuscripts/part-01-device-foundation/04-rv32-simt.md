@@ -2,7 +2,7 @@
 
 > 本页 `tu-source mode=replace` 保留 U04 的 RV32 DISPATCH 历史文件片段，按 `part` 重放本章执行器；现行参考实现以 `examples/tutorial/reference/` 为准。
 
-## 目标：让 DMA 上传的指令字真正执行
+## DMA上传与执行
 
 U03 已证明开发版内核能把 guest RAM 数据经 PCI DMA 送入本卡 BAR2，再通过四槽环、fence 与 INTx 确认成功。U04 在 U03 模块基础上构建新的累计程序，增加 `GPGPU_CMD_DISPATCH`：固定构建器把两份真实 RV32 汇编编成指令字，内核经 U03 DMA 上传程序、参数、A/B/C 数据。QEMU 设备从 VRAM 取指并运行一个 32-lane 软件 warp，最后内核经 DMA 读回输出逐项核对。
 
@@ -18,7 +18,7 @@ SIMT 在这里指多个逻辑 lane 共享一个指令流，却各有私有寄存
 
 实现文件分布在 `examples/tutorial/development/kernel/dispatch.c`、`development/device/tu_simt.c/.h` 和同一设备源 `tu_device.c` 的 S04 分支。固定程序来自 `tests/gpu/vec_add.S`、`probe.S`；固定断言来自 `tests/kernel/stage04.c` 与 `tests/device/stage04.c`。development 须完成 U01–U03 前驱及本章 TODO 后以自己的构建和运行结果验收。S04 与之前单元仍是一份固件加一份独立 QEMU 设备，可分别在 1 卡或 6 卡拓扑下运行。
 
-## 先把 U03 的 DMA 环变成程序上传入口
+## DMA环程序上传
 
 本页所有 `tu-source` 路径仍相对 `examples/tutorial/development/`；本章目标为 `kernel/dispatch.c` 两段、`kernel/ring.c` 四段、`device/tu_simt.h` 一段、`device/tu_simt.c` 五段、`device/tu_device.c` 十段；同一路径的 part 按编号拼成完整文件，再覆盖已有开发版文件。`dispatch.c` 是新文件，`ring.c` 与 `tu_device.c` 则包含此前真实 DMA 路径及本章新增的 DISPATCH 分支，所以两者也完整展示，读者不必回到上一章另找缺失代码。构建器提供固定的 `tests/gpu/vec_add.S`、`probe.S` 和 RV32 到 ELF32、`.text` 二进制、RV64 只读 blob 的转换。先实现内核入口，使固定测试经 U03 DMA 上传代码、参数和输入。
 
@@ -113,7 +113,7 @@ int tu_dispatch_launch(TuRing *ring, u64 code_offset, u64 args_offset,
 
 `GPGPU_CMD_DISPATCH` 与 DMA 复用同一个 64 字节结构，但 `kernel_addr` 在这里是 VRAM 内的指令起点，`kernel_args` 是参数表位置。显式设置 y/z 维度为 1，零初始化留下其它未用位为零，设备端必须再次核查，不能只相信内核包装。这个阶段的 `geometry` 不接受其它 grid/block/shared 组合，固定测试中的 block=31 因此通过原始 MMIO 绕过内核包装送给设备验证。返回零仅表示 descriptor 已提交，仍要等 `tu_ring_wait` 看到同代成功 fence 才能读回结果。
 
-## 扩展现有环的提交白名单和 IRQ 原因
+## 环提交与IRQ原因
 
 U03 的 `ring.c` 只认物理 DMA；若此处只新增 `dispatch.c`，它的 DISPATCH 请求会在提交前被拒绝。下面四块拼成完整的 `development/kernel/ring.c`：原 DMA 检查原样保留，新增 opcode 只接受代码/参数在前 16 MiB、四字节对齐、grid1/block32/shared0 的组合。设备成功后会产生 KERNEL_DONE，内核也要启用对应 IRQ 位；这一位不是 U03 DMA_DONE 的别名。
 
@@ -316,7 +316,7 @@ DISPATCH 分支把 `kernel_addr` 和 `kernel_args` 当 BAR2 内的代码、参�
 
 完整环文件保留 U03 的 DMA 路径，并在相同提交入口增加第二种 opcode 白名单。DMA 仍受单页 guest 物理地址和环重叠检查；DISPATCH 的 `kernel_addr` 则按 VRAM 代码 offset 验证，不能错套物理 RAM 上下界。两种命令继续共用 generation、HEAD/TAIL 占用、release、doorbell 和 `tu_ring_wait`。负例直接写原始 MMIO，仍由下一节的设备解码二次把关，不能仅靠内核条件通过。
 
-## 给设备新增真正逐指令执行的 RV32 子集
+## RV32逐指令执行
 
 新增头文件 `development/device/tu_simt.h`，让设备 ring 只依赖一个返回成功/失败的解释器接口。`issues` 在 U04 只是局部诊断状态，没有新增公开 MMIO 统计寄存器；U05 才定义分歧观察面。头文件包含共享 64 字节命令结构，解释器入参是本卡 VRAM backing、容量和当前 descriptor，而不是 host 端 A/B/C 数组。
 
@@ -546,7 +546,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
 
 ADD/SUB 的选择只由合法 funct7 决定，JAL 把原下一 PC 写回非零 rd，CSR 返回该 lane 的逻辑编号。x0 写回被丢弃且每次执行后保持零，probe 中显式 `addi x0,x0,123` 才不能污染 SUB 输入。全部 lane 完成一条指令后公共 PC 才更新，故这不是“lane0 跑完整程序再跑 lane1”的串行解释器。若 128 次内没遇到 EBREAK，返回 false 交由设备记录 KERNEL_FAULT，不给无限循环成功 fence。
 
-## 把 DISPATCH 接回同一设备环
+## DISPATCH环提交
 
 解释器只返回执行结果，不能自己直接修改 ring fence；U03 的设备 `tu_ring_tick` 是唯一退休命令的位置。下面十块依次拼成完整 `development/device/tu_device.c`，其中保留 U03 的 BAR、DMA 与 IRQ 路径，并加入 `tu_simt.h`、每卡解释器统计和 DISPATCH 分支。每次 DISPATCH 先验版本与严格递增 seq，再执行来自本卡 VRAM 的代码；true 才置 KERNEL_DONE，并沿共同尾部更新 last/completed 后刷新 INTx。false 则记录 KERNEL_FAULT/fault_seq 并停止消费，更高 seq 不能越过错误退休。
 
@@ -1047,7 +1047,7 @@ type_init(tu_device_register)
 
 新增分支不删除 U03 的 DMA 分支，程序代码和输入才可以继续经 PCI DMA 上传。`tu_simt_execute` 不接收 host A/B/C 指针，只拿本卡 `vram_ptr`、BAR2 容量和 descriptor，避免设备 C 直接代算固定答案。成功时先置 KERNEL_DONE 原因，随后共同尾部写成功 fence，最后让外部 INTx 反映 status 与 enable；不能把 HEAD 已进视为 kernel 成功。reset 会清解释器局部统计与旧中断状态；当前没有独立 worker，退出 BH 的生命周期仍由 U03 设备代码负责。
 
-## 从 RV32 源到 VRAM 指令，不跳过任何身份
+## RV32至VRAM指令
 
 构建器对两份 `.S` 使用 `-march=rv32i_zicsr -mabi=ilp32`，各自链接 ELF32，再只抽 `.text` 为原始二进制，最后以 `.incbin` 放入 RV64 内核只读数据。当前 vec_add 的 14 条 32 位指令是 56 字节，probe 的 13 条是 52 字节；大小和哈希应以本轮 `gpu-blobs.json` 为准。设备不解析 ELF header，也不会执行 RV64 内核指令；它从 `kernel_addr` 指定的 BAR2 偏移开始按小端读取每个 32 位指令字。
 
@@ -1077,7 +1077,7 @@ _start:
 
 表中 BAR2 数值是本卡显存的相对偏移；CPU 虚拟指针、GPUVA 和 BO handle 分属其它地址域。descriptor 在 DMA opcode 下用 `kernel_addr` 存 guest 物理地址，在 DISPATCH opcode 下用它存代码 VRAM offset；先识别 opcode 再解释字段。参数表三个 u32 是设备数据，若误填 `page.phys_addr`，解释器会按 VRAM 偏移访问错误位置。所有正向偏移都在 U02 已映射的前 16 MiB，且避开 U03 的 `0x10000` 命令环。
 
-## 正向路径由 DMA 上传并回读
+## DMA上传与回读
 
 `reference/kernel/dispatch.c:tu_dma_transfer` 复用 U03 的 `tu_ring_submit` 和 `tu_ring_wait`。`tu_dispatch_upload` 为程序字节单独申请一页 staging RAM，把指令复制到 CPU 地址，经 H2D 描述符送进 BAR2；成功 fence 后才释放。固定测试的数据 staging 页由 `tu_test_stage04` 持有：参数、A/B 与初始 C 依次 H2D，DISPATCH 后 C 和 probe 输出 D2H，再从 CPU 页复制进本地数组比较。负例通过直接写 BAR2 注入坏指令检查设备拒绝；正向验收始终核对 H2D 上传、DISPATCH 与 D2H 回读。
 
@@ -1114,7 +1114,7 @@ return tu_ring_submit(ring, &command, seqno);
 
 这是 `reference/kernel/dispatch.c` 的主要字段；未写字段由零初始化留为 0。`kernel_addr` 与 `kernel_args` 在当前内核提交子集要求四字节对齐、落在 CPU 已映射的 BAR2 前 16 MiB；设备解释器再次检查 32 位可表示和指令/数据访问边界。没有 GPUVA 页表、context 或用户流，不能把固定几何和 `flags=0` 解释成已支持这些功能。旧 U03 DMA 命令在同一环继续工作，S04 的累计构建会先跑 U03 固定测试。
 
-## U04 的同 PC 执行与 32 组私有寄存器
+## 同PC与私有寄存器
 
 本页新增的 `development/device/tu_simt.c` 用 `regs[32][32]` 保存每个 lane 的 x0..x31，却只保存一个公共 `pc`。独立 `UNIT=04` 镜像因此要求这三十二个 lane 同步经过受支持的指令子集，外层最多取解执行 128 条指令。每组寄存器独立计算 LW/SW 有效地址并检查对齐和 BAR2 范围；任一 lane 失败会让整条 dispatch 失败，此前写入不承诺回滚。U05 将另行加入分歧路径和不同预算，不能把后续编译配置的状态反写进本阶段代码。
 
@@ -1134,7 +1134,7 @@ return tu_ring_submit(ring, &command, seqno);
 
 [RISC-V RV32I 规范](https://docs.riscv.org/reference/isa/v20260120/unpriv/rv32.html)是 32 位寄存器、x0、立即数与整数指令编码的依据。U04 采用正文列明的子集，并约定 32-lane 公共 PC、`mhartid` 返回 lane 号、EBREAK 结束 dispatch。设备把 EBREAK 当作程序完成标记，错误编码则走 KERNEL_FAULT；这一执行合同由固定程序和负例共同验收。
 
-### 一次取指怎样作用于三十二组状态
+### 取指与32组状态
 
 以 vec_add 的 `csrrs t0,mhartid,x0` 为例，公共 PC 先从 BAR2 取到一个 32 位指令字，解出 opcode、funct3、rs1 和 CSR 号。设备在同一条指令上循环 lane=0..31，把当前 lane 编号写入各自的 `t0`，随后公共 PC 才前进 4。下一条移位指令也只取一次，但会分别读取每组 `t0`，于是得到 0、4、8……124 的字节偏移。若把外层循环改成“lane 0 完整跑到 EBREAK，再跑 lane 1”，某些输出可能仍碰巧相同，却不再满足当前公共 PC 的执行模型。
 
@@ -1160,7 +1160,7 @@ RV32 寄存器和内存字都按 32 位无符号位型计算，负立即数是�
 
 表里 `A+124` 是 VRAM 偏移的算术结果，设备由参数表和 lane 索引计算该位置。若某项参数表放错地址，三十二个 lane 可能同时访问另一块合法 VRAM，因此正向逐项核对数值。U04 使用公共 PC 和 JAL 目标；条件 branch opcode 在本级返回 KERNEL_FAULT。每 lane PC 与分歧汇合由 U05 加入。
 
-## 两个真实程序给出不同的答案约束
+## 双程序答案约束
 
 `vec_add.S` 对每个 lane 从 A/B 分别 LW，再 ADD 后 SW 到 C。测试每卡跑两轮：`A[i]=ordinal*1000+round*101+i`，`B[i]=round*17+63+3*i`，C 起始为 `0xdeadbeef`。因此期望 `C[i]=ordinal*1000+round*118+63+4*i`；不同 lane、轮次、卡号都影响值，不能用同一个常数填满 C 通过。两轮数据与第二程序都走相同的 DMA→DISPATCH→DMA 链。
 
@@ -1189,7 +1189,7 @@ add  t1, t1, t2
 
 这是 `tests/gpu/probe.S` 的运算核心，`t0` 先由 `CSRRS mhartid` 得到 lane 编号。若 x0 被错误写成 123，SUB 会改变所有结果；若负立即数或移位编码实现错，逐项比较会在具体 lane 失败。程序的 SW 与 vec_add 使用同一 VRAM 边界检查。测试不只要求程序返回，还要求每个输出与 u32 公式一致，避免误把 EBREAK 当“运算自动正确”。
 
-## KERNEL_DONE 与九类负例约束成功边界
+## KERNEL_DONE成功边界
 
 设备成功 dispatch 后设置 KERNEL_DONE 状态，再在成功 fence 写完后更新外部 INTx；U04 内核 ring 初始化把这一 IRQ 位加入 enable。正向测试上传代码后先 ACK 之前的 DMA_DONE，再将 mask 设成 KERNEL_DONE|ERROR、记录本卡 IRQ hit；随后执行 vec_add 两轮和 probe，要求计数增长。ACK 与 mask 将本次观测限定为 Kernel 完成中断，D2H 数值比较独立验证计算结果。
 
@@ -1206,7 +1206,7 @@ add  t1, t1, t2
 
 这张表合并了九个实际负例类型，没有把多个拓扑当作额外程序。某 lane 出错前较早 lane 的 SW 可能已写 VRAM，本阶段没有事务回滚；保证的是 fault 后不发布成功 fence，且旧 generation/错误可由内核观察。每个坏命令后 reset 到新 generation，避免第一条留下的 sticky error 令后八条假通过。若 reset 确认失败，测试保留 DMA staging 页并打印清理失败，不能把 timeout 当安全释放证据。
 
-### 故障必须经同一环返回，而不是在测试里直接判失败
+### 故障经命令环返回
 
 固定设备测试先确认 U03 ring 已经排空，然后把一条坏 DISPATCH 写进真实槽并敲 doorbell。测试记录提交前的 completed fence，等设备报告 KERNEL_FAULT 后比对 fault_seq 和本次 seq，同时要求 completed 没有前进；`tu_ring_wait` 对同一个 seq 也必须非零。只有四项同时成立，才说明错误穿过 descriptor 发布、BH 取指和 ring 完成协议，而非固定测试自己看到一个坏参数就直接返回 -1。
 
@@ -1224,11 +1224,11 @@ reset() -> generation changes
 
 开发版实现可按“先接受 descriptor、再建 regs/pc、再逐指令执行、最后仅 EBREAK 成功”的顺序检查。对于一个合法 LW/SW，计算有效地址以后先验对齐与 `at+4` 是否在 4 GiB backing 内，才访问四个字节；不能在读出宿主数组值后才决定越界。对 opcode 0x13 的 shift，funct7 必须为当前支持的编码，移位量来自指令的五位 shamt。对于 CSR，只认 `CSRRS rd,mhartid,x0`，不能把任意 CSR 编码都转成 lane 值。上述拒绝点分别能被固定的错误编码和数据地址负例触达。
 
-### 清理时把代码上传页和测试页分开追踪
+### 上传页与测试页清理
 
 程序上传 helper 独自申请 staging 页，因此它在成功 fence 后可释放自己的页；失败时先 reset 并确认 generation，若确认失败则保留那页。`tu_test_stage04` 的 A/B/C 与参数暂存页由固定测试持有，退出时要对所有曾参与的有效 ring 逐一 reset，全部确认以后才能释放。两种页分别由 helper 和固定测试持有，六卡中途失败时也按各自 ring 的 quiet 状态回收。本章固定门禁覆盖正常执行和受控故障后的资源收尾。
 
-### 取指、访存与回读怎样闭合
+### 取指访存与回读
 
 对照实现中 `tu_simt_execute` 接受的是 `uint8_t *vram`、容量和一条 `GPGPUCommand`，而不是 A/B/C 三个 host 数组。它先对 descriptor 的 version、opcode、flags、几何、shared 字段和代码/参数偏移做边界检查，再从 VRAM 取出指令字。输入值也要经 RV32 的 LW 从 VRAM 读到各 lane 寄存器，输出由 SW 写回 VRAM；CPU 只能在 D2H 后从 staging 页比较。这些跨层步骤使“设备端调用一个 host `for(i) C[i]=A[i]+B[i]`”既不符合函数输入，也不能解释 probe 的额外操作。
 

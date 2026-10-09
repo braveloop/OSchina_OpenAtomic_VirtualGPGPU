@@ -2,7 +2,7 @@
 
 [U31](31-managed-address-space.md)–[U34](34-warp-fault-resume.md) 已分别建立同数值地址、CPU 回访、GPU fault snapshot 与 Warp WAITING；U35 将它们接成单 Context 内最多八个 64 KiB 对象的迁移闭环。Kernel 提交建立 GPU lease 并撤销 CPU 的 16 个 4 KiB PTE；真实 GPU R/W fault 后以 4 KiB DMA 片段 H2D，发布 fault-owned leaf 并 RESUME。CPU 回访等待已接纳执行 quiet，再撤销 GPU leaf、D2H 和恢复 CPU PTE；任一失败保留 backing 与明确 residency/POISONED 状态。
 
-## 对象身份、锁边界与初始资源
+## 对象身份与锁边界
 
 `TuManagedObject` 把 Task owner、Context handle、BO backing、CPU RAM、GPUVA、device、代际和 residency 绑定在一起。CPU fault 若需等待 Ring 则不持长锁，设备 mailbox 的等待由 worker mutex/condition 保护。POISONED 对象继续持有 backing，直到设备 quiet 且 fail-stop/recovery 路径可安全归还。
 
@@ -499,7 +499,7 @@ int tu_managed_drop_owner(TuTask *owner)
 #if TU_UNIT >= 35
 ```
 
-## 提交前租约、按需服务与幂等性
+## 租约服务与幂等性
 
 `tu_managed_submit_begin` 在实际 Ring acceptance 前撤销所属 Context 的 CPU PTE；若 acceptance 失败，`submit_end` 恢复原 PTE，若成功则记录完整 reset-generation-scoped seqno。服务入口再次核对 owner、Context、VA/page、访问、token、seqno 和 reset generation；错误 token 或外来 Task 不产生 DMA。对已迁移的同一有效页只重发 leaf/invalidate/RESUME，不重复 H2D。
 
@@ -631,7 +631,7 @@ int tu_managed_gpu_fault_service(TuTask *owner, u64 handle,
 #endif
 ```
 
-## 设备故障服务 DMA 与 KMD 发布
+## 故障DMA与KMD发布
 
 正常 DMA 命令排入全局 Ring，等待中 Warp 卡住完成前缀，所以 U35 的 fault service 不能借普通 `tu_bo_transfer_wait`。设备复用已验证的 PCI payload 与形状检查，但走仅在匹配 WAIT token、Managed-invalid leaf、同页 backing 上开放的私有 MMIO；每次最多 4 KiB，既不占 Ring 槽，也不制造 Copy Engine trace。任一片段失败保持 leaf invalid，并 ABORT。
 

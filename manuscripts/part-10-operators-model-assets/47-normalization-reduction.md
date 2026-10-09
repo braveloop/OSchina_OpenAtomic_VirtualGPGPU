@@ -2,7 +2,7 @@
 
 [U46](46-gemv-kernel.md) 让一个 lane 沿行优先权重累计一个输出列；U47 要解决输出之间共享的统计量。RMSNorm 需要整条向量的平方均值，单个线程无法独立取得它。固定程序在私有 RV32 设备上使用 CTA 共享内存和屏障归约，再以 FDIV.S、FSQRT.S 完成归一化。正文沿固定输入、GPU 汇编、SoftFloat、SIMT 译码和前驱回归说明这一计算链。
 
-## 1. 为什么需要 CTA 归约
+## 1. CTA归约机制
 
 RMSNorm 先计算 `mean(x²)`，再对每个元素应用 `x_i * gamma_i / sqrt(mean(x²)+epsilon)`。一个输出线程可独立完成最后乘法，但均方依赖全向量，因此 U47 让 128 个线程先各自累加部分平方，再通过 CTA 共享内存合并。CTA 是同一线程块，Warp 是其中 32 个 lane 的执行组；本私有设备每 CTA 最多四个 Warp。共享字节只在同一 CTA 生命周期内有效，不能跨派发保存模型状态。
 
@@ -837,7 +837,7 @@ static int tu_u06_probe(TuRing *ring, DmaBuffer *page, u32 card,
 
 U06 测试将不同 Warp 的数据互换并检查多代屏障后的结果，U47 则以树归约使用同一共享机制。两组输入和形状不同，累计镜像重新运行前驱以覆盖交换与归约。U47 首轮故障定位到 launch geometry 漏申领共享字节，修正后又通过逐槽取址诊断定位两个 LDS.W 的基址混用。
 
-## 5. 上传、错误与可复现结果
+## 5. 上传错误与结果
 
 客体 CPU 用原始 FP32 位型准备输入，Ring 经 DMA 把数组复制到 GPU 可见地址。任何上传、派发、等待、回读或位型检查失败都会走统一复位路径，不会留下伪成功结果。服务器上运行 `make -C examples/tutorial UNIT=47 PROFILE=reference DEVICES=1 run` 与 `DEVICES=6 run`，应分别看到 48 个累计 PASS 标记；development 只做构建或继续补 TODO。还应单独复跑 U08 单卡与六卡，核对 FP 扩展前后的旧数值与 flags。
 

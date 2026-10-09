@@ -991,7 +991,7 @@ static int tu_bo_zero(TuBo *bo, u32 card, bool recover)
 
 资源生命周期比矩阵大小短：一条边只占用完成前所需的 Stream 与窗口。围绕BO 的 owner、设备序号和 arena 状态的代码使这段生命周期可追踪。不同卡的 BO 不能被同一 Context 混用，临时对象不能延续到下一条边。新建与销毁都要保持卡本地容量不变解释了为何现有容量已足够。
 
-## 运行结果怎样解释
+## 运行结果解释
 
 在服务器分别运行 python3 examples/tutorial/run.py --unit 43 --profile reference --devices 1 和 --devices 6。前者应有 44 个累计标记，并打印 ordered-pairs=1；后者同样有 44 个累计标记，摘要应是 TU U43 CHECK ordered-pairs=30 source-once=1 host-staged=1。三十不是六卡发现数量的替代品：外层还检查六条 BDF 和所有前驱标记。development 的 transport.c 只保留独立 TODO/NOT_SUPPORTED 骨架，build-only 合格不能写成数据交换合格。
 
