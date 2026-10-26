@@ -1,6 +1,6 @@
 #include "bo.h"
 
-/* U12: fill in owner-bound backing, DMA lifetime and exact release. */
+/* U14: fill in owner-bound backing, DMA lifetime and exact release. */
 int tu_bo_init(void)
 {
     return TU_UAPI_NOT_SUPPORTED;
@@ -58,7 +58,7 @@ u64 tu_bo_free_bytes(u32 device)
     return ~(u64)0;
 }
 
-#if TU_UNIT >= 14
+#if TU_UNIT >= 16
 int tu_bo_backing_alloc(u32 device, u64 bytes, u64 *vram_offset)
 {
     (void)device; (void)bytes; (void)vram_offset;
@@ -92,7 +92,7 @@ void tu_bo_map_release(TuBo *token)
 }
 #endif
 
-#if TU_UNIT >= 20
+#if TU_UNIT >= 29
 int tu_bo_module_create(TuTask *owner, u64 context_handle, u64 bytes,
                         u64 *handle)
 {
@@ -121,7 +121,7 @@ int tu_bo_owner_preflight(TuTask *owner)
 }
 #endif
 
-#if TU_UNIT >= 24
+#if TU_UNIT >= 33
 int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
                        u64 offset, u64 bytes, TuBoCopyLease *lease)
 {
@@ -143,13 +143,13 @@ void tu_bo_copy_release(TuBoCopyLease *lease)
 {
     (void)lease;
 }
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
                               u64 physical, u64 bytes, TuBoCopyLease *lease)
 {
     (void)owner; (void)context; (void)bo; (void)physical;
     (void)bytes; (void)lease;
-    return TU_UAPI_NOT_SUPPORTED; /* U26: retain the mapped BO separately. */
+    return TU_UAPI_NOT_SUPPORTED; /* U35: retain the mapped BO separately. */
 }
 
 int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
@@ -158,12 +158,12 @@ int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
 {
     (void)source; (void)destination; (void)source_va;
     (void)destination_va; (void)bytes; (void)context_slot; (void)transfer;
-    return TU_UAPI_NOT_SUPPORTED; /* U26: publish a VM D2D descriptor. */
+    return TU_UAPI_NOT_SUPPORTED; /* U35: publish a VM D2D descriptor. */
 }
 #endif
 #endif
 
-#if TU_UNIT >= 29
+#if TU_UNIT >= 17
 int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
                        TuPool *pool, u64 *handle)
 {
@@ -202,11 +202,11 @@ int tu_bo_pool_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
     return TU_UAPI_NOT_SUPPORTED;
 }
 #endif
-#if TU_UNIT >= 51
+#if TU_UNIT >= 53
 int tu_bo_rebase_idle_card(u32 device)
 {
     (void)device;
-    /* TODO U51: restore the BO Ring generation before a new Context. */
+    /* TODO U53: restore the BO Ring generation before a new Context. */
     return -1;
 }
 #endif

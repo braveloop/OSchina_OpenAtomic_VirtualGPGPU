@@ -3,20 +3,20 @@
 
 #include "context.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 29
+#if TU_UNIT >= 17
 #include "pool.h"
 #endif
 
 #define TU_BO_CAPACITY 64U
 #define TU_BO_GRANULARITY 65536ULL
 #define TU_BO_RESERVED_BYTES 0x200000ULL
-#if TU_UNIT >= 20
+#if TU_UNIT >= 29
 #define TU_BO_ROLE_PUBLIC 0U
 #define TU_BO_ROLE_MODULE_CODE 1U
 #define TU_BO_ROLE_MODULE_PARAMS 2U
-#if TU_UNIT >= 29
-#define TU_BO_ROLE_POOL 3U
 #endif
+#if TU_UNIT >= 17
+#define TU_BO_ROLE_POOL 3U
 #endif
 
 typedef struct TuBo TuBo;
@@ -27,7 +27,7 @@ typedef struct TuBoTransfer {
     u64 seqno;
     bool submitted;
     bool quiet;
-#if TU_UNIT >= 27
+#if TU_UNIT >= 36
     TuEngineTicket engine_ticket;
 #endif
 } TuBoTransfer;
@@ -44,7 +44,7 @@ int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
                     u64 offset, u64 user_va, u64 bytes, u32 direction);
 int tu_bo_drop_owner(TuTask *owner);
 u64 tu_bo_free_bytes(u32 device);
-#if TU_UNIT >= 14
+#if TU_UNIT >= 16
 int tu_bo_backing_alloc(u32 device, u64 bytes, u64 *vram_offset);
 int tu_bo_backing_free(u32 device, u64 vram_offset, u64 bytes);
 TuRing *tu_bo_device_ring(u32 device);
@@ -52,7 +52,7 @@ int tu_bo_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
                       u64 offset, u64 bytes, TuBo **token,
                       u64 *vram_offset);
 void tu_bo_map_release(TuBo *token);
-#if TU_UNIT >= 29
+#if TU_UNIT >= 17
 int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
                        TuPool *pool, u64 *handle);
 int tu_bo_pool_destroy(TuTask *owner, u64 context_handle, u64 handle,
@@ -65,7 +65,7 @@ int tu_bo_pool_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
                             TuBo **token, u64 *vram_offset);
 #endif
 #endif
-#if TU_UNIT >= 20
+#if TU_UNIT >= 29
 int tu_bo_module_create(TuTask *owner, u64 context_handle, u64 bytes,
                         u64 *handle);
 int tu_bo_module_mark(TuTask *owner, u64 context_handle, u64 handle,
@@ -75,7 +75,7 @@ int tu_bo_module_destroy(TuTask *owner, u64 context_handle, u64 handle,
 int tu_bo_owner_preflight(TuTask *owner);
 #endif
 
-#if TU_UNIT >= 24
+#if TU_UNIT >= 33
 typedef struct TuBoCopyLease {
     TuBo *bo;
     TuRing *ring;
@@ -90,7 +90,7 @@ int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
                       u64 guest_phys, u32 bytes, bool from_vram,
                       TuBoTransfer *transfer);
 void tu_bo_copy_release(TuBoCopyLease *lease);
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
                               u64 physical, u64 bytes, TuBoCopyLease *lease);
 int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,

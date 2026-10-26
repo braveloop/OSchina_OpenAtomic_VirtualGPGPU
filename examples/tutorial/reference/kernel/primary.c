@@ -4,20 +4,23 @@
 #include "gpu_vm.h"
 #include "gpuva.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 #include "module.h"
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 #include "pool.h"
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_28
+#include "managed.h"
+#endif
+#if TU_HAS_UNIT_38
 #include "graph.h"
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
 #include "stream.h"
-#if TU_UNIT >= 22
-#include "event.h"
 #endif
+#if TU_HAS_UNIT_31
+#include "event.h"
 #endif
 #include <rvos/mmio.h>
 
@@ -193,24 +196,28 @@ static int tu_primary_scope_reset(TuTask *owner, u32 device,
     if (tu_context_resource_epoch(context) == ~(u64)0)
         return TU_UAPI_NO_MEMORY;
     status = TU_UAPI_OK;
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     status = tu_graph_scope_preflight(context);
 #endif
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     if (status == TU_UAPI_OK)
         status = tu_event_scope_preflight(context);
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
     if (status == TU_UAPI_OK)
         status = tu_stream_scope_preflight(context);
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (status == TU_UAPI_OK)
         status = tu_module_scope_preflight(context);
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (status == TU_UAPI_OK)
         status = tu_pool_scope_preflight(context);
+#endif
+#if TU_HAS_UNIT_28
+    if (status == TU_UAPI_OK)
+        status = tu_managed_scope_preflight(owner, record->handle);
 #endif
     if (status == TU_UAPI_OK)
         status = tu_fence_scope_preflight(context);
@@ -218,7 +225,7 @@ static int tu_primary_scope_reset(TuTask *owner, u32 device,
         status = tu_gpu_vm_scope_preflight(context);
     if (status == TU_UAPI_OK)
         status = tu_bo_scope_preflight(context);
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
     if (status == TU_UAPI_OK && tu_stream_device_busy(device))
         status = TU_UAPI_BUSY;
 #endif
@@ -227,28 +234,28 @@ static int tu_primary_scope_reset(TuTask *owner, u32 device,
     if (status != TU_UAPI_OK)
         return status;
     /* No physical Reset, owner-wide sweep, progress, or recovery path. */
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     status = tu_graph_scope_drop(context);
     if (status != TU_UAPI_OK)
         return status;
 #endif
-#if TU_UNIT >= 21
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     status = tu_event_scope_drop(context);
     if (status != TU_UAPI_OK)
         return status;
 #endif
+#if TU_HAS_UNIT_18
     status = tu_stream_scope_drop(context);
     if (status != TU_UAPI_OK)
         return status;
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     status = tu_module_scope_drop(context);
     if (status != TU_UAPI_OK)
         return status;
 #endif
     status = tu_fence_scope_drop(context);
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (status == TU_UAPI_OK)
         status = tu_pool_scope_drop(context);
 #endif

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fresh production Qwen gate for the cumulative U57/U58 reference runs."""
+"""Fresh production Qwen gate for the cumulative U59/U60 reference runs."""
 
 import argparse
 import fcntl
@@ -253,7 +253,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=["correctness", "performance"],
                         default="correctness")
-    parser.add_argument("--unit", choices=["57", "58"])
+    parser.add_argument("--unit", choices=["59", "60"])
     parser.add_argument("--devices", type=int, choices=[1, 6], required=True)
     parser.add_argument("--trace", type=int, choices=[0, 1])
     parser.add_argument("--tutorial-source")

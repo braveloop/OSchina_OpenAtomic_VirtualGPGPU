@@ -71,7 +71,7 @@ typedef struct TuGraph {
     TuGraphNode nodes[TU_GRAPH_NODE_LIMIT];
 } TuGraph;
 
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 typedef struct TuGraphResource {
     TuModule *module;
     TuHostPin *pin;
@@ -123,7 +123,7 @@ typedef struct TuGraphExec {
     TuGraphVersion banks[2];
 } TuGraphExec;
 
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
 typedef enum TuGraphJobState {
     TU_GRAPH_JOB_PREPARED,
     TU_GRAPH_JOB_SUBMITTED,
@@ -531,7 +531,7 @@ int tu_graph_destroy(TuTask *owner, u64 handle)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 static TuGraphExec *tu_graph_exec_owned(TuTask *owner, u64 handle)
 {
     u32 slot = (u32)handle;
@@ -894,7 +894,7 @@ static int tu_graph_version_compile(TuGraphExec *exec,
 
 int tu_graph_instantiate(TuTask *owner, u64 graph, u64 *exec)
 {
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
     TuGraph *source = tu_graph_owned(owner, graph);
     TuGraphExec *candidate = NULL;
     TuContext *context;
@@ -965,7 +965,7 @@ int tu_graph_instantiate(TuTask *owner, u64 graph, u64 *exec)
 
 int tu_graph_launch(TuTask *owner, u64 exec, u64 stream)
 {
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
     return tu_stream_graph_launch_async(owner, exec, stream);
 #else
     (void)owner; (void)exec; (void)stream;
@@ -975,7 +975,7 @@ int tu_graph_launch(TuTask *owner, u64 exec, u64 stream)
 
 int tu_graph_exec_update(TuTask *owner, u64 exec, u64 graph)
 {
-#if TU_UNIT >= 40
+#if TU_HAS_UNIT_42
     TuGraphExec *target = tu_graph_exec_owned(owner, exec);
     TuGraph *source = tu_graph_owned(owner, graph);
     TuGraphVersion *version;
@@ -1035,7 +1035,7 @@ int tu_graph_exec_update(TuTask *owner, u64 exec, u64 graph)
 
 int tu_graph_exec_destroy(TuTask *owner, u64 exec)
 {
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
     TuGraphExec *target = tu_graph_exec_owned(owner, exec);
 
     if (!target)
@@ -1048,7 +1048,7 @@ int tu_graph_exec_destroy(TuTask *owner, u64 exec)
 #endif
 }
 
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
 static TuGraphJob *tu_graph_job_get(u64 handle)
 {
     u32 slot = (u32)handle;
@@ -1148,7 +1148,7 @@ int tu_graph_job_start(u64 handle)
     TuRing *ring;
     TuFence *fence;
     u64 fence_handle;
-#if TU_UNIT >= 39
+#if TU_HAS_UNIT_41
     u32 revoked_mask = 0;
 #endif
     int status;
@@ -1176,7 +1176,7 @@ int tu_graph_job_start(u64 handle)
         (void)tu_graph_job_finish(job, status);
         return TU_UAPI_OK;
     }
-#if TU_UNIT >= 39
+#if TU_HAS_UNIT_41
     status = tu_managed_submit_begin(job->owner, exec->context_handle,
                                       &revoked_mask);
     if (status != TU_UAPI_OK) {
@@ -1225,7 +1225,7 @@ int tu_graph_job_start(u64 handle)
         return TU_UAPI_OK;
     }
     job->state = TU_GRAPH_JOB_SUBMITTED;
-#if TU_UNIT >= 39
+#if TU_HAS_UNIT_41
     tu_fence_arm_ring(fence, ring, job->seqno);
     job->fence_handle = fence_handle;
     job->execution_hold = false; /* Ring Fence owns the VM hold now. */
@@ -1246,7 +1246,7 @@ int tu_graph_job_poll(u64 handle)
         return job->result;
     if (job->state == TU_GRAPH_JOB_PREPARED)
         return TU_UAPI_NOT_READY;
-#if TU_UNIT >= 39
+#if TU_HAS_UNIT_41
     status = tu_fence_observe_ring(job->owner, job->fence_handle);
 #else
     status = tu_ring_poll(tu_bo_device_ring(job->exec->device), job->seqno);
@@ -1297,7 +1297,7 @@ int tu_graph_drop_owner(TuTask *owner)
 {
     if (!owner)
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
     for (u32 i = 0; i < TU_GRAPH_EXEC_CAPACITY; ++i) {
         TuGraphExec *exec = &tu_graph_execs[i];
 
@@ -1319,7 +1319,7 @@ int tu_graph_drop_owner(TuTask *owner)
 
 int tu_graph_scope_preflight(TuContext *context)
 {
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
     for (u32 i = 0; i < TU_GRAPH_EXEC_CAPACITY; ++i)
         if (tu_graph_execs[i].active &&
             tu_graph_execs[i].context == context &&
@@ -1333,7 +1333,7 @@ int tu_graph_scope_preflight(TuContext *context)
 
 int tu_graph_scope_drop(TuContext *context)
 {
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
     for (u32 i = 0; i < TU_GRAPH_EXEC_CAPACITY; ++i)
         if (tu_graph_execs[i].active &&
             tu_graph_execs[i].context == context &&

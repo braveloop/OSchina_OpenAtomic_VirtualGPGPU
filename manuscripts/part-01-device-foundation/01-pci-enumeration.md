@@ -1,14 +1,19 @@
-# U01：从 PCI 配置空间发现设备并分配 BAR
+# 第01章：PCI枚举与BAR分配实现
 
-> 本页 `tu-source mode=replace` 按 `part` 保存 U01 时的 `pci.c` 与 `tu_device.c` 完整片段，用于重放本章 bus 0 枚举和 BAR 分配；现行参考实现以 `examples/tutorial/reference/` 为准。
+> [U00](../preparation.md) 已经完成 RV64 CPU、OpenSBI 和 RVOS 的基本启动。U01 需要修改 `examples/tutorial/development/kernel/pci.c` 和 `examples/tutorial/development/device/tu_device.c`：前者在 RVOS 内核侧扫描 PCI 总线、识别设备并分配 BAR，后者在 QEMU 侧创建虚拟 GPGPU PCI 设备。
 
-> 前驱是 [U00](../preparation.md) 的 CPU/SBI 启动程序。本节分别替换 `examples/tutorial/development/kernel/pci.c` 与 `examples/tutorial/development/device/tu_device.c`；固定消费者是 `tests/kernel/stage01.c` 和 `tests/device/stage01.c`。完成后运行 `make -C examples/tutorial run UNIT=01 PROFILE=development DEVICES=1`，再以 `DEVICES=6` 检查多卡地址；下一步是 [U02](02-sv39-vram.md) 的 Sv39 映射与 BAR2 backing。
+> `examples/tutorial/tests/kernel/stage01.c` 和 `examples/tutorial/tests/device/stage01.c` 是固定测试，不应该修改。完成后先用一张虚拟 GPGPU 验证，再用六张验证设备隔离和 BAR 地址分配；下一步是 [U02](02-sv39-vram.md)，将 BAR2 对应的显存窗口映射进 RVOS 地址空间。
 
 ## 本单元的可运行结果
 
-U00 已证明开发版 RV64 内核通过本仓库固件进入 `os_main`，并用真实入口参数通过固定测试。U01 沿用那一份 CPU 启动链，在独立构建的 QEMU `rscvos` 机器上挂载 `tu-device`，新增内核 PCI 枚举与设备端 QOM 注册。一次 `UNIT=01` 运行会先通过 S00，再发现实际挂载的一张或六张卡、为每张卡分配 BAR，并由固定测试核对配置空间读回；它不执行 DMA、GPU 指令或用户程序。
+U01 沿用 U00 的启动环境，让 RVOS 发现 QEMU 虚拟 GPGPU 并分配 BAR 地址。PCI 配置空间保存设备身份和资源信息，BAR 保存设备窗口的起始地址和属性。内核通过 ECAM 读写配置，探测窗口容量后分配并写回物理地址。单卡和六卡测试检查设备数量与地址分配。
 
-PCI 配置空间是 CPU 识别外设身份和资源需求的一组标准寄存器。BAR（Base Address Register）公布设备所需地址窗口的大小与属性，再由系统写入起始地址；设备数据通过分配后的窗口访问。ECAM 把总线、设备、功能号及配置偏移拼成可读写的内存地址，本阶段内核扫描 bus 0。U01 在 Bare 模式下完成配置；U02 建立 Sv39 映射后才把 BAR0 数据读回纳入固定测试。
+从内核发现设备到访问设备窗口，可以按下面四步理解：
+
+1. 身份识别：内核通过 ECAM 读取 Vendor ID 和 Device ID，确认 `0x1234:0x1337` 的虚拟 `tu-device`。
+2. BAR 探测与分配：先关闭 IO/MEM 地址解码，再写全 1、读回大小 mask 并恢复原值；给 BAR0/2/4 分配满足大小和对齐要求的 guest 物理 MMIO 地址并回填，64 位 BAR 的高低槽成对处理。
+3. 使能内存地址解码：将 PCI Command 的 bit 1（Memory Space Enable）置 1，设备才响应已分配窗口的内存访问。
+4. CPU 访问设备：CPU 对 BAR 基址加偏移发起 MMIO，QEMU 的板级 PCI 主桥将访问路由到 `tu-device`；U02 建立 Sv39 后再验证 BAR0 数据读回。
 
 | 已提供或新增的源 | 本次职责 | 固定观察 |
 |---|---|---|
@@ -25,7 +30,7 @@ PCI 配置空间是 CPU 识别外设身份和资源需求的一组标准寄存�
 
 设备端 `TYPE_TU_DEVICE` 对应命令行 `-device tu-device`，QOM 的每个实例持有一个 `PCIDevice`、BAR MemoryRegion 与自己的状态。PCI class 在 realize 前声明 vendor `0x1234`、device `0x1337` 等身份；BAR0/2/4 的属性则由 realize 中的 `pci_register_bar` 注册，不能混成一处。内核不知道 QEMU C 对象地址，只能从配置空间的身份字段找到它。这是“设备注册”与“驱动发现”分工：前者决定端点如何响应 PCI 配置访问，后者在 guest 上做实际探测。
 
-接下来写入本阶段的 QEMU 端点，四块 `part=1/4` 到 `4/4` 依序拼接并替换 `examples/tutorial/development/device/tu_device.c`。U01 版本实现 PCI 身份与 BAR 声明，U02 加入显存 RAM，U03 加入 ring，U04 加入解释器。QOM realize 需要可工作的端点实现：保留 `error_setg(TODO...)` 会直接报错。第一块先声明每张卡的状态和只读控制信息。
+接下来写入本阶段的 QEMU 端点，四块 `part=1/4` 到 `4/4` 依序拼接并替换 `examples/tutorial/development/device/tu_device.c`。U01 版本实现 PCI 身份与 BAR 声明，U02 加入显存 RAM，U03 加入 ring，U06 加入解释器。QOM realize 需要可工作的端点实现：保留 `error_setg(TODO...)` 会直接报错。第一块先声明每张卡的状态和只读控制信息。
 
 ### 设备完整源码
 
@@ -190,11 +195,24 @@ static u64 tu_align_up(u64 value, u64 alignment)
 
 一个 function 的配置页为 4 KiB，所以 offset 取低 12 位；device 左移 15 位为每个 device 留八个 function 页面。`volatile` 保持配置访问可观察，各读写函数分别按 vendor 的 16 位与 BAR 的 32 位宽度对齐。当前板级拓扑扫描 bus 0；一张卡要求 BDF `0:1.0`，六张卡依次为 `0:1.0` 到 `0:6.0`。桥下递归枚举需要扩展扫描范围与资源分配规则。
 
+下表列出常见 Type 0 PCI 配置头前 64 字节中的字段，偏移均相对于当前 function 的配置页起点。内核按字段宽度调用上面的 8、16 或 32 位 ECAM 访问函数，先读身份和头类型，再探测、分配 BAR，最后设置 Command。每个 BAR 槽占 32 位；64 位 BAR 使用连续两槽保存同一个窗口的地址，例如 BAR0/1 或 BAR2/3，并非两个独立窗口。
+
+| 寄存器 | 偏移 | 宽度 | 说明 |
+|---|---:|---:|---|
+| Vendor ID | `0x00` | 16 位 | 厂商 ID |
+| Device ID | `0x02` | 16 位 | 设备 ID |
+| Command | `0x04` | 16 位 | 命令寄存器，bit 1 使能 MEM 地址解码 |
+| Status | `0x06` | 16 位 | 状态寄存器 |
+| Header Type | `0x0e` | 8 位 | 头类型与多功能标志 |
+| Interrupt Line | `0x3c` | 8 位 | 中断线编号 |
+| Interrupt Pin | `0x3d` | 8 位 | 中断引脚编号 |
+| BAR0–BAR5 | `0x10`–`0x24`，每隔 4 字节一槽 | 每槽 32 位 | 基地址寄存器；64 位窗口占连续两槽 |
+
 配置读取宽度也重要：vendor/device 和 Command 是 16 位，header type、interrupt pin 是 8 位，BAR 是 32 位。`pci.c` 将 offset 按访问宽度对齐，再从 ECAM 取值；如果把整个配置页复制为普通 RAM 快照，写 all-ones 探测 BAR 后可能读不到 QEMU 动态返回的 size mask。U01 对端点做的是标准配置访问，不需要先向 BAR0 发私有 GPU 命令。只有完成身份、BAR 分配与 MEM decode 后，后续设备窗口读写才有确定地址。
 
 ## BAR探测与解码
 
-枚举到目标卡后，`tu_pci_discover` 先保存 PCI Command，再关 IO/MEM decode，逐个 BAR 写全 1、读回 mask、恢复先前低/高值。64 位 BAR 需把两个 32 位读回拼成 64 位 mask；size 是非零 mask 的按位取反加 1。BAR 的 type/prefetch 标志位不是地址位，计算 size 前必须遮掉。完成 probe 后再决定低/高地址，不能把探测用全 1 留在设备上。
+枚举到目标卡后，`tu_pci_discover` 先保存 PCI Command，再关闭 IO/MEM 地址解码，避免探测写入被设备当成可访问的窗口地址。`tu_probe_bar` 对每个 BAR 写全 1、读回设备给出的大小掩码，再恢复原来的低槽和必要时的高槽；64 位 BAR 必须合并两个 32 位读数。计算容量时先遮掉 type/prefetch 标志位，再对非零掩码按位取反加 1；BAR 寄存器平时保存的是地址和标志，容量来自这次探测。探测完成后，分配函数才用得到的 size 决定写回哪个客体物理地址。
 
 <!-- tu-source unit=01 path=kernel/pci.c mode=replace part=2/4 -->
 ```c
@@ -230,7 +248,7 @@ static int tu_probe_bar(TuPciDevice *card, u32 index)
 ```
 <!-- /tu-source -->
 
-这块是 `tu_probe_bar` 的完整函数，IO 与 memory BAR 的属性掩码不同，不能把 `0xfffffff0` 套在所有 BAR 上。调用者在写全 1 前关 MEM/IO decode，函数在退出前恢复原 low/high，因此探测值不会留下成为设备地址。64 位 BAR 的高半必须连同低半一起参与 size 计算，返回 2 让外层跳过被占用的高槽。测试确认容量而非仅确认 `BAR2 != 0`：4 GiB mask 的高半若没读对，单卡也可能被错误缩成零或其它容量。
+`tu_probe_bar` 的输入是卡和 BAR 槽号，输出是 `card->bar[index]` 中的容量、宽度、IO 与 prefetch 属性，以及该资源占用的槽数。IO 与 memory BAR 的地址位掩码不同；调用者先关闭 MEM/IO decode，函数才写全 1 读取大小掩码，并在返回前恢复原 low/high。64 位 BAR 的高半参与容量计算，返回 2 使外层跳过同一资源占用的后一槽；BAR0/1 和 BAR2/3 因此各是一个窗口，不是四个窗口。测试检查探测出的容量：若 BAR2 的高半 mask 读错，4 GiB 可能被算成零或其它大小，即使其地址非零也不能通过。
 
 | 探测项目 | BAR0 | BAR2 | BAR4 |
 |---|---:|---:|---:|
@@ -239,7 +257,9 @@ static int tu_probe_bar(TuPciDevice *card, u32 index)
 | prefetch | 否 | 是 | 否 |
 | 内核是否作为 IO BAR | 否 | 否 | 否 |
 
-当前内核若读到 IO BAR、零容量或非二的幂容量，不应把它塞进 MMIO 地址游标。两根地址游标 `next32` 与 `next64` 分开推进，避免 4 GiB BAR 吃光低地址窗。`tu_align_up(cursor,size)` 让 BAR base 满足自身容量对齐，接着检查窗口上界和整数溢出，再写回 PCI BAR；不能先推进 cursor 再发现地址不够而留下半写状态。失败时当前发现函数返回零，固定测试把它解释成失败而不会打印虚假的卡数 PASS。
+`tu_probe_bar` 已把容量写入 `bar->size`，`tu_assign_bars` 接下来为每个已实现的 BAR 窗口选择互不重叠的客体物理 MMIO 地址，并写回 PCI 配置寄存器。例如首卡 BAR0 容量为 1 MiB，从低区 `0x40000000` 起分配后，CPU 可在 MEM decode 开启时通过 `[0x40000000,0x40100000)` 访问该设备窗口。BAR0/1 和 BAR2/3 各表示一个 64 位窗口，后一槽只保存地址高半，BAR4 则独占一个 32 位槽。容量为零表示该槽没有实现，函数直接跳过。
+
+`next32` 和 `next64` 都是 `u64` 类型的“下一可用地址”，分别指向低、高 MMIO 区。64 位且标记为允许预取（prefetch）的 BAR2 选择高区；64 位但非 prefetch 的 BAR0 与 32 位 BAR4 选择低区。选定区间后，函数先把下一可用地址向上对齐到 size 的整数倍，再确认对齐计算没有溢出且整个 `[address, address + size)` 落在窗口内。IO BAR、非二的幂容量、算术溢出或剩余空间不足均导致错误，检查未通过时不会写当前 BAR。
 
 <!-- tu-source unit=01 path=kernel/pci.c mode=replace part=3/4 -->
 ```c
@@ -280,11 +300,13 @@ static int tu_assign_bars(TuPciDevice *card, u64 *next32, u64 *next64)
 ```
 <!-- /tu-source -->
 
-函数通过 BAR 属性选择低或高游标：64 位且 prefetch 的 BAR2 进入高窗，其余 BAR0/4 进入低窗。地址先按自身容量对齐，再验证 `address+size` 落在对应窗口内，成功才写回配置空间和 `bar->addr`。`slots=2` 使 BAR0/2 的高半不再单独分配，这也是后面六卡高地址不别名的必要条件。当前函数遇到非法 IO BAR 或资源耗尽返回 -1；它不会自动回滚已经处理的其它卡，所以不能把固定拓扑通过夸成任意 PCI 冲突下的全局事务。
+内存 BAR 低 4 位保存 type/prefetch 等属性，对齐和完整区间检查通过后，函数把地址低 32 位与这些 flags 按位或，写入当前 BAR。若 `bar->is_64`，地址高 32 位写入后一槽，`slots=2` 使循环跳过这个槽，不把 BAR1/3 再当独立窗口分配。函数还保存 `bar->addr`，把所选区的 `*next` 更新为 `address+size`，所以下一窗口以及下一张卡都从已占用区间之后寻找地址。
+
+全部槽处理成功时 `tu_assign_bars` 返回 0；IO BAR、非二的幂容量、算术溢出或空间不足时返回 -1。`tu_pci_discover` 收到 -1 后恢复当前卡的原 Command 并返回 0，让固定测试拒绝本次枚举。此前已经写回的 BAR 和处理过的卡不会撤回，因此返回 0 不能被理解成一次完整回滚。
 
 ## MMIO窗口职责
 
-低 MMIO 从 `0x40000000` 起，大小 `0x40000000`（1 GiB）；高 MMIO 从 `0x400000000` 起，大小 `0x800000000`（32 GiB）。低地址放 BAR0、BAR4，高地址按 4 GiB 对齐连续放每卡 BAR2。六卡 BAR2 起点依次为 16、20、24、28、32、36 GiB，末尾仍在高窗口 48 GiB 边界以内。这些是 CPU/PCI 资源地址；U02 使用稀疏 backing 承载对应页面。
+低 MMIO 从 `0x40000000` 起，大小 `0x40000000`（1 GiB）；高 MMIO 从 `0x400000000` 起，大小 `0x800000000`（32 GiB）。BAR0 和 BAR4 从低区各取一个满足自身容量对齐的区间，BAR2 从高区取 4 GiB 区间；对齐可能在前一窗口末尾与下一窗口起点之间留下未用空隙。六卡 BAR2 起点依次为 16、20、24、28、32、36 GiB，末尾仍在高窗口 48 GiB 边界以内。这些数值是 CPU/PCI 地址空间中的窗口位置，不表示内核分配了等量宿主 RAM；U02 才为访问到的显存页面建立稀疏 backing。
 
 ```text
 card ordinal 0 -> PCI dev 1 -> BAR2 0x400000000
@@ -294,7 +316,7 @@ card ordinal 2 -> PCI dev 3 -> BAR2 0x600000000
 card ordinal 5 -> PCI dev 6 -> BAR2 0x900000000
 ```
 
-这组地址由 `PCIE_MMIO_HIGH_BASE + ordinal*TU_VRAM_SIZE` 推出，固定内核测试逐卡检查等式。它能抓到高半 BAR 丢失或所有卡误分到同一 4 GiB 窗口。低 BAR 的固定测试逐项检查窗口边界；分配游标负责维持低 BAR 两两不重叠。逐 pair 的独立断言若需加入，应作为新的固定测试明确列出。
+这组地址由 `PCIE_MMIO_HIGH_BASE + ordinal*TU_VRAM_SIZE` 推出，固定内核测试逐卡检查等式。第一张卡的 BAR2 从 `0x400000000` 占到 `0x500000000`，写回高半地址后，`next64` 变成第二张卡的起点 `0x500000000`；高半写漏或每卡重置下一可用地址都会使等式失败。低 BAR 的固定测试逐项检查窗口边界；分配函数保存每次的 `address+size`，使后续低 BAR 不与已分配区间重叠。逐 pair 的独立断言若需加入，应作为新的固定测试明确列出。
 
 分配完成后内核把 `PCI_CMD_MEM_SPACE` 置位，允许设备响应 BAR 地址访问，并保留原 Command 的其它位；当前新建端点初态的 `PCI_CMD_BUS_MASTER=0` 因而保持为零。MEM decode 允许 CPU 访问设备窗口，BME 允许设备主动发起总线访问，两者方向不同。U03 在真实 DMA 前启用并读回 BME；U01 保持 MEM on、BME off 作为未授权 DMA 负例的前置状态。枚举函数保留原 Command 位，不主动清理已有设备的 BME。
 
@@ -354,7 +376,7 @@ u32 tu_pci_discover(TuPciDevice *out, u32 capacity)
 ```
 <!-- /tu-source -->
 
-这块闭合了 `pci.c` 的最后一个函数：先看 function0 是否存在，再仅在多功能位声明后扫描 function1..7。命中身份后清零输出槽，保存原 Command，关解码、探测/分配 BAR，再恢复并打开 MEM；本阶段没有主动置 BME，当前 fresh 端点初态为零。成功 count 来自真实匹配数，capacity 只约束写入上限，不能让 `TU_CARD_COUNT=6` 自动变成六张设备。若分配失败，它恢复当前卡的原 Command 并返回零；固定测试因此拒绝，而非把半配的设备计作成功。
+`tu_pci_discover` 先看 function 0 是否存在，仅当 header 声明多功能时才扫描 function 1..7。命中目标身份后，它清零一个输出槽，保存该卡原 Command，关闭地址解码并探测 BAR，再调用 `tu_assign_bars` 写回窗口地址；成功时以原 Command 为基础打开 MEM，当前新建端点的 BME 初态仍是零。返回的 count 只统计实际找到且完成分配的卡，`capacity` 只限制输出数组长度，不能把 `TU_CARD_COUNT=6` 当成发现数。若分配函数返回 -1，发现函数恢复当前卡的原 Command 并返回 0；已经写入的 BAR 和此前各卡配置不会撤销，所以这个返回值表示本次枚举失败，不表示配置空间已整体回滚。
 
 ## 枚举卡数核验
 
@@ -478,9 +500,9 @@ U01 的 BAR0 read 可以公布设备 ID、版本、capability=0 与 VRAM size �
 
 ## 单卡与六卡分配
 
-以第一张卡为例，内核从 `next64=0x400000000` 开始，为 4 GiB BAR2 对齐后仍是同值，随后游标变成 `0x500000000`。第二张卡的 BAR2 从新的游标继续；直到第六张以 `0x900000000` 起，结束在 `0xa00000000`，仍低于高窗口的 `0xc00000000` 上界。这里的数值能够检查 64 位加法、空间上界和高 BAR 写回三件事，而不是仅检查“BAR2 地址非零”。若游标被每张卡重新初始化，单卡通过但六卡地址会重复。
+以第一张卡为例，`next64=0x400000000` 已按 BAR2 的 4 GiB 容量对齐，所以写入的起点仍是 `0x400000000`，分配后下一可用地址变为 `0x500000000`。第二张卡从这个地址开始；第六张从 `0x900000000` 开始并结束于 `0xa00000000`，仍小于高窗口的 `0xc00000000` 上界。连续的地址检验覆盖了 64 位加法、窗口上界和 BAR 高 32 位写回，单查“BAR2 地址非零”无法发现这些错误。若每张卡都重置 `next64`，第一张可通过而后续卡会与它占用同一区间。
 
-低窗口的具体 BAR0/4 地址由各自 size 对齐与顺序决定，由 `next32` 连续推进。BAR0 先取得 1 MiB，BAR4 再按 64 KiB 对齐，游标保证各分配区间互不重叠。固定测试检查每个低 BAR 落在窗口范围；源码中的游标递增负责区间不重叠性质。若要独立验证这一性质，可在固定测试新增两两区间相交断言。
+低窗口从 `next32=0x40000000` 开始；每张卡先给 1 MiB 的 BAR0 选地址，再给 64 KiB 的 BAR4 选地址，二者各按自己的 size 对齐。每次成功后都把 `next32` 写成该窗口的末尾，所以后续 BAR0/4 的起点不会落进已占用区间，必要的对齐还可能留下空隙。固定测试检查每个低 BAR 位于窗口范围；若要独立检验区间不相交，可在固定测试增加两两区间相交断言。
 
 ```text
 next32 = 0x40000000; next64 = 0x400000000
@@ -497,32 +519,11 @@ for each matched 0x1234:0x1337 card:
 
 ## 实施顺序与错误入口
 
-动手实现时先让 QEMU class/realize 公布正确 identity 与 BAR size，再写内核 ECAM 枚举；否则出现 cards=0 时两侧都未完成，无法判断发现问题在哪里。随后加 size-probe 的保存/恢复和两个资源游标，最后启 MEM decode，同时不主动打开 BME，保持当前 fresh 端点的初始零值。每个阶段可对照 `tests/device/stage01.c` 与 `tests/kernel/stage01.c` 的实际条件，但最终仍以同一次 UNIT 程序的累计 PASS 为准。开发版 TODO 要显式非零失败，不能为了先看到标记把 `tu_pci_discover` 写死返回 1 或 6。
+实现时先完成 QEMU 端的 PCI identity 与 BAR 声明，再写内核 ECAM 枚举，让内核能够找到实际挂载的设备。随后补齐 BAR 大小探测、原值恢复与两个资源游标，最后开启 MEM decode；当前新建端点的 BME 保持初始零值。先用一张卡检查发现与分配，再用六张卡检查游标能否连续推进，可把单卡实现错误与多卡地址冲突分开定位。
 
-可以做一个自愿的反事实检验：在个人 fork 中暂时省略 BAR2 高半写回，再跑六卡，预期高 BAR2 公式或 QEMU 资源分配会失败。这个实验不属于默认固定门禁；恢复实现后必须重新构建，不能保留破坏性修改交付。另一个反事实是提前打开 BME，预期 S01 对 Command 的断言拒绝，即使其它 CARD 行还能打印。反事实的价值是区分“测试确实会抓这个错误”和“只凭读源码觉得应该会抓”，但未实际执行时不要报告为通过证据。
+探测期间，`tu_probe_bar` 保存 BAR 原值，读回大小 mask 后立即恢复；64 位 BAR 的高低槽成对处理。若后续地址分配失败，`tu_pci_discover` 恢复当前卡原来的 Command 并返回零。已经写入的 BAR 地址和此前处理过的卡保持当时配置，固定拓扑的资源窗口则足以容纳六张卡。
 
-U01 的失败路径需要恢复配置探测期间暂时改过的 BAR 和 Command。`tu_probe_bar` 对低/高 BAR 保存原值再恢复，`tu_pci_discover` 在分配失败时恢复该卡原 Command 并返回零。回滚范围是当前卡，已处理卡仍保持此前的配置；固定拓扑的资源窗口容纳六张卡。U03/U04 处理在途 DMA 时，会增加 reset 与静止后的清理条件。
-
-[Linux PCI 驱动文档](https://docs.kernel.org/PCI/pci.html)把设备启用、资源管理、DMA 使能与 IRQ 注册划为不同职责；[QEMU MemoryRegion 文档](https://www.qemu.org/docs/master/devel/memory.html)说明 RAM/MMIO 区域及 owner 生命周期。RVOS 在当前板上自行实现 bus 0 的 ECAM/BAR 分配；嵌入 `TuDeviceState` 并以 `OBJECT(card)` 为 owner 的区域由 QOM 管理。后续 worker 与异步缓冲具有独立于 PCI 对象的使用期，需在退出或 reset 时按自己的引用和 quiet 条件清理。
-
-### 开发版所有权边界
-
-`tu_devices[]` 是 guest 固定测试持有的发现结果，QEMU 的 `TuDeviceState` 是 host 设备实例；两者既不同址，也不应互相直接传 C 指针。guest 记录的 BAR base 来自 ECAM size-probe 与分配写回，host 端依 QEMU PCI 注册后的 MemoryRegion 响应这些地址。若开发版直接从 QEMU host 静态数组把 BAR 数值塞进 guest 测试，会跳过 PCI 枚举，单卡也许有相同数字却没有验证机制。以下四个接口分别界定来源和消费方，写代码时可逐项找得到调用位置。
-
-| 接口或状态 | 所有者 | 传给下一层的内容 |
-|---|---|---|
-| `tu_device_realize` | QEMU PCI 对象 | identity、BAR 类型与容量 |
-| `tu_pci_discover` | RVOS 开发版内核 | `TuPciDevice` BDF 与资源 |
-| `tu_test_stage01` | guest 固定测试 | CARD/CHECK 与返回码 |
-| `run.py` | 外层本轮运行器 | topology、marker 顺序与退出码 |
-
-`TuPciDevice` 是内核缓存的 PCI 配置结果，QEMU `TuDeviceState` 才是设备对象。固定测试既检查缓存字段，也重读 ECAM Command 与设备属性，确认配置访问确实发生。外层运行器比较本轮参数与串口 CARD 行；BAR size-probe 仍由 guest 执行。单卡或六卡失败时，可按缓存、ECAM、设备实例与串口四层定位。
-
-U01 的记录包含实际 BDF 序列、每卡 BAR2 的 64 位地址，以及 Command 的 MEM/BME 两位。U02 根据这些地址决定监督态页表要覆盖哪些窗口。1 卡与 6 卡使用相同实现和不同 QEMU 拓扑；若两次源清单不同，应先核对构建器的模块选择。以上记录与相应串口和源码指纹配对，便于复核两种运行条件。
-
-一份足够小的核对样本可以是：单卡 `0:1.0` 的 BAR2 为 `0x400000000`，六卡末卡 `0:6.0` 的 BAR2 为 `0x900000000`，两次都要 MEM=1、BME=0。若第一张正确而末卡高位变零，应优先查 BAR2/3 的拼接与高半写回。若两次 BAR2 正确但后续 U02 映射失败，问题才移到页表或窗口映射层。把这些观测条件写在运行记录里，便于用相同源在未来修改后做差分。
-
-本单元在当前板的 bus 0 发现给定身份，数组容量上限为六张；未匹配设备跳过。固定验收核对 1/6 卡的 BDF、BAR 与 Command。若以后加入桥下拓扑或更多 slot，枚举范围、资源窗口和 CARD 预期都需相应扩展。
+出现 `cards=0` 时，先检查 QEMU 是否挂载 `tu-device`、PCI identity 是否正确，再核对 ECAM 地址和匹配条件。若单卡通过而六卡失败，重点检查资源游标是否被逐卡重置，以及 BAR2 高半地址是否正确写回。发现数和 BAR 地址正确后，再检查 Command 是否满足 MEM=1、BME=0；具体运行命令与验收标记见下一节。
 
 ## 项目运行与证据
 
@@ -537,4 +538,4 @@ make -C examples/tutorial run UNIT=01 PROFILE=reference DEVICES=6
 
 reference 矩阵分别给出 `TU RUN PASS unit=01 profile=reference devices=1 markers=2 serial=...` 与 `devices=6 markers=2`。development 在本页源码完成后独立执行，当前 TODO 骨架保持非零结果。保留命令、profile、设备数、source fingerprint、编译源清单、串口日志和退出码，可把每次结果对应到当前 `pci.c`、`tu_device.c` 及实际拓扑。构建器可运行在自己的 Ubuntu 环境，私有验证服务器不参与 fork 的接口合同。
 
-U01 的对象边界止于 bus 0 枚举、每卡 BAR 分配及 QOM 持有的 PCI/MemoryRegion；此时还没有 DMA 页或 Sv39 页表需要释放。固定测试核对一张与六张卡的配置空间回读，失败应定位到实际 count、BDF 或 BAR 写回，而不是后续数据路径。[U02](02-sv39-vram.md) 接收这些 BAR 起点，建立监督态映射并把 BAR2 offset 交给 VRAM 分配器。
+U01 建立的是 bus 0 上每张卡的 PCI 身份、三个 MMIO 窗口地址，以及 QOM 对各卡 PCI/MemoryRegion 的持有关系；此时没有 DMA 页或 Sv39 页表需要释放。固定测试对一张与六张卡重读配置空间，先看实际 count 和 BDF，再看 BAR 容量、地址及 MEM 位，以确定哪一步配置失败。[U02](02-sv39-vram.md) 使用 U01 写入的 BAR 起点建立监督态映射，再把 BAR2 窗口中的偏移交给 VRAM 分配器。

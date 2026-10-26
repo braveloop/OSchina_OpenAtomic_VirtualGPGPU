@@ -1,4 +1,4 @@
-# U00：启动 RV64 CPU OS 基线
+# 第00章：RVOS启动基线
 
 U00 从一套可以启动的 RV64 CPU OS 基线开始。运行本章程序后，QEMU 会加载固件，OpenSBI 会进入 RVOS 的 S 态入口，RVOS 随后建立内核栈、进入 C 函数并通过 SBI 串口输出检查结果。
 
@@ -77,7 +77,7 @@ next-mode = <0x1>;
 
 OpenSBI 的 `sbi_hart_switch_mode` 根据设备树配置完成切换。核心操作可以概括为：
 
-> **示意片段**：当前源码树找不到 `val = csr_read(CSR_MSTATUS);` 的连续原文；本块概括本章阶段接口。
+> **示意片段**：OpenSBI特权态交接 的阶段性片段；省略或改写了当前源码分支，以本节相邻正文说明为边界。
 
 ```c
 val = csr_read(CSR_MSTATUS);
@@ -93,11 +93,9 @@ asm volatile("mret" : : "r"(a0), "r"(a1));
 
 `MSTATUS.MPP` 记录 `mret` 后进入的特权级，此处写入 S 态；`MEPC` 保存返回地址，此处写入 RVOS 入口 `0x80200000`。OpenSBI 同时把 hart ID 放入 `a0`、把 `next-arg1` 放入 `a1`，并将 `satp` 初始化为 0。执行 `mret` 后，CPU 从 OpenSBI 的 M 态切换到 RVOS 的 S 态，从 `0x80200000` 开始取指。
 
-这一步完成后，`rscvos/os/src/entry.S` 获得控制权。此时已经具备三个确定输入：当前特权级为 S 态、`a0` 为 hart ID、`a1` 为启动参数。
+`rscvos/os/src/entry.S` 此时在 S 态获得控制权，`a0` 保存 hart ID，`a1` 保存当前 domain 的启动参数。它设置内核栈后直接调用：
 
-进入 RVOS 时，寄存器 `a0` 保存 hart ID，`a1` 保存当前 domain 的启动参数。`rscvos/os/src/entry.S` 设置内核栈后直接调用：
-
-> **示意片段**：与当前 `examples/tutorial/tests/gpu/worker_fault.S:6` 在 `la   sp, boot_stack_top` 处不连续；本块仅呈现本章阶段的相关状态。
+> **示意片段**：OpenSBI特权态交接 的阶段性片段；省略或改写了当前源码分支，以本节相邻正文说明为边界。
 
 ```asm
 _start:
@@ -111,7 +109,7 @@ _start:
 void os_main(unsigned long hart, unsigned long next_arg1)
 ```
 
-当前 QEMU 配置从 hart 0 启动 RVOS，OpenSBI 传入的 `next_arg1` 为 `0x82000000`。U00 进入 C 代码时尚未启用 Sv39，因此 `satp` 为 0，即 Bare 地址模式。
+当前 QEMU 配置从 hart 0 启动 RVOS，OpenSBI 传入的 `next_arg1` 为 `0x82000000`。U00 的 `satp` 为 0，后面的启动检查会核对这一 Bare 地址模式。
 
 ## 启动检查实现
 
@@ -298,4 +296,4 @@ U00 建立了可启动的 CPU OS 基线。下一章在此基础上加入第一�
 
 继续阅读：[U01：PCI 枚举与六卡 BAR](part-01-device-foundation/01-pci-enumeration.md)。
 
-整条路径最终在 [U55：Fast 映射缓存](part-12-integrated-system/55-fast-mapping-cache.md)、[U56：Reset 与恢复](part-12-integrated-system/56-reset-and-recovery.md)、[U57：双输入推理门禁](part-12-integrated-system/57-qwen-end-to-end.md) 和 [U58：系统交织工作负载](part-12-integrated-system/58-integrated-system-workload.md) 收口。U57/U58 的 development 只构建；真实 Qwen2-0.5B 运行是 reference 的独立门禁，不由 U00 的启动结果推导。
+整条路径最终在 [U55：Fast 映射缓存](part-12-integrated-system/58-fast-mapping-cache.md)、[U56：Reset 与恢复](part-12-integrated-system/59-reset-and-recovery.md)、[U57：双输入推理门禁](part-12-integrated-system/60-qwen-end-to-end.md) 和 [U58：系统交织工作负载](part-12-integrated-system/61-integrated-system-workload.md) 收口。U57/U58 的 development 只构建；真实 Qwen2-0.5B 运行是 reference 的独立门禁，不由 U00 的启动结果推导。

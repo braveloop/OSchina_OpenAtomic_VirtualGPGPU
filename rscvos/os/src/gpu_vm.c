@@ -1,11 +1,16 @@
 #include <rvos/os.h>
 #include <rvos/pci.h>
 #include <rvos/plic.h>
+#include <rvos/iommu.h>
 
 extern PageTable kernel_pagetable;
 
 void gpu_map_kernel_mmio(void)
 {
+    PageTable_map(&kernel_pagetable,
+        virt_addr_from_size_t(RV_IOMMU_BASE),
+        phys_addr_from_size_t(RV_IOMMU_BASE),
+        RV_IOMMU_PAGE_SIZE, PTE_R | PTE_W);
     PageTable_map(&kernel_pagetable,
         virt_addr_from_size_t(PLIC_BASE),
         phys_addr_from_size_t(PLIC_BASE),

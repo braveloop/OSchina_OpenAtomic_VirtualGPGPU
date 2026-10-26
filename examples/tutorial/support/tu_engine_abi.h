@@ -1,7 +1,7 @@
 #ifndef RVOS_TU_ENGINE_ABI_H
 #define RVOS_TU_ENGINE_ABI_H
 
-/* U29 private dual-engine observation window.  This is not public UAPI. */
+/* U31 private dual-engine observation window.  This is not public UAPI. */
 #define TU_CMD_FLAG_ORDERED                (1U << 28)
 #define TU_CMD_FLAG_GRAPH_COPY             (1U << 27)
 #define TU_ENGINE_COPY                     0U

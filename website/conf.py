@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-project = "RVOS GPGPU"
+project = "OpenAtomic MultiVirtualGPGPU"
 author = "RVOS GPGPU contributors"
 copyright = "2026, RVOS GPGPU contributors"
 language = "zh_CN"
@@ -17,7 +17,7 @@ exclude_patterns = [item["document"] for item in manifest["units"]
 myst_enable_extensions = ["colon_fence", "deflist", "tasklist"]
 myst_heading_anchors = 4
 html_theme = "furo"
-html_title = "RVOS GPGPU · 项目文档"
+html_title = "OpenAtomic MultiVirtualGPGPU项目文档"
 html_theme_options = {
     "navigation_with_keys": True,
     "sidebar_hide_name": False,

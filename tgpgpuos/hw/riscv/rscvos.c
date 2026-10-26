@@ -16,6 +16,7 @@
 #include "hw/intc/sifive_plic.h"
 #include "hw/pci/pci.h"
 #include "hw/pci-host/gpex.h"
+#include "hw/riscv/iommu.h"
 #include "chardev/char.h"
 #include "system/system.h"
 
@@ -36,6 +37,7 @@ static const MemMapEntry memmap[] = {
     [RSCVOS_RTC]   = { 0x10003000,       0x1000 },
     [RSCVOS_FLASH] = { 0x20000000,    0x2000000 },
     [RSCVOS_PCIE_PIO] = { 0x03000000,     0x10000 },
+    [RSCVOS_IOMMU] = { 0x03010000,       0x1000 },
     [RSCVOS_PCIE_ECAM] = { 0x30000000, 0x10000000 },
     [RSCVOS_PCIE_MMIO] = { 0x40000000, 0x40000000 },
     [RSCVOS_DRAM]  = { 0x80000000,   0x40000000 },
@@ -245,17 +247,46 @@ static void create_pcie(MachineState *ms)
 
 static void rscvos_init(MachineState *ms)
 {
+    RscvosState *s = RISCV_RSCVOS_MACHINE(ms);
     create_harts(ms);
     create_memory(ms);
     create_flash(ms);
     create_interrupts(ms);
     create_devices(ms);
     create_pcie(ms);
+    if (s->iommu) {
+        DeviceState *dev = qdev_new(TYPE_RISCV_IOMMU_SYS);
+
+        qdev_prop_set_uint64(dev, "addr", memmap[RSCVOS_IOMMU].base);
+        qdev_prop_set_uint32(dev, "base-irq", RSCVOS_IOMMU_IRQ);
+        object_property_set_link(OBJECT(dev), "irqchip", OBJECT(s->plic[0]),
+                                 &error_fatal);
+        qdev_prop_set_bit(dev, "ats", false);
+        qdev_prop_set_bit(dev, "intremap", false);
+        qdev_prop_set_bit(dev, "s-stage", true);
+        qdev_prop_set_bit(dev, "g-stage", false);
+        qdev_prop_set_bit(dev, "off", true);
+        qdev_prop_set_uint32(dev, "pas-bits", 34);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    }
+}
+
+static bool rscvos_get_iommu(Object *obj, Error **errp)
+{
+    return RISCV_RSCVOS_MACHINE(obj)->iommu;
+}
+
+static void rscvos_set_iommu(Object *obj, bool value, Error **errp)
+{
+    RISCV_RSCVOS_MACHINE(obj)->iommu = value;
 }
 
 static void rscvos_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    object_class_property_add_bool(oc, "iommu", rscvos_get_iommu,
+                                   rscvos_set_iommu);
 
     mc->desc = "RISC-V RSCVOS board";
     mc->init = rscvos_init;

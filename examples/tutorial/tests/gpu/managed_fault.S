@@ -1,4 +1,4 @@
-/* U33: dereference one GPUVA supplied by the argument block. */
+/* U21: dereference one GPUVA supplied by the argument block. */
     .option norvc
     .option norelax
     .section .text

@@ -1,4 +1,4 @@
-/* U35: Managed LW faults, then the same Warp writes migrated ownership. */
+/* U23: Managed LW faults, then the same Warp writes migrated ownership. */
     .option norvc
     .option norelax
     .section .text

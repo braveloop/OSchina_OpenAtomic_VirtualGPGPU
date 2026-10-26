@@ -8,10 +8,10 @@ typedef struct TuGpuVaRange {
     u32 owner_generation;
     u32 mapping_refs;
     bool active;
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     bool module_private;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     TuPool *pool;
 #endif
 } TuGpuVaRange;
@@ -36,7 +36,7 @@ static bool tu_gpuva_intersects(const TuGpuVaRange *range,
 
 static int tu_gpuva_reserve_inner(TuTask *owner, u64 context_handle,
                                   u64 requested, u64 bytes, u64 *address
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                   , TuPool *pool
 #endif
                                   )
@@ -93,7 +93,7 @@ static int tu_gpuva_reserve_inner(TuTask *owner, u64 context_handle,
     }
     *free_slot = (TuGpuVaRange){context, candidate, bytes,
                                 owner->slot, owner->generation, 0, true};
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     free_slot->pool = pool;
 #endif
     *address = candidate;
@@ -105,13 +105,13 @@ int tu_gpuva_reserve(TuTask *owner, u64 context_handle, u64 requested,
 {
     return tu_gpuva_reserve_inner(owner, context_handle, requested, bytes,
                                    address
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                    , NULL
 #endif
                                    );
 }
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_gpuva_pool_reserve(TuTask *owner, u64 context_handle, u64 bytes,
                           TuPool *pool, u64 *address)
 {
@@ -125,7 +125,7 @@ int tu_gpuva_pool_reserve(TuTask *owner, u64 context_handle, u64 bytes,
 static int tu_gpuva_release_inner(TuTask *owner, u64 context_handle,
                                    u64 address, u64 bytes,
                                    bool module_private
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                    , TuPool *pool
 #endif
                                    )
@@ -144,13 +144,13 @@ static int tu_gpuva_release_inner(TuTask *owner, u64 context_handle,
         if (!range->active || range->context != context ||
             range->address != address || range->bytes != bytes)
             continue;
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
         if (range->module_private != module_private)
             return TU_UAPI_BUSY;
 #else
         (void)module_private;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (range->pool != pool)
             return TU_UAPI_BUSY;
 #endif
@@ -169,13 +169,13 @@ int tu_gpuva_release(TuTask *owner, u64 context_handle, u64 address,
 {
     return tu_gpuva_release_inner(owner, context_handle, address, bytes,
                                    false
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                    , NULL
 #endif
                                    );
 }
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_gpuva_pool_release(TuTask *owner, u64 context_handle, u64 address,
                           u64 bytes, TuPool *pool)
 {
@@ -196,7 +196,7 @@ int tu_gpuva_drop_owner(TuTask *owner)
         if (!range->active || range->owner_slot != owner->slot ||
             range->owner_generation != owner->generation)
             continue;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (range->pool)
             return TU_UAPI_EXECUTION;
 #endif
@@ -209,7 +209,7 @@ int tu_gpuva_drop_owner(TuTask *owner)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 int tu_gpuva_scope_drop(TuContext *context)
 {
     if (!context)
@@ -219,7 +219,7 @@ int tu_gpuva_scope_drop(TuContext *context)
 
         if (!range->active || range->context != context)
             continue;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (range->pool)
             return TU_UAPI_EXECUTION;
 #endif
@@ -233,11 +233,11 @@ int tu_gpuva_scope_drop(TuContext *context)
 }
 #endif
 
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 static int tu_gpuva_map_acquire_inner(TuTask *owner, u64 context_handle,
                                       u64 address, u64 bytes,
                                       TuGpuVaRange **token
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                       , TuPool *pool
 #endif
                                       )
@@ -256,13 +256,13 @@ static int tu_gpuva_map_acquire_inner(TuTask *owner, u64 context_handle,
         if (!range->active || range->context != context ||
             range->address != address || range->bytes != bytes)
             continue;
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
         if (range->module_private) {
             tu_context_put(context);
             return TU_UAPI_BUSY;
         }
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (range->pool != pool) {
             tu_context_put(context);
             return TU_UAPI_BUSY;
@@ -286,13 +286,13 @@ int tu_gpuva_map_acquire(TuTask *owner, u64 context_handle,
 {
     return tu_gpuva_map_acquire_inner(owner, context_handle, address,
                                        bytes, token
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                        , NULL
 #endif
                                        );
 }
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_gpuva_pool_map_acquire(TuTask *owner, u64 context_handle,
                               u64 address, u64 bytes, TuPool *pool,
                               TuGpuVaRange **token)
@@ -312,7 +312,7 @@ void tu_gpuva_map_release(TuGpuVaRange *token)
 }
 #endif
 
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 int tu_gpuva_module_mark(TuTask *owner, u64 context_handle,
                          u64 address, u64 bytes)
 {
@@ -328,7 +328,7 @@ int tu_gpuva_module_mark(TuTask *owner, u64 context_handle,
             continue;
         if (range->module_private)
             return TU_UAPI_BUSY;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (range->pool)
             return TU_UAPI_BUSY;
 #endif
@@ -343,7 +343,7 @@ int tu_gpuva_module_release(TuTask *owner, u64 context_handle,
 {
     return tu_gpuva_release_inner(owner, context_handle, address, bytes,
                                    true
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
                                    , NULL
 #endif
                                    );

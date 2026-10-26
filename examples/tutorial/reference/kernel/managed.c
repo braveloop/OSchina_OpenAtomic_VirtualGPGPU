@@ -14,7 +14,7 @@ typedef struct TuManagedObject {
     u32 generation;
     TuManagedResidency residency;
     bool active;
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     u64 lease_seq;
     u32 migrated_pages;
     u32 serviced_token;
@@ -22,6 +22,22 @@ typedef struct TuManagedObject {
 } TuManagedObject;
 
 static TuManagedObject tu_managed_objects[TU_MANAGED_CAPACITY];
+
+#if TU_HAS_UNIT_28
+int tu_managed_scope_preflight(TuTask *owner, u64 context_handle)
+{
+    if (!owner || !context_handle)
+        return TU_UAPI_INVALID;
+    for (u32 i = 0; i < TU_MANAGED_CAPACITY; ++i) {
+        const TuManagedObject *object = &tu_managed_objects[i];
+
+        if (object->active && object->owner == owner &&
+            object->context_handle == context_handle)
+            return TU_UAPI_BUSY;
+    }
+    return TU_UAPI_OK;
+}
+#endif
 
 static u64 tu_managed_handle(const TuManagedObject *object)
 {
@@ -143,6 +159,41 @@ static TuManagedObject *tu_managed_for_address(TuTask *owner, u64 address)
     return NULL;
 }
 
+#if TU_HAS_UNIT_25
+bool tu_managed_owns_va(TuTask *owner, u64 context_handle,
+                         u64 address, u64 bytes)
+{
+    if (!owner || !bytes || address > ~0ULL - bytes)
+        return false;
+    for (u32 i = 0; i < TU_MANAGED_CAPACITY; ++i) {
+        const TuManagedObject *object = &tu_managed_objects[i];
+
+        if (object->active && object->owner == owner &&
+            object->context_handle == context_handle &&
+            address < object->address + object->bytes &&
+            object->address < address + bytes)
+            return true;
+    }
+    return false;
+}
+
+bool tu_managed_owns_bo(TuTask *owner, u64 context_handle,
+                         u64 bo_handle)
+{
+    if (!owner || !bo_handle)
+        return false;
+    for (u32 i = 0; i < TU_MANAGED_CAPACITY; ++i) {
+        const TuManagedObject *object = &tu_managed_objects[i];
+
+        if (object->active && object->owner == owner &&
+            object->context_handle == context_handle &&
+            object->bo_handle == bo_handle)
+            return true;
+    }
+    return false;
+}
+#endif
+
 int tu_managed_alloc(TuTask *owner, u64 context_handle, u64 bytes,
                      u64 *handle, u64 *address)
 {
@@ -163,6 +214,10 @@ int tu_managed_alloc(TuTask *owner, u64 context_handle, u64 bytes,
         bytes > TU_MANAGED_BLOCK_BYTES ||
         !owner->user_table.root_ppn.value)
         return TU_UAPI_INVALID;
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, context_handle))
+        return TU_UAPI_BUSY;
+#endif
     status = tu_context_acquire(owner, context_handle, &context);
     if (status != TU_UAPI_OK)
         return status;
@@ -271,12 +326,16 @@ int tu_managed_publish_gpu(TuTask *owner, u64 handle)
 
     if (!object)
         return TU_UAPI_STALE;
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, object->context_handle))
+        return TU_UAPI_BUSY;
+#endif
     if (object->residency != TU_MANAGED_CPU_RESIDENT)
         return TU_UAPI_BUSY;
     /* Compatibility fixture: revoke CPU access before even the first DMA. */
     tu_managed_unmap_cpu(object);
     sfence_vma();
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     object->residency = TU_MANAGED_MIGRATING_TO_GPU;
 #endif
     status = tu_managed_dma(object, false);
@@ -310,7 +369,7 @@ int tu_managed_publish_gpu(TuTask *owner, u64 handle)
         return status == TU_UAPI_OK ? TU_UAPI_EXECUTION : status;
     }
     object->residency = TU_MANAGED_GPU_RESIDENT;
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     object->migrated_pages = 0xffffU;
 #endif
     return TU_UAPI_OK;
@@ -326,6 +385,10 @@ int tu_managed_cpu_fault(TuTask *owner, u64 address, bool write)
     (void)write;
     if (!object)
         return TU_UAPI_INVALID;
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, object->context_handle))
+        return TU_UAPI_BUSY;
+#endif
     if (object->residency == TU_MANAGED_CPU_RESIDENT) {
         if (PageTable_user_range(&owner->user_table, address, 1U,
                                  PTE_R | PTE_W, &unused,
@@ -334,13 +397,13 @@ int tu_managed_cpu_fault(TuTask *owner, u64 address, bool write)
         return tu_managed_map_cpu(object);
     }
     if (object->residency != TU_MANAGED_GPU_RESIDENT
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
         && object->residency != TU_MANAGED_GPU_LEASED
 #endif
         )
         return TU_UAPI_EXECUTION;
 
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     if (object->lease_seq &&
         tu_ring_wait(tu_bo_device_ring(object->device),
                      object->lease_seq) != 0)
@@ -353,7 +416,7 @@ int tu_managed_cpu_fault(TuTask *owner, u64 address, bool write)
     if (status != TU_UAPI_OK)
         return status;
     object->residency = TU_MANAGED_MIGRATING_TO_CPU;
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     status = TU_UAPI_OK;
     /* GPU faults migrate 64-KiB leaves independently.  Never copy an
      * untouched VRAM leaf over newer CPU backing while reclaiming. */
@@ -380,7 +443,7 @@ int tu_managed_cpu_fault(TuTask *owner, u64 address, bool write)
         return status;
     }
     object->residency = TU_MANAGED_CPU_RESIDENT;
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     object->lease_seq = 0;
     object->migrated_pages = 0;
     object->serviced_token = 0;
@@ -395,6 +458,10 @@ int tu_managed_free(TuTask *owner, u64 handle)
 
     if (!object)
         return TU_UAPI_STALE;
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, object->context_handle))
+        return TU_UAPI_BUSY;
+#endif
     if (object->residency != TU_MANAGED_CPU_RESIDENT)
         return TU_UAPI_BUSY;
     status = tu_gpu_vm_managed_unmap(owner, object->context_handle,
@@ -424,7 +491,7 @@ int tu_managed_drop_owner(TuTask *owner)
         TuManagedObject *object = &tu_managed_objects[index];
 
         if (object->active && object->owner == owner) {
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
             if (object->residency == TU_MANAGED_GPU_LEASED ||
                 object->residency == TU_MANAGED_GPU_RESIDENT) {
                 int reclaim = tu_managed_cpu_fault(owner, object->address,
@@ -444,7 +511,7 @@ int tu_managed_drop_owner(TuTask *owner)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
 int tu_managed_submit_begin(TuTask *owner, u64 context_handle,
                              u32 *revoked_mask)
 {
@@ -452,6 +519,10 @@ int tu_managed_submit_begin(TuTask *owner, u64 context_handle,
 
     if (!owner || !revoked_mask)
         return TU_UAPI_INVALID;
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, context_handle))
+        return TU_UAPI_BUSY;
+#endif
     for (u32 i = 0; i < TU_MANAGED_CAPACITY; ++i) {
         TuManagedObject *object = &tu_managed_objects[i];
 

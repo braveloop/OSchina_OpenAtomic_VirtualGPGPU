@@ -1,4 +1,4 @@
-/* U21: one RV32 image serves both FIFO-dependent and independent streams. */
+/* U30: one RV32 image serves both FIFO-dependent and independent streams. */
     .option norvc
     .option norelax
     .section .text

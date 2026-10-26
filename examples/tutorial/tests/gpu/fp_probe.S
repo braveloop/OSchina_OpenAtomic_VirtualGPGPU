@@ -1,4 +1,4 @@
-/* U08: raw FP moves, GPR pending-load RAW/WAW, and one selected operation. */
+/* U10: raw FP moves, GPR pending-load RAW/WAW, and one selected operation. */
     .option norvc
     .option norelax
     .section .text

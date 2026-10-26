@@ -1,0 +1,22 @@
+#ifndef RVOS_TUTORIAL_CONTEXT_H
+#define RVOS_TUTORIAL_CONTEXT_H
+
+#include "task.h"
+
+#define TU_CONTEXT_CAPACITY 32U
+
+typedef struct TuContext TuContext;
+
+int tu_context_create(TuTask *owner, u32 device, u64 *handle);
+int tu_context_destroy(TuTask *owner, u64 handle);
+int tu_context_info(TuTask *owner, u64 handle, u32 *device,
+                    u64 *device_generation);
+void tu_context_rollback(TuTask *owner, u64 handle);
+void tu_context_drop_owner(TuTask *owner);
+int tu_context_resolve(TuTask *owner, u64 handle, TuContext **out);
+int tu_context_acquire(TuTask *owner, u64 handle, TuContext **out);
+void tu_context_put(TuContext *context);
+u32 tu_context_device(const TuContext *context);
+u32 tu_context_slot(const TuContext *context);
+
+#endif

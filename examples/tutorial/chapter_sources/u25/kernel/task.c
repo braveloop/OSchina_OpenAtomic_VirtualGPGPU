@@ -1,0 +1,323 @@
+#include "task.h"
+#include "user_loader.h"
+#include "trap.h"
+#if TU_UNIT >= 13
+#include "context.h"
+#endif
+#if TU_UNIT >= 14
+#include "bo.h"
+#endif
+#if TU_UNIT >= 15
+#include "gpuva.h"
+#endif
+#include "gpu_vm.h"
+#include "pool.h"
+#include "stream.h"
+#include "managed.h"
+
+extern u64 kernel_satp;
+extern void tu_irq_entry(void);
+extern u8 tu_user_u12_start[], tu_user_u12_end[];
+#if TU_UNIT >= 13
+extern u8 tu_user_u13_start[], tu_user_u13_end[];
+#endif
+#if TU_UNIT >= 14
+extern u8 tu_user_u14_start[], tu_user_u14_end[];
+#endif
+#if TU_UNIT >= 15
+extern u8 tu_user_u15_start[], tu_user_u15_end[];
+#endif
+extern u8 tu_user_u16_start[], tu_user_u16_end[];
+extern u8 tu_user_u25_start[], tu_user_u25_end[];
+
+static TuTask tu_tasks[TU_TASK_CAPACITY];
+static TuTaskContext tu_scheduler_context;
+static TuTask *tu_running;
+static u32 tu_slot_generation[TU_TASK_CAPACITY];
+static u64 tu_kernel_stack_top[TU_TASK_CAPACITY];
+static u32 tu_yield_count;
+
+_Static_assert(sizeof(TuTaskContext) == sizeof(TaskContext),
+               "assembly switch layout");
+
+/* kvmmake calls this before the first Task exists.  The two stacks are
+ * permanent kernel mappings; the intervening pages remain unmapped guards. */
+void proc_mapstacks(PageTable *kernel_table)
+{
+    for (u32 slot = 0; slot < TU_TASK_CAPACITY; ++slot) {
+        PhysPageNum frame = kalloc();
+        u64 address = phys_addr_from_phys_page_num(frame).value;
+        u64 base = KSTACK(slot);
+
+        if (!address)
+            panic("tutorial kernel stack allocation");
+        PageTable_map(kernel_table, virt_addr_from_size_t(base + PAGE_SIZE),
+                      phys_addr_from_size_t(address), PAGE_SIZE,
+                      PTE_R | PTE_W);
+        tu_kernel_stack_top[slot] = base + 2U * PAGE_SIZE;
+    }
+}
+
+TuTask *tu_task_current(void)
+{
+    return tu_running;
+}
+
+int tu_task_allocate_page(TuTask *task, TuTaskPageKind kind, u64 *physical)
+{
+    DmaBuffer *page;
+
+    if (!task || !physical || task->page_count >= TU_TASK_PAGE_LIMIT)
+        return -1;
+    page = &task->pages[task->page_count];
+    if (dma_alloc_pages(0, page) != 0)
+        return -1;
+    task->page_kind[task->page_count++] = (u8)kind;
+    *physical = page->phys_addr;
+    return 0;
+}
+
+int tu_task_allocate_block(TuTask *task, u32 order, TuTaskPageKind kind,
+                           DmaBuffer **buffer)
+{
+    DmaBuffer *allocation;
+
+    if (!task || !buffer || order > 4U ||
+        task->page_count >= TU_TASK_PAGE_LIMIT)
+        return -1;
+    allocation = &task->pages[task->page_count];
+    if (dma_alloc_pages(order, allocation) != 0)
+        return -1;
+    task->page_kind[task->page_count++] = (u8)kind;
+    *buffer = allocation;
+    return 0;
+}
+
+int tu_task_map_page(TuTask *task, u64 virtual_address, u64 physical,
+                     u8 permissions)
+{
+    u64 table_address;
+    u64 allowed = PTE_U | PTE_R | PTE_W | PTE_X;
+
+    if (!task || !task->user_table.root_ppn.value ||
+        virtual_address >= MAXVA ||
+        ((virtual_address | physical) & (PAGE_SIZE - 1U)) ||
+        physical < KERNBASE || physical > PHYSTOP - PAGE_SIZE ||
+        (permissions & ~allowed) ||
+        !(permissions & (PTE_R | PTE_X)) ||
+        ((permissions & PTE_W) &&
+         (!(permissions & PTE_R) || (permissions & PTE_X))))
+        return -1;
+    table_address = task->user_table.root_ppn.value << PAGE_SIZE_BITS;
+    for (u32 level = 2U; level > 0U; --level) {
+        PageTableEntry *table = (PageTableEntry *)table_address;
+        u32 index = (virtual_address >> (12U + 9U * level)) & 0x1ffU;
+        PageTableEntry *entry = &table[index];
+
+        if (!(entry->bits & PTE_V)) {
+            u64 child;
+
+            if (tu_task_allocate_page(task, TU_PAGE_TABLE, &child) != 0)
+                return -1;
+            entry->bits = ((child >> PAGE_SIZE_BITS) << 10) | PTE_V;
+        } else if (entry->bits & (PTE_R | PTE_W | PTE_X)) {
+            /* This Task owns only 4 KiB leaves, never a superpage. */
+            return -1;
+        }
+        table_address = (entry->bits >> 10) << PAGE_SIZE_BITS;
+    }
+    PageTableEntry *leaf = &((PageTableEntry *)table_address)
+                           [(virtual_address >> 12U) & 0x1ffU];
+
+    if (leaf->bits & PTE_V)
+        return -1;
+    leaf->bits = ((physical >> PAGE_SIZE_BITS) << 10) |
+                 permissions | PTE_V;
+    return 0;
+}
+
+void tu_task_release(TuTask *task)
+{
+    if (!task)
+        return;
+    if (tu_stream_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial Stream cleanup not quiet");
+    if (tu_pool_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial Pool cleanup not quiet");
+    if (tu_managed_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial Managed cleanup not quiet");
+    if (tu_gpu_vm_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial GPUVM owner cleanup not quiet");
+#if TU_UNIT >= 15
+    if (tu_gpuva_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial GPUVA owner cleanup still referenced");
+#endif
+#if TU_UNIT >= 14
+    if (tu_bo_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial BO owner cleanup not quiet");
+#endif
+#if TU_UNIT >= 13
+    tu_context_drop_owner(task);
+#endif
+    while (task->page_count)
+        dma_free_pages(&task->pages[--task->page_count]);
+    task->user_table.root_ppn.value = 0;
+    task->trap = NULL;
+    task->state = TU_TASK_UNUSED;
+}
+
+static _Noreturn void tu_task_entry(void)
+{
+    tu_user_return();
+    __builtin_unreachable();
+}
+
+int tu_task_prepare(TuTask *task, u32 slot, const u8 *elf, size_t bytes)
+{
+    u64 root;
+    u64 user_status;
+
+    if (!task || slot >= TU_TASK_CAPACITY ||
+        !tu_kernel_stack_top[slot] ||
+        tu_slot_generation[slot] == ~0U)
+        return -1;
+    memset(task, 0, sizeof(*task));
+    task->slot = slot;
+    task->generation = ++tu_slot_generation[slot];
+    task->kernel_stack_top = tu_kernel_stack_top[slot];
+    if (tu_task_allocate_page(task, TU_PAGE_TABLE, &root) != 0)
+        goto fail;
+    task->user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
+    if (tu_user_load_elf(task, elf, bytes) != 0)
+        goto fail;
+    user_status = r_sstatus();
+    user_status &= ~(SSTATUS_SPP | SSTATUS_SIE | (1UL << 18));
+    user_status |= SSTATUS_SPIE;
+    task->trap->x[2] = task->user_stack_top;
+    task->trap->x[10] = slot;
+    task->trap->sstatus = user_status;
+    task->trap->sepc = task->entry;
+    task->trap->kernel_satp = kernel_satp;
+    task->trap->kernel_sp = task->kernel_stack_top;
+    task->trap->trap_handler = (u64)tu_user_trap;
+    task->switch_context.ra = (u64)tu_task_entry;
+    task->switch_context.sp = task->kernel_stack_top;
+    task->state = TU_TASK_READY;
+    return 0;
+fail:
+    tu_task_release(task);
+    return -1;
+}
+
+void tu_task_yield(void)
+{
+    TuTask *task = tu_running;
+
+    if (!task || task->state != TU_TASK_RUNNING)
+        panic("tutorial yield outside running task");
+    ++tu_yield_count;
+    task->state = TU_TASK_READY;
+    tu_running = NULL;
+    __switch((TaskContext *)&task->switch_context,
+             (TaskContext *)&tu_scheduler_context);
+    tu_running = task;
+    task->state = TU_TASK_RUNNING;
+}
+
+_Noreturn void tu_task_exit(int status)
+{
+    TuTask *task = tu_running;
+
+    if (!task || task->state != TU_TASK_RUNNING)
+        panic("tutorial exit outside running task");
+    task->exit_status = status;
+    task->state = TU_TASK_EXITED;
+    tu_running = NULL;
+    __switch((TaskContext *)&task->switch_context,
+             (TaskContext *)&tu_scheduler_context);
+    panic("resumed exited tutorial task");
+    __builtin_unreachable();
+}
+
+int tu_run_user_unit(u32 unit)
+{
+    const u8 *start, *end;
+    u32 exited = 0;
+    u32 turns = 0;
+    int result = 0;
+    u64 saved_sie = r_sstatus() & SSTATUS_SIE;
+
+    if (unit == 12U) {
+        start = tu_user_u12_start;
+        end = tu_user_u12_end;
+    }
+#if TU_UNIT >= 13
+    else if (unit == 13U) {
+        start = tu_user_u13_start;
+        end = tu_user_u13_end;
+    }
+#endif
+#if TU_UNIT >= 14
+    else if (unit == 14U) {
+        start = tu_user_u14_start;
+        end = tu_user_u14_end;
+    }
+#endif
+#if TU_UNIT >= 15
+    else if (unit == 15U) {
+        start = tu_user_u15_start;
+        end = tu_user_u15_end;
+    }
+#endif
+    else if (unit == 16U) {
+        start = tu_user_u16_start;
+        end = tu_user_u16_end;
+    }
+    else if (unit == 25U) {
+        start = tu_user_u25_start;
+        end = tu_user_u25_end;
+    }
+    else {
+        return -1;
+    }
+    if (end <= start)
+        return -1;
+    tu_yield_count = 0;
+    for (u32 slot = 0; slot < TU_TASK_CAPACITY; ++slot) {
+        if (tu_task_prepare(&tu_tasks[slot], slot, start,
+                            (size_t)(end - start)) != 0) {
+            result = -1;
+            goto cleanup;
+        }
+    }
+    while (exited < TU_TASK_CAPACITY && turns++ < 64U) {
+        for (u32 slot = 0; slot < TU_TASK_CAPACITY; ++slot) {
+            TuTask *task = &tu_tasks[slot];
+
+            if (task->state != TU_TASK_READY)
+                continue;
+            task->state = TU_TASK_RUNNING;
+            tu_running = task;
+            __switch((TaskContext *)&tu_scheduler_context,
+                     (TaskContext *)&task->switch_context);
+            tu_running = NULL;
+            if (task->state == TU_TASK_EXITED) {
+                if (task->exit_status)
+                    result = -1;
+                ++exited;
+            }
+        }
+    }
+    if (exited != TU_TASK_CAPACITY || tu_yield_count < TU_TASK_CAPACITY)
+        result = -1;
+cleanup:
+    /* No Task is running: only now may its user PT, trap and stack data go. */
+    for (u32 slot = 0; slot < TU_TASK_CAPACITY; ++slot)
+        tu_task_release(&tu_tasks[slot]);
+    w_sstatus(r_sstatus() & ~SSTATUS_SIE);
+    w_stvec((u64)tu_irq_entry);
+    if (saved_sie)
+        w_sstatus(r_sstatus() | SSTATUS_SIE);
+    return result;
+}
+

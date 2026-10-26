@@ -212,6 +212,9 @@ static int run_dual_engine_workload(void)
         tgpuMalloc(&copy_device, TGPU_OVERLAP_COPY_BYTES) != tgpuSuccess ||
         tgpuMallocHost(&copy_source, TGPU_OVERLAP_COPY_BYTES) != tgpuSuccess ||
         tgpuMallocHost(&copy_result, TGPU_OVERLAP_COPY_BYTES) != tgpuSuccess) {
+        printf("TGPU OVERLAP ALLOC DIAG a=%p b=%p c=%p args=%p copy=%p "
+               "source=%p result=%p\n", a_device, b_device, c_device,
+               args_device, copy_device, copy_source, copy_result);
         return -1;
     }
     for (u32 index = 0; index < 32; index++) {

@@ -1,94 +1,50 @@
-#include "gpuva.h"
-#include "bo.h"
 #include "tu_contract.h"
-#include "uapi.h"
+#include "context.h"
 
 int tu_test_unit13(void)
 {
-    TuTask owner = {0}, foreign = {0};
-    u64 before[TU_CARD_COUNT] = {0};
-    u64 addresses[TU_GPUVA_CAPACITY] = {0};
-    u64 context = 0, extra = 0;
-    u64 root = 0, readonly = 0;
-    u32 created = 0;
+    static TuTask first = { .slot = 0U, .generation = 1000U };
+    static TuTask other = { .slot = 1U, .generation = 2000U };
+    u64 handles[TU_CONTEXT_CAPACITY];
+    u64 replacement, device_generation;
+    u32 device;
     int result = -1;
 
-    if (tu_bo_init() != TU_UAPI_OK)
-        return -1;
-    for (u32 card = 0; card < tu_device_count; ++card) {
-        before[card] = tu_bo_free_bytes(card);
-        if (before[card] == ~(u64)0)
-            return -1;
-    }
     if (tu_run_user_unit(13U) != 0)
-        return -1;
-    for (u32 card = 0; card < tu_device_count; ++card)
-        if (tu_bo_free_bytes(card) != before[card])
-            return -1;
-
-    owner.slot = 1U;
-    owner.generation = 0x9911U;
-    foreign.slot = 0U;
-    foreign.generation = 0x9911U;
-    if (tu_context_create(&owner, 0, &context) != TU_UAPI_OK)
-        goto done;
-    if (tu_gpuva_reserve(&foreign, context, 0x10000ULL,
-                          TU_GPUVA_GRANULARITY,
-                          &extra) != TU_UAPI_STALE)
-        goto done;
-    for (; created < TU_GPUVA_CAPACITY; ++created) {
-        if (tu_gpuva_reserve(&owner, context, 0,
-                              TU_GPUVA_GRANULARITY,
-                              &addresses[created]) != TU_UAPI_OK ||
-            addresses[created] != TU_GPUVA_FIRST +
-                                  (u64)created * TU_GPUVA_GRANULARITY)
-            goto done;
+        goto cleanup;
+    if (tu_context_create(&first, 0U, &handles[0]) != TU_UAPI_OK ||
+        tu_context_info(&other, handles[0], &device,
+                        &device_generation) != TU_UAPI_STALE ||
+        tu_context_destroy(&other, handles[0]) != TU_UAPI_STALE)
+        goto cleanup;
+    if (tu_context_info(&first, handles[0], &device,
+                        &device_generation) != TU_UAPI_OK ||
+        device != 0U ||
+        device_generation != ((volatile u32 *)tu_devices[0].bar[0].addr)
+                             [GPGPU_REG_RESET_GENERATION / sizeof(u32)])
+        goto cleanup;
+    for (u32 index = 1U; index < TU_CONTEXT_CAPACITY; ++index) {
+        if (tu_context_create(&first, 0U, &handles[index]) != TU_UAPI_OK)
+            goto cleanup;
     }
-    if (tu_gpuva_reserve(&owner, context, 0,
-                          TU_GPUVA_GRANULARITY,
-                          &extra) != TU_UAPI_NO_MEMORY ||
-        tu_context_destroy(&owner, context) != TU_UAPI_BUSY)
-        goto done;
-    for (u32 index = 0; index < created; ++index) {
-        if (tu_gpuva_release(&owner, context, addresses[index],
-                              TU_GPUVA_GRANULARITY) != TU_UAPI_OK)
-            goto done;
-        addresses[index] = 0;
+    if (tu_context_create(&first, 0U, &replacement) !=
+        TU_UAPI_NO_MEMORY ||
+        tu_context_destroy(&first, handles[0]) != TU_UAPI_OK ||
+        tu_context_create(&first, 0U, &replacement) != TU_UAPI_OK ||
+        replacement == handles[0] ||
+        tu_context_info(&first, handles[0], &device,
+                        &device_generation) != TU_UAPI_STALE)
+        goto cleanup;
+    handles[0] = replacement;
+    for (u32 index = 0U; index < TU_CONTEXT_CAPACITY; ++index) {
+        if (tu_context_destroy(&first, handles[index]) != TU_UAPI_OK)
+            goto cleanup;
     }
-    created = 0;
-    if (tu_gpuva_reserve(&owner, context, 0x10000ULL,
-                          TU_GPUVA_GRANULARITY, &extra) != TU_UAPI_OK ||
-        tu_task_allocate_page(&owner, TU_PAGE_TABLE, &root) != 0)
-        goto done;
-    owner.user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
-    if (tu_task_allocate_page(&owner, TU_PAGE_USER, &readonly) != 0 ||
-        tu_task_map_page(&owner, 0x500000ULL, readonly,
-                         PTE_U | PTE_R) != 0)
-        goto done;
-    memset((void *)readonly, 0, PAGE_SIZE);
-    TuVaRelease *request = (TuVaRelease *)readonly;
-    request->header.version = TU_UAPI_VERSION;
-    request->header.size = sizeof(*request);
-    request->context = context;
-    request->address = extra;
-    request->bytes = TU_GPUVA_GRANULARITY;
-    if (tu_uapi_dispatch(&owner, TU_UAPI_VA_RELEASE, 0x500000ULL,
-                          sizeof(*request)) != TU_UAPI_OK)
-        goto done;
-    if (tu_context_destroy(&owner, context) != TU_UAPI_OK)
-        goto done;
-    context = 0;
-    for (u32 card = 0; card < tu_device_count; ++card)
-        if (tu_bo_free_bytes(card) != before[card])
-            goto done;
-    tu_puts("TU U13 CHECK per-Context VA reservation, no backing\n");
     result = 0;
-done:
-    if (context) {
-        if (tu_gpuva_drop_owner(&owner) != TU_UAPI_OK)
-            tu_puts("TU U13 CLEANUP FAIL: VA still referenced\n");
-        tu_context_destroy(&owner, context);
-    }
-    tu_task_release(&owner);
+cleanup:
+    tu_context_drop_owner(&first);
+    tu_context_drop_owner(&other);
+    if (!result)
+        tu_puts("TU U13 CHECK owner, capacity, stale handle and generation\n");
     return result;
 }

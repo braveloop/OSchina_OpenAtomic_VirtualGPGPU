@@ -2,14 +2,14 @@
 
 static u64 tu_kernel_stack_top[TU_TASK_CAPACITY];
 
-#if TU_UNIT >= 21
+#if TU_UNIT >= 30
 int tu_task_wait_gpu_stream(TuTask *task, u64 handle, u64 tail)
 {
     (void)task; (void)handle; (void)tail;
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 22
+#if TU_UNIT >= 31
 int tu_task_wait_gpu_event(TuTask *task, TuEventSnapshot *snapshot)
 {
     (void)task; (void)snapshot;
@@ -28,7 +28,7 @@ u64 tu_task_gpu_idle_wfi_count(void)
 }
 #endif
 
-#if TU_UNIT >= 18
+#if TU_UNIT >= 27
 int tu_task_current_can_push(const TuTask *task)
 {
     (void)task;
@@ -81,7 +81,7 @@ int tu_run_user_unit(u32 unit)
 {
     (void)unit;
     (void)tu_kernel_stack_top;
-    return -1; /* TODO U30: select the real u30 ELF and run two Tasks. */
+    return -1; /* TODO U37: select the full U18 ELF and run two Tasks. */
 }
 
 int tu_task_allocate_page(TuTask *task, TuTaskPageKind kind, u64 *physical)

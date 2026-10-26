@@ -86,7 +86,7 @@ serial_text() {
     # match.  Treat only that expected SIGPIPE as a successful producer exit.
     [ "$status" -eq 0 ] || [ "$status" -eq 141 ]
 }
-"$QEMU" -M rscvos -m 1G -smp 8 -bios none \
+"$QEMU" -M rscvos,iommu=on -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
     "${device_args[@]}" -display none \
     -serial "file:$SERIAL" -serial null -serial null \

@@ -13,7 +13,7 @@ typedef enum TuManagedResidency {
     TU_MANAGED_GPU_RESIDENT = 2,
     TU_MANAGED_MIGRATING_TO_CPU = 3,
     TU_MANAGED_POISONED = 4,
-#if TU_UNIT >= 35
+#if TU_UNIT >= 23
     TU_MANAGED_GPU_LEASED = 5,
     TU_MANAGED_MIGRATING_TO_GPU = 6,
 #endif
@@ -36,7 +36,7 @@ int tu_managed_publish_gpu(TuTask *owner, u64 handle);
 int tu_managed_cpu_fault(TuTask *owner, u64 address, bool write);
 int tu_managed_free(TuTask *owner, u64 handle);
 int tu_managed_drop_owner(TuTask *owner);
-#if TU_UNIT >= 35
+#if TU_UNIT >= 23
 int tu_managed_submit_begin(TuTask *owner, u64 context_handle,
                              u32 *revoked_mask);
 void tu_managed_submit_end(TuTask *owner, u64 context_handle,

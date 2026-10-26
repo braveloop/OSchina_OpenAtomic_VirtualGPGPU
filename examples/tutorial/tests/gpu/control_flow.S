@@ -1,4 +1,4 @@
-/* U05: two forward joins, per-lane loop counts, and an early lane-0 exit. */
+/* U07: two forward joins, per-lane loop counts, and an early lane-0 exit. */
     .option norvc
     .option norelax
     .section .text

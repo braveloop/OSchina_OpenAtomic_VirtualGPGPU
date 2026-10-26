@@ -1,129 +1,119 @@
-#include "tu_test_support.h"
+#include "bo.h"
+#include "task.h"
+#include "tu_trace.h"
+#include <rvos/mmio.h>
 
-#define U46_CODE 0xb0000U
-#define U46_ARGS 0xb1000U
-#define U46_W 0xb2000U
-#define U46_X 0xb5000U
-#define U46_B 0xb6000U
-#define U46_Y 0xb7000U
-#define U46_MAX_N 65U
-#define U46_MAX_K 33U
-#define U46_POISON 0xdeadbeefU
+#ifndef TU_TRACE
+#define TU_TRACE 0
+#endif
 
-extern const u8 tu_gpu_gemv_fp32_start[], tu_gpu_gemv_fp32_end[];
+static TuTask owner;
+static DmaBuffer bounce;
+static GPGPUTraceRecord record;
 
-static TuRing rings[TU_CARD_COUNT];
-static u32 weights[U46_MAX_K * U46_MAX_N];
-static u32 input[U46_MAX_K];
-static u32 bias[U46_MAX_N];
-static u32 output[U46_MAX_N + 4U];
-
-static int copy_span(TuRing *ring, DmaBuffer *page, u32 addr,
-                     void *data, u32 bytes, bool from_vram)
+static int read_copy_trace(u32 card, const TuEngineTicket *ticket,
+                           TuEngineTrace *trace)
 {
-    u8 *cursor = data;
-    for (u32 at = 0; at < bytes;) {
-        u32 part = bytes - at;
-        if (part > TU_DMA_PAGE_BYTES)
-            part = TU_DMA_PAGE_BYTES;
-        if (tu_unit_copy(ring, page, addr + at, cursor + at,
-                         part, from_vram) != 0)
-            return -1;
-        at += part;
-    }
-    return 0;
-}
+    volatile u32 *mmio = (volatile u32 *)tu_devices[card].bar[0].addr;
+    u32 words[TU_ENGINE_TRACE_BYTES / sizeof(u32)];
+    u32 at = TU_REG_COPY_TRACE / sizeof(u32);
+    u64 first = (u64)mmio[at] | ((u64)mmio[at + 1U] << 32);
 
-/* q denotes exact integer quarters; the fixture never needs CPU floating point. */
-static u32 quarter_bits(u32 q)
-{
-    u32 top = 0, mantissa;
-    if (!q)
-        return 0;
-    while ((q >> (top + 1U)) != 0U)
-        ++top;
-    mantissa = (q << (23U - top)) & 0x7fffffU;
-    return ((top + 125U) << 23) | mantissa;
-}
-
-static int one_shape(TuRing *ring, DmaBuffer *page, u32 k, u32 n,
-                     u32 with_bias, u32 card)
-{
-    u32 args[7] = {U46_W, U46_X, U46_B, U46_Y, k, n, with_bias};
-    u64 seqno;
-    for (u32 row = 0; row < k; ++row) {
-        input[row] = row % 3U == 0U ? 0x3f800000U :
-                     row % 3U == 1U ? 0x40000000U : 0x40400000U;
-        for (u32 col = 0; col < n; ++col)
-            weights[row * n + col] =
-                quarter_bits((col + card) % 5U + 1U);
-    }
-    for (u32 col = 0; col < n; ++col)
-        bias[col] = quarter_bits(2U * (col % 3U));
-    for (u32 col = 0; col < n + 4U; ++col)
-        output[col] = U46_POISON;
-    if (tu_unit_copy(ring, page, U46_ARGS, args, sizeof(args), false) ||
-        copy_span(ring, page, U46_W, weights, k * n * 4U, false) ||
-        tu_unit_copy(ring, page, U46_X, input, k * 4U, false) ||
-        tu_unit_copy(ring, page, U46_B, bias, n * 4U, false) ||
-        tu_unit_copy(ring, page, U46_Y, output, (n + 4U) * 4U, false) ||
-        tu_dispatch_launch_geometry(ring, U46_CODE, U46_ARGS,
-                                    (n + 31U) / 32U, 32U, 0U, &seqno) ||
-        tu_ring_wait(ring, seqno) ||
-        tu_unit_copy(ring, page, U46_Y, output, (n + 4U) * 4U, true))
+    if (!first || (first & 1U))
         return -1;
-    for (u32 col = 0; col < n; ++col) {
-        u32 q = with_bias ? 2U * (col % 3U) : 0U;
-        for (u32 row = 0; row < k; ++row)
-            q += ((col + card) % 5U + 1U) * (row % 3U + 1U);
-        if (output[col] != quarter_bits(q)) {
-            tu_puts("TU U46 NUMERIC FAIL col="); tu_print_dec(col);
-            tu_puts(" actual="); tu_print_hex(output[col]);
-            tu_puts(" expected="); tu_print_hex(quarter_bits(q));
-            tu_puts("\n");
-            return -1;
-        }
-    }
-    for (u32 col = n; col < n + 4U; ++col)
-        if (output[col] != U46_POISON)
-            return -1;
-    return 0;
+    mmio_acquire();
+    for (u32 i = 0; i < TU_ENGINE_TRACE_BYTES / sizeof(u32); ++i)
+        words[i] = mmio[at + i];
+    mmio_acquire();
+    if (first != ((u64)mmio[at] | ((u64)mmio[at + 1U] << 32)) ||
+        first != ((u64)words[0] | ((u64)words[1] << 32)))
+        return -1;
+    trace->stamp = first;
+    trace->reset_generation = words[2];
+    trace->engine = words[3];
+    trace->engine_seq = (u64)words[4] | ((u64)words[5] << 32);
+    trace->global_seq = (u64)words[6] | ((u64)words[7] << 32);
+    trace->begin_ns = (u64)words[8] | ((u64)words[9] << 32);
+    trace->end_ns = (u64)words[10] | ((u64)words[11] << 32);
+    trace->status = words[12];
+    return trace->engine == TU_ENGINE_COPY &&
+           trace->reset_generation == ticket->reset_generation &&
+           trace->engine_seq == ticket->engine_seq &&
+           trace->global_seq == ticket->global_seq &&
+           trace->status == TU_ENGINE_TRACE_DONE &&
+           trace->begin_ns && trace->end_ns > trace->begin_ns &&
+           !words[13] && !words[14] && !words[15] ? 0 : -1;
 }
 
 int tu_test_unit46(void)
 {
-    DmaBuffer page = {0};
-    static const u32 shapes[][2] = {{1U, 1U}, {7U, 31U},
-                                     {7U, 33U}, {33U, 65U}};
-    u32 count = 0;
-    int result = -1;
-    u64 bytes = tu_gpu_gemv_fp32_end - tu_gpu_gemv_fp32_start;
-
-    if (!bytes || bytes > TU_DMA_PAGE_BYTES || (bytes & 3U) ||
-        tu_run_user_unit(46U) || dma_alloc_pages(0, &page))
-        goto done;
+    if (tu_trace_engine_id(TU_ENGINE_COPY) != GPGPU_ENGINE_COPY ||
+        tu_trace_engine_id(TU_ENGINE_COMPUTE) != GPGPU_ENGINE_COMPUTE ||
+        tu_trace_engine_id(2U) != ~0U ||
+        tu_run_user_unit(46U) != 0 ||
+        dma_alloc_pages(0, &bounce) != 0)
+        return -1;
     for (u32 card = 0; card < tu_device_count; ++card) {
-        TuRing *ring = &rings[card];
-        ring->card = &tu_devices[card];
-        count = card + 1U;
-        if (tu_ring_init(ring, ring->card, TU_RING_OFFSET,
-                         TU_RING_ENTRIES) ||
-            tu_dispatch_upload(ring, U46_CODE,
-                               tu_gpu_gemv_fp32_start, (u32)bytes))
-            goto done;
-        for (u32 shape = 0; shape < sizeof(shapes) / sizeof(shapes[0]);
-             ++shape)
-            for (u32 enabled = 0; enabled < 2U; ++enabled)
-                if (one_shape(ring, &page, shapes[shape][0],
-                              shapes[shape][1], enabled, card))
-                    goto done;
-    }
-    tu_puts("TU U46 CHECK gemv=1 shapes=4 bias=2 guards=1\n");
-    result = 0;
-done:
-    if (result) {
-        tu_puts("TU U46 DIAG card="); tu_print_dec(count);
+        TuBoTransfer transfer = {0};
+        TuBoCopyLease lease = {0};
+        TuEngineTrace trace = {0};
+        TuContext *owned_context = NULL;
+        u64 context = 0, bo = 0;
+
+        owner.slot = 0U;
+        owner.generation = 0x4400U + card;
+        memset(bounce.cpu_addr, 0x44, 256U);
+        if (tu_context_create(&owner, card, &context) != TU_UAPI_OK ||
+            tu_bo_create(&owner, context, 65536ULL, &bo) != TU_UAPI_OK ||
+            tu_context_acquire(&owner, context,
+                               &owned_context) != TU_UAPI_OK ||
+            tu_bo_copy_acquire(&owner, owned_context, bo, 0U, 256U,
+                               &lease) != TU_UAPI_OK ||
+            tu_bo_copy_submit(&lease, 0U, bounce.phys_addr, 256U,
+                              false, &transfer) != TU_UAPI_OK ||
+            tu_bo_transfer_wait(&transfer) != TU_UAPI_OK ||
+            !transfer.quiet)
+            return -1;
+        if (read_copy_trace(card, &transfer.engine_ticket, &trace))
+            return -1;
+        tu_bo_copy_release(&lease);
+        tu_context_put(owned_context);
+        memset(&record, 0, sizeof(record));
+        record.magic = GPGPU_TRACE_MAGIC;
+        record.version = GPGPU_TRACE_VERSION;
+        record.size = GPGPU_TRACE_RECORD_SIZE;
+        record.stage = GPGPU_TRACE_ENGINE_BEGIN;
+        record.work_kind = GPGPU_TRACE_WORK_COPY;
+        record.device_id = card;
+        record.engine_id = tu_trace_engine_id(trace.engine);
+        record.reset_generation = trace.reset_generation;
+        record.seqno = trace.global_seq;
+        record.host_ns = trace.begin_ns;
+        if (record.engine_id != GPGPU_ENGINE_COPY ||
+            record.seqno != transfer.engine_ticket.global_seq ||
+            record.host_ns == 0U)
+            return -1;
+#if TU_TRACE
+        tu_puts("TU U46 TRACE card="); tu_print_dec(card);
+        tu_puts(" generation="); tu_print_dec(record.reset_generation);
+        tu_puts(" seq="); tu_print_dec(record.seqno);
+        tu_puts(" engine="); tu_print_dec(record.engine_id);
+        tu_puts(" begin="); tu_print_dec(trace.begin_ns);
+        tu_puts(" end="); tu_print_dec(trace.end_ns);
         tu_puts("\n");
+#endif
+        if (tu_bo_destroy(&owner, context, bo) != TU_UAPI_OK ||
+            tu_context_destroy(&owner, context) != TU_UAPI_OK)
+            return -1;
     }
-    return tu_unit_reset_all(rings, count, &page) ? -1 : result;
+    dma_free_pages(&bounce);
+#if TU_TRACE
+    tu_puts("TU U46 TRACE ON version=1 records-per-card=5\n");
+#else
+    tu_puts("TU U46 TRACE OFF version=1\n");
+#endif
+    tu_puts("TU U46 CHECK timeline-v1=1 engine-map=1 cards=");
+    tu_print_dec(tu_device_count);
+    tu_puts("\n");
+    return 0;
 }

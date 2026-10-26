@@ -1,12 +1,14 @@
 #include "stream.h"
 
-#if TU_UNIT >= 23
+#if TU_UNIT >= 18
 int tu_stream_cancel_queued(TuTask *owner, u64 handle)
 {
     (void)owner; (void)handle;
     return TU_UAPI_NOT_SUPPORTED;
 }
+#endif
 
+#if TU_UNIT >= 32
 u64 tu_stream_exit_cancel_job_count(void)
 {
     return 0; /* TODO: count only actual Task-exit queued Job releases. */
@@ -16,7 +18,7 @@ u64 tu_stream_exit_cancel_wait_count(void)
 {
     return 0; /* TODO: count only actual Task-exit WAIT snapshot puts. */
 }
-#if TU_UNIT >= 58
+#if TU_UNIT >= 60
 u64 tu_stream_exit_cancel_graph_count(void)
 {
     return 0; /* TODO: count only actual Task-exit queued Graph releases. */
@@ -24,7 +26,7 @@ u64 tu_stream_exit_cancel_graph_count(void)
 #endif
 #endif
 
-#if TU_UNIT >= 22
+#if TU_UNIT >= 31
 int tu_stream_prefix_capture(TuTask *owner, u64 stream,
                              TuContext *expected, TuStreamPrefix *prefix)
 {
@@ -51,7 +53,7 @@ int tu_stream_wait_event(TuTask *owner, u64 stream,
 }
 #endif
 
-/* Deliberately independent: U21 supplies the bounded Stream/Job engine. */
+/* Independent learner skeleton: U18 introduces FREE/cancel; U30 adds Jobs. */
 int tu_stream_create(TuTask *owner, u64 context_handle, u64 *handle)
 {
     (void)owner;
@@ -113,30 +115,30 @@ int tu_stream_launch_sync(TuTask *owner, u64 context_handle,
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 24
+#if TU_UNIT >= 33
 int tu_stream_copy_async(TuTask *owner, const TuCopyAsync *request)
 {
     (void)owner; (void)request;
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 25
+#if TU_UNIT >= 34
 int tu_stream_copy_2d_async(TuTask *owner, const TuCopy2DAsync *request)
 {
     (void)owner; (void)request;
     return TU_UAPI_NOT_SUPPORTED;
 }
 #endif
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 int tu_stream_copy_d2d_async(TuTask *owner, const TuCopyD2DAsync *request)
 {
     (void)owner; (void)request;
-    return TU_UAPI_NOT_SUPPORTED; /* U26: reuse the accepted COPY FIFO. */
+    return TU_UAPI_NOT_SUPPORTED; /* U35: reuse the accepted COPY FIFO. */
 }
 #endif
 #endif
 
-#if TU_UNIT >= 30
+#if TU_UNIT >= 18
 int tu_stream_pool_free_async(TuTask *owner,
                                const TuPoolFreeAsync *request)
 {

@@ -20,7 +20,7 @@ TuS64 tu_runtime_malloc(TuU64 bytes, TuRuntimeBuffer *buffer);
 TuS64 tu_runtime_copy(const TuRuntimeBuffer *buffer, TuU64 offset,
                       void *user, TuU64 bytes, TuU32 direction);
 TuS64 tu_runtime_free(TuRuntimeBuffer *buffer);
-#if TU_UNIT >= 28
+#if TU_HAS_UNIT_37
 TuS64 tu_runtime_stream_create(TuU64 *stream);
 TuS64 tu_runtime_stream_destroy(TuU64 stream);
 TuS64 tu_runtime_stream_query(TuU64 stream);
@@ -31,7 +31,7 @@ TuS64 tu_runtime_event_destroy(TuU64 event);
 TuS64 tu_runtime_event_record(TuU64 event, TuU64 stream);
 TuS64 tu_runtime_event_query(TuU64 event);
 TuS64 tu_runtime_event_sync(TuU64 event);
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 TuS64 tu_runtime_graph_begin(TuU64 stream);
 TuS64 tu_runtime_graph_end(TuU64 stream, TuU64 *graph);
 TuS64 tu_runtime_graph_destroy(TuU64 graph);

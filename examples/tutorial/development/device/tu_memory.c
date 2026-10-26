@@ -1,9 +1,9 @@
 #include "qemu/osdep.h"
 #include "tu_memory.h"
 
-/* TODO U29: hash physical 4 KiB pages to sorted, unique stripes.  The
- * development endpoint cannot claim concurrent Copy/Compute access until
- * this module protects PTE, RV32, DMA and D2D accesses alike. */
+/* TODO U19: hash physical 4 KiB pages to sorted, unique stripes for Managed
+ * memory; U36 dual-engine execution reuses this protection.  The development
+ * endpoint cannot claim concurrent PTE, RV32, DMA or D2D access until then. */
 void tu_memory_init(TuMemory *memory, uint8_t *vram, uint64_t size)
 {
     memory->vram = vram;

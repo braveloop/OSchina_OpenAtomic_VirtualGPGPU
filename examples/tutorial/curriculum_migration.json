@@ -1,0 +1,83 @@
+{
+  "version": 2,
+  "moves": [
+    {
+      "old_first": 32,
+      "new_first": 18,
+      "count": 7,
+      "old_part": "part-07-memory-coherence",
+      "new_part": "part-04-memory-coherence",
+      "title": "GPGPU 虚拟内存与软件一致性"
+    },
+    {
+      "old_first": 18,
+      "new_first": 25,
+      "count": 5,
+      "old_part": "part-04-vm-context-management",
+      "new_part": "part-05-vm-context-management",
+      "title": "映射事务与上下文管理"
+    },
+    {
+      "old_first": 23,
+      "new_first": 30,
+      "count": 5,
+      "old_part": "part-05-asynchronous-runtime",
+      "new_part": "part-06-asynchronous-runtime",
+      "title": "Kernel 提交与异步队列"
+    },
+    {
+      "old_first": 28,
+      "new_first": 35,
+      "count": 4,
+      "old_part": "part-06-copy-engines",
+      "new_part": "part-07-copy-engines",
+      "title": "数据复制与双引擎"
+    }
+  ],
+  "test_activations": [
+    {
+      "unit": "17",
+      "base_fixed": "tests/units/u17_pool_base.c",
+      "base_marker": "TU BASE PASS unit=17",
+      "integration_fixed": "tests/units/u17.c",
+      "integration_fixed_entry": "tu_test_unit17",
+      "integration_fixed_sha256": "3db1736d1e5a0c612fde0d22ec7e08b2d2d68a828fd27cc3e0a87a2cb38c3e23",
+      "integration_user": "tests/user/u17.c",
+      "integration_gpu_blobs": ["tests/gpu/stream_add.S"],
+      "integration_user_entry": "main",
+      "integration_user_sha256": "d7f9bc54c5513a2d29d337825804620c950c5536ecbb6c31732d14ecb68c114f",
+      "integration_marker": "TU UNIT PASS unit=17",
+      "integration_due_unit": "37"
+    },
+    {
+      "unit": "18",
+      "base_fixed": "tests/units/u18_free_base.c",
+      "base_marker": "TU BASE PASS unit=18",
+      "integration_fixed": "tests/units/u18.c",
+      "integration_fixed_entry": "tu_test_unit18",
+      "integration_fixed_sha256": "48a31bd9a99d2d7a9fb3a2e7fe9ab6f2e91d6e77e4efebd148fd099f69beecea",
+      "integration_user": "tests/user/u18.c",
+      "integration_gpu_blobs": ["tests/gpu/stream_add.S"],
+      "integration_user_entry": "main",
+      "integration_user_sha256": "2ccad272e38109265880ded267b628e621aa1a709784b4c9d95591338c6cea80",
+      "integration_marker": "TU UNIT PASS unit=18",
+      "integration_due_unit": "37"
+    }
+  ],
+  "source_activations": [
+    {
+      "from_unit": "30",
+      "to_unit": "18",
+      "development_modules": ["kernel/stream.h", "kernel/stream.c"]
+    }
+  ],
+  "early_device_level": {
+    "17": 14,
+    "18": 14,
+    "19": 14,
+    "20": 14,
+    "21": 14,
+    "22": 14,
+    "23": 14
+  }
+}

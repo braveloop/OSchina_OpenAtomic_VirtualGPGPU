@@ -61,7 +61,7 @@ void tu_irq_trap(u64 cause)
 {
     u64 claim = tu_plic_context() + 4U;
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (cause == ((1ULL << 63) | 5U)) {
         sbi_set_timer(~0ULL); /* Re-arm only at the scheduler's idle check. */
         return;

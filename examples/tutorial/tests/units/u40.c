@@ -2,8 +2,8 @@
 #include "gpuva.h"
 #include "gpu_vm.h"
 #include "graph.h"
-#include "managed.h"
 #include "module.h"
+#include "pin.h"
 #include "stream.h"
 #include "task.h"
 #include "tu_contract.h"
@@ -11,27 +11,28 @@
 #define U40_PAGE 65536ULL
 #define U40_WORDS 32U
 #define U40_PROGRESS_LIMIT 20000000U
+#define U40_USER_BASE 0x700000ULL
+#define U40_USER_PAGE 4096ULL
 
 extern const u8 tu_gpu_module_add_start[], tu_gpu_module_add_end[];
 
-typedef struct TuU40Fixture {
+typedef struct TuU38Fixture {
     TuTask owner;
     DmaBuffer bounce;
     u64 context;
-    u64 bo[4];
-    u64 va[4];
+    u64 bo[3];
+    u64 va[3];
     u64 module;
     u64 function;
     u64 stream;
-    u64 graph[2];
+    u64 graph;
     u64 exec;
-    u64 managed;
-    u64 managed_va;
+    u64 user_physical[3];
+    u64 pin[3];
     u32 card;
-} TuU40Fixture;
+} TuU38Fixture;
 
-static TuU40Fixture tu_u40_fixture;
-static TuTask tu_u40_foreign;
+static TuU38Fixture tu_u38_fixture;
 
 static int fail(const char *phase, u32 card, int status)
 {
@@ -45,7 +46,7 @@ static int fail(const char *phase, u32 card, int status)
     return -1;
 }
 
-static int transfer(TuU40Fixture *fixture, u32 index, bool from_vram)
+static int transfer(TuU38Fixture *fixture, u32 index, bool from_vram)
 {
     TuBoTransfer token = {0};
     int status = tu_bo_transfer_begin(&fixture->owner, fixture->context,
@@ -62,7 +63,7 @@ static int transfer(TuU40Fixture *fixture, u32 index, bool from_vram)
            fail("transfer-wait", fixture->card, status);
 }
 
-static int setup(TuU40Fixture *fixture, u32 card)
+static int setup(TuU38Fixture *fixture, u32 card)
 {
     static const char main_name[8] = {'m', 'a', 'i', 'n'};
     u32 image_bytes = (u32)(tu_gpu_module_add_end - tu_gpu_module_add_start);
@@ -70,14 +71,14 @@ static int setup(TuU40Fixture *fixture, u32 card)
 
     fixture->card = card;
     fixture->owner.slot = 0U;
-    fixture->owner.generation = 0x4000U + card;
+    fixture->owner.generation = 0x3800U + card;
     if (!image_bytes || image_bytes > TU_MODULE_IMAGE_MAX ||
         (image_bytes & 3U) || dma_alloc_pages(0, &fixture->bounce) != 0)
         return fail("bounce", card, -1);
     status = tu_context_create(&fixture->owner, card, &fixture->context);
     if (status != TU_UAPI_OK)
         return fail("context", card, status);
-    for (u32 i = 0; i < 4U; ++i) {
+    for (u32 i = 0; i < 3U; ++i) {
         fixture->va[i] = 0x40000ULL + (u64)i * U40_PAGE;
         status = tu_bo_create(&fixture->owner, fixture->context,
                               U40_PAGE, &fixture->bo[i]);
@@ -116,28 +117,37 @@ static int setup(TuU40Fixture *fixture, u32 card)
     return transfer(fixture, 1U, false);
 }
 
-static int capture(TuU40Fixture *fixture, u32 output, u32 nodes,
-                   u64 *graph)
+static int capture(TuU38Fixture *fixture)
 {
     u32 args[3] = {(u32)fixture->va[0], (u32)fixture->va[1],
-                   (u32)fixture->va[output]};
+                   (u32)fixture->va[2]};
     int status = tu_graph_begin(&fixture->owner, fixture->context,
                                  fixture->stream);
 
     if (status != TU_UAPI_OK)
         return fail("begin", fixture->card, status);
-    for (u32 i = 0; i < nodes; ++i) {
+    for (u32 i = 0; i < 6U; ++i) {
         status = tu_graph_capture_kernel(&fixture->owner,
                    fixture->context, fixture->stream, fixture->function,
                    args, sizeof(args), 1U, 32U, 0U);
         if (status != TU_UAPI_OK)
-            return fail("capture", fixture->card, status);
+            return fail("capture-six", fixture->card, status);
     }
-    status = tu_graph_end(&fixture->owner, fixture->stream, graph);
-    return status == TU_UAPI_OK ? 0 : fail("end", fixture->card, status);
+    status = tu_graph_end(&fixture->owner, fixture->stream,
+                           &fixture->graph);
+    if (status != TU_UAPI_OK)
+        return fail("end", fixture->card, status);
+    status = tu_graph_instantiate(&fixture->owner, fixture->graph,
+                                   &fixture->exec);
+    if (status != TU_UAPI_OK)
+        return fail("instantiate", fixture->card, status);
+    status = tu_graph_destroy(&fixture->owner, fixture->graph);
+    fixture->graph = 0;
+    return status == TU_UAPI_OK ? 0 : fail("template-drop", fixture->card,
+                                          status);
 }
 
-static int drain(TuU40Fixture *fixture)
+static int drain(TuU38Fixture *fixture)
 {
     int status = TU_UAPI_NOT_READY;
 
@@ -152,185 +162,133 @@ static int drain(TuU40Fixture *fixture)
                                            status);
 }
 
-static int update_and_replay(TuU40Fixture *fixture)
+static int replay(TuU38Fixture *fixture)
 {
-    TuTask *foreign = &tu_u40_foreign;
-    u64 incompatible = 0;
     int status;
 
-    if (capture(fixture, 2U, 1U, &fixture->graph[0]) ||
-        tu_graph_instantiate(&fixture->owner, fixture->graph[0],
-                              &fixture->exec) != TU_UAPI_OK ||
-        !fixture->exec)
-        return fail("v1", fixture->card, -1);
-    memset(foreign, 0, sizeof(*foreign));
-    foreign->slot = 1U;
-    foreign->generation = 0x40f0U + fixture->card;
-    if (tu_graph_exec_destroy(foreign, fixture->exec) !=
-            TU_UAPI_STALE ||
-        tu_graph_exec_update(foreign, fixture->exec,
-                              fixture->graph[0]) != TU_UAPI_STALE ||
-        tu_graph_launch(foreign, fixture->exec,
-                         fixture->stream) != TU_UAPI_STALE)
-        return fail("foreign-owner", fixture->card, -1);
-    if (capture(fixture, 3U, 2U, &incompatible))
-        return -1;
-    status = tu_graph_exec_update(&fixture->owner, fixture->exec,
-                                   incompatible);
-    if (status != TU_UAPI_STALE ||
-        tu_graph_destroy(&fixture->owner, incompatible) != TU_UAPI_OK)
-        return fail("failed-update", fixture->card, status);
-    incompatible = 0;
-    if (capture(fixture, 3U, 1U, &incompatible) ||
-        tu_graph_test_set_edge(&fixture->owner, incompatible, 0U, 0U) !=
-            TU_UAPI_OK)
-        return fail("topology-setup", fixture->card, -1);
-    status = tu_graph_exec_update(&fixture->owner, fixture->exec,
-                                   incompatible);
-    if (status != TU_UAPI_INVALID ||
-        tu_graph_destroy(&fixture->owner, incompatible) != TU_UAPI_OK)
-        return fail("topology-update", fixture->card, status);
-    incompatible = 0;
-    if (capture(fixture, 3U, 1U, &fixture->graph[1]))
-        return -1;
-    if (tu_graph_launch(&fixture->owner, fixture->exec,
-                         fixture->stream) != TU_UAPI_OK)
-        return fail("queued-v1", fixture->card, -1);
-    status = tu_graph_exec_update(&fixture->owner, fixture->exec,
-                                   fixture->graph[1]);
-    if (status != TU_UAPI_OK)
-        return fail("publish-v2", fixture->card, status);
-    if (tu_graph_launch(&fixture->owner, fixture->exec,
-                         fixture->stream) != TU_UAPI_OK)
-        return fail("queued-v2", fixture->card, -1);
-    status = tu_graph_exec_update(&fixture->owner, fixture->exec,
-                                   fixture->graph[0]);
-    if (status != TU_UAPI_BUSY)
-        return fail("both-banks-busy", fixture->card, status);
-    if (tu_graph_exec_destroy(&fixture->owner,
-                               fixture->exec) != TU_UAPI_OK)
-        return fail("destroy", fixture->card, -1);
-    if (tu_graph_launch(&fixture->owner, fixture->exec,
-                         fixture->stream) != TU_UAPI_STALE)
-        return fail("destroy-stale", fixture->card, -1);
-    fixture->exec = 0;
-    if (drain(fixture))
-        return -1;
-    for (u32 output = 2U; output < 4U; ++output) {
-        memset(fixture->bounce.cpu_addr, 0, U40_WORDS * sizeof(u32));
-        if (transfer(fixture, output, true))
+    if (tu_gpu_vm_unmap(&fixture->owner, fixture->context,
+                         fixture->va[2], U40_PAGE) != TU_UAPI_BUSY ||
+        tu_gpuva_release(&fixture->owner, fixture->context,
+                          fixture->va[2], U40_PAGE) != TU_UAPI_BUSY ||
+        tu_bo_destroy(&fixture->owner, fixture->context,
+                       fixture->bo[2]) != TU_UAPI_BUSY)
+        return fail("idle-exec-mapping-ref", fixture->card, -1);
+    for (u32 round = 0; round < 2U; ++round) {
+        for (u32 item = 0; item < TU_STREAM_FIFO_CAPACITY; ++item) {
+            status = tu_graph_launch(&fixture->owner, fixture->exec,
+                                      fixture->stream);
+            if (status != TU_UAPI_OK)
+                return fail("fifo-four", fixture->card, status);
+        }
+        status = tu_graph_launch(&fixture->owner, fixture->exec,
+                                  fixture->stream);
+        if (status != TU_UAPI_BUSY)
+            return fail("fifo-fifth", fixture->card, status);
+        if (drain(fixture))
             return -1;
-        for (u32 lane = 0; lane < U40_WORDS; ++lane)
-            if (((u32 *)fixture->bounce.cpu_addr)[lane] !=
-                100U + lane + fixture->card + 900U + 3U * lane)
-                return fail("version-value", fixture->card,
-                            (int)(output * 32U + lane));
     }
-    if (tu_graph_destroy(&fixture->owner,
-                          fixture->graph[1]) != TU_UAPI_OK)
-        return fail("v2-template-drop", fixture->card, -1);
-    fixture->graph[1] = 0;
+    memset(fixture->bounce.cpu_addr, 0, U40_WORDS * sizeof(u32));
+    if (transfer(fixture, 2U, true))
+        return -1;
+    for (u32 lane = 0; lane < U40_WORDS; ++lane)
+        if (((u32 *)fixture->bounce.cpu_addr)[lane] !=
+             100U + lane + fixture->card + 900U + 3U * lane)
+            return fail("value", fixture->card, (int)lane);
     return 0;
 }
 
-static int managed_replay(TuU40Fixture *fixture)
+static int mixed_copy(TuU38Fixture *fixture)
 {
-    TuManagedInfo info = {0};
-    TuGpuWaitInfo wait = {0};
-    TuRing *ring = tu_bo_device_ring(fixture->card);
+    u32 args[3] = {(u32)fixture->va[0], (u32)fixture->va[1],
+                   (u32)fixture->va[2]};
+    volatile u32 *regs = (volatile u32 *)tu_devices[fixture->card].bar[0].addr;
+    TuCopyAsync copy = {0};
     u64 root = 0, graph = 0, exec = 0;
-    u32 args[3];
+    u32 before;
     u32 phase = 0;
-    int status = TU_UAPI_NOT_READY;
     int result = -1;
 
-    if (tu_task_allocate_page(&fixture->owner, TU_PAGE_TABLE,
-                               &root) != 0)
-        return fail("managed-root", fixture->card, -1);
+    if (tu_task_allocate_page(&fixture->owner, TU_PAGE_TABLE, &root) != 0)
+        return fail("mixed-root", fixture->card, -1);
     phase = 1;
     fixture->owner.user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
-    if (tu_managed_alloc(&fixture->owner, fixture->context,
-                          TU_MANAGED_BLOCK_BYTES,
-                          &fixture->managed,
-                          &fixture->managed_va) != TU_UAPI_OK ||
-        tu_managed_query(&fixture->owner, fixture->managed,
-                          &info) != TU_UAPI_OK)
-        return fail("managed-alloc", fixture->card, -1);
+    for (u32 i = 0; i < 3U; ++i) {
+        phase = 10U + i * 3U;
+        if (tu_task_allocate_page(&fixture->owner, TU_PAGE_USER,
+                                   &fixture->user_physical[i]) != 0)
+            goto done;
+        phase = 11U + i * 3U;
+        if (tu_task_map_page(&fixture->owner,
+                             U40_USER_BASE + (u64)i * U40_USER_PAGE,
+                             fixture->user_physical[i],
+                             PTE_U | PTE_R | PTE_W) != 0)
+            goto done;
+        phase = 12U + i * 3U;
+        if (tu_pin_register(&fixture->owner,
+                             U40_USER_BASE + (u64)i * U40_USER_PAGE,
+                             U40_USER_PAGE,
+                             i == 2U ? (TU_HOST_ACCESS_READ |
+                                        TU_HOST_ACCESS_WRITE) :
+                                       TU_HOST_ACCESS_READ,
+                             &fixture->pin[i]) != TU_UAPI_OK)
+            goto done;
+        memset((void *)fixture->user_physical[i], 0, U40_USER_PAGE);
+    }
     phase = 2;
-    for (u32 lane = 0; lane < U40_WORDS; ++lane)
-        ((u32 *)info.ram_physical)[lane] = 0x4000U + lane + fixture->card;
+    for (u32 lane = 0; lane < U40_WORDS; ++lane) {
+        ((u32 *)fixture->user_physical[0])[lane] =
+            100U + lane + fixture->card;
+        ((u32 *)fixture->user_physical[1])[lane] = 900U + 3U * lane;
+    }
     memset(fixture->bounce.cpu_addr, 0, U40_WORDS * sizeof(u32));
-    if (transfer(fixture, 2U, false))
-        goto done;
+    for (u32 i = 0; i < 3U; ++i)
+        if (transfer(fixture, i, false))
+            goto done;
     phase = 3;
-    args[0] = (u32)fixture->managed_va;
-    args[1] = (u32)fixture->va[1];
-    args[2] = (u32)fixture->va[2];
-    phase = 4;
+    before = regs[GPGPU_REG_RING_TAIL / sizeof(u32)];
     if (tu_graph_begin(&fixture->owner, fixture->context,
                        fixture->stream) != TU_UAPI_OK)
         goto done;
+    phase = 4;
+    copy.context = fixture->context;
+    copy.stream = fixture->stream;
+    copy.bytes = U40_WORDS * sizeof(u32);
+    copy.direction = TU_BO_COPY_H2D;
+    for (u32 i = 0; i < 2U; ++i) {
+        copy.pin = fixture->pin[i];
+        copy.bo = fixture->bo[i];
+        if (tu_stream_copy_async(&fixture->owner, &copy) != TU_UAPI_OK)
+            goto done;
+    }
     phase = 5;
-    if (tu_graph_capture_kernel(&fixture->owner, fixture->context,
-                    fixture->stream, fixture->function,
-                    args, sizeof(args), 1U, 32U, 0U) != TU_UAPI_OK)
+    if (tu_stream_launch_async(&fixture->owner, fixture->context,
+                               fixture->stream, fixture->function,
+                               args, sizeof(args), 1U, 32U, 0U) !=
+        TU_UAPI_OK)
         goto done;
     phase = 6;
-    if (tu_graph_end(&fixture->owner, fixture->stream,
-                      &graph) != TU_UAPI_OK || !graph)
+    copy.pin = fixture->pin[2];
+    copy.bo = fixture->bo[2];
+    copy.direction = TU_BO_COPY_D2H;
+    if (tu_stream_copy_async(&fixture->owner, &copy) != TU_UAPI_OK ||
+        tu_graph_end(&fixture->owner, fixture->stream, &graph) != TU_UAPI_OK ||
+        !graph || regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != before ||
+        tu_graph_instantiate(&fixture->owner, graph, &exec) != TU_UAPI_OK ||
+        !exec ||
+        tu_graph_destroy(&fixture->owner, graph) != TU_UAPI_OK)
         goto done;
     phase = 7;
-    if (tu_graph_instantiate(&fixture->owner, graph,
-                              &exec) != TU_UAPI_OK || !exec)
+    graph = 0;
+    if (tu_pin_unregister(&fixture->owner, fixture->pin[0]) !=
+            TU_UAPI_BUSY ||
+        tu_graph_launch(&fixture->owner, exec,
+                         fixture->stream) != TU_UAPI_OK ||
+        drain(fixture))
         goto done;
     phase = 8;
-    if (tu_graph_launch(&fixture->owner, exec,
-                         fixture->stream) != TU_UAPI_OK ||
-        tu_stream_progress() != TU_UAPI_OK)
-        goto done;
-    phase = 9;
-    for (u32 attempt = 0; attempt < U40_PROGRESS_LIMIT; ++attempt) {
-        status = tu_gpu_vm_wait_query(&fixture->owner,
-                    fixture->context, &wait);
-        if (status != TU_UAPI_NOT_READY)
-            break;
-    }
-    if (status != TU_UAPI_OK || wait.seqno != ring->next_seq - 1U ||
-        wait.page != fixture->managed_va ||
-        wait.access != TU_VM_ACCESS_R) {
-        tu_puts("TU U40 WAIT status/seq/expected/page/access=");
-        tu_print_hex((u64)(long)status);
-        tu_puts("/");
-        tu_print_hex(wait.seqno);
-        tu_puts("/");
-        tu_print_hex(ring->next_seq - 1U);
-        tu_puts("/");
-        tu_print_hex(wait.page);
-        tu_puts("/");
-        tu_print_hex(wait.access);
-        tu_puts("\n");
-        goto done;
-    }
-    phase = 10;
-    if (tu_managed_free(&fixture->owner,
-                         fixture->managed) != TU_UAPI_BUSY)
-        goto done;
-    phase = 11;
-    if (tu_managed_gpu_fault_service(&fixture->owner,
-                                      fixture->managed,
-                                      &wait) != TU_UAPI_OK)
-        goto done;
-    phase = 12;
-    if (drain(fixture))
-        goto done;
-    phase = 13;
-    memset(fixture->bounce.cpu_addr, 0, U40_WORDS * sizeof(u32));
-    if (transfer(fixture, 2U, true))
-        goto done;
-    phase = 14;
     for (u32 lane = 0; lane < U40_WORDS; ++lane)
-        if (((u32 *)fixture->bounce.cpu_addr)[lane] !=
-            0x4000U + lane + fixture->card + 900U + 3U * lane)
+        if (((u32 *)fixture->user_physical[2])[lane] !=
+            100U + lane + fixture->card + 900U + 3U * lane)
             goto done;
     result = 0;
 done:
@@ -338,102 +296,31 @@ done:
         result = -1;
     if (graph && tu_graph_destroy(&fixture->owner, graph) != TU_UAPI_OK)
         result = -1;
-    if (!result &&
-        (tu_managed_cpu_fault(&fixture->owner,
-                               fixture->managed_va, false) != TU_UAPI_OK ||
-         tu_managed_free(&fixture->owner,
-                          fixture->managed) != TU_UAPI_OK))
-        result = -1;
-    if (!result)
-        fixture->managed = 0;
-    return result ? fail("managed-replay", fixture->card, (int)phase) : 0;
+    return result ? fail("mixed-copy", fixture->card, (int)phase) : 0;
 }
 
-static int queued_exit(TuU40Fixture *fixture)
-{
-    volatile u32 *regs = (volatile u32 *)tu_devices[fixture->card].bar[0].addr;
-    u64 retired;
-    u32 tail;
-    int status;
-
-    if (tu_graph_instantiate(&fixture->owner, fixture->graph[0],
-                              &fixture->exec) != TU_UAPI_OK ||
-        !fixture->exec)
-        return fail("exit-instantiate", fixture->card, -1);
-    /* Instantiate zeroes private parameter BOs through DMA.  Enqueue must
-     * not submit either the active prefix or the queued suffix itself. */
-    tail = regs[GPGPU_REG_RING_TAIL / sizeof(u32)];
-    retired = fixture->exec;
-    status = tu_graph_launch(&fixture->owner, fixture->exec,
-                              fixture->stream);
-    if (status != TU_UAPI_OK)
-        return fail("exit-active-launch", fixture->card, status);
-    if (regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail)
-        return fail("exit-active-enqueue-tail", fixture->card, -1);
-    if (tu_stream_progress() != TU_UAPI_OK)
-        return fail("exit-active-start", fixture->card, -1);
-    if (regs[GPGPU_REG_RING_TAIL / sizeof(u32)] == tail)
-        return fail("exit-active-submit", fixture->card, -1);
-    tail = regs[GPGPU_REG_RING_TAIL / sizeof(u32)];
-    status = tu_graph_launch(&fixture->owner, fixture->exec,
-                              fixture->stream);
-    if (status != TU_UAPI_OK)
-        return fail("exit-queued-launch", fixture->card, status);
-    if (regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail)
-        return fail("exit-queued-enqueue-tail", fixture->card, -1);
-    status = tu_stream_cancel_owner(&fixture->owner);
-    if (status != TU_UAPI_OK)
-        return fail("exit-stream-cancel", fixture->card, status);
-    if (regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail)
-        return fail("exit-stream-cancel-tail", fixture->card, -1);
-    status = tu_graph_drop_owner(&fixture->owner);
-    if (status != TU_UAPI_BUSY || tu_stream_owner_quiet(&fixture->owner))
-        return fail("exit-active-hold", fixture->card, status);
-    for (u32 attempt = 0; attempt < U40_PROGRESS_LIMIT; ++attempt) {
-        if (tu_stream_owner_quiet(&fixture->owner))
-            break;
-        if (tu_stream_progress() != TU_UAPI_OK)
-            return fail("exit-active-progress", fixture->card, -1);
-    }
-    if (!tu_stream_owner_quiet(&fixture->owner))
-        return fail("exit-active-timeout", fixture->card, -1);
-    status = tu_graph_drop_owner(&fixture->owner);
-    if (status != TU_UAPI_OK)
-        return fail("exit-graph-drop", fixture->card, status);
-    status = tu_graph_exec_destroy(&fixture->owner, retired);
-    if (status != TU_UAPI_STALE)
-        return fail("exit-stale", fixture->card, status);
-    fixture->exec = 0;
-    fixture->graph[0] = fixture->graph[1] = 0;
-    return 0;
-}
-
-static int cleanup(TuU40Fixture *fixture)
+static int cleanup(TuU38Fixture *fixture)
 {
     int result = 0;
 
+    if (fixture->graph && tu_graph_destroy(&fixture->owner,
+                                           fixture->graph) != TU_UAPI_OK)
+        result = -1;
     if (fixture->exec && tu_graph_exec_destroy(&fixture->owner,
                                                 fixture->exec) != TU_UAPI_OK)
         result = -1;
-    for (u32 i = 0; i < 2U; ++i)
-        if (fixture->graph[i] &&
-            tu_graph_destroy(&fixture->owner,
-                              fixture->graph[i]) != TU_UAPI_OK)
-            result = -1;
-    if (fixture->managed) {
-        if (tu_managed_cpu_fault(&fixture->owner,
-                                  fixture->managed_va, false) != TU_UAPI_OK ||
-            tu_managed_free(&fixture->owner,
-                             fixture->managed) != TU_UAPI_OK)
-            result = -1;
-    }
     if (fixture->stream && tu_stream_destroy(&fixture->owner,
                                              fixture->stream) != TU_UAPI_OK)
         result = -1;
     if (fixture->module && tu_module_unload(&fixture->owner,
                                             fixture->module) != TU_UAPI_OK)
         result = -1;
-    for (u32 i = 0; i < 4U; ++i) {
+    for (u32 i = 0; i < 3U; ++i)
+        if (fixture->pin[i] &&
+            tu_pin_unregister(&fixture->owner,
+                               fixture->pin[i]) != TU_UAPI_OK)
+            result = -1;
+    for (u32 i = 0; i < 3U; ++i) {
         if (fixture->va[i] &&
             tu_gpu_vm_unmap(&fixture->owner, fixture->context,
                              fixture->va[i], U40_PAGE) != TU_UAPI_OK)
@@ -459,20 +346,20 @@ static int cleanup(TuU40Fixture *fixture)
 int tu_test_unit40(void)
 {
     for (u32 card = 0; card < tu_device_count; ++card) {
-        TuU40Fixture *fixture = &tu_u40_fixture;
+        TuU38Fixture *fixture = &tu_u38_fixture;
         int status;
 
         memset(fixture, 0, sizeof(*fixture));
         status = setup(fixture, card);
         if (!status)
-            status = update_and_replay(fixture);
+            status = capture(fixture);
         if (!status)
-            status = managed_replay(fixture);
+            status = replay(fixture);
         if (!status)
-            status = queued_exit(fixture);
+            status = mixed_copy(fixture);
         if (cleanup(fixture) || status)
             return -1;
     }
-    tu_puts("TU U40 CHECK immutable-v1=1 v2=1 busy-banks=1 destroy=1 owner=1 topology=1 managed=1 exit=1\n");
+    tu_puts("TU U40 CHECK replay=1 fifo-one=1 multi-round=1 mixed-copy=1\n");
     return 0;
 }

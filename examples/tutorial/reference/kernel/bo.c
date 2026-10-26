@@ -1,13 +1,13 @@
 #include "bo.h"
 #include "usercopy.h"
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26 || TU_HAS_UNIT_17
 #include "gpu_vm.h"
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 #include "module.h"
 #include <rvos/mmio.h>
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 #include "stream.h"
 #endif
 
@@ -17,13 +17,13 @@ struct TuBo {
     u32 owner_generation;
     u32 device;
     u32 references;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
     u32 transfer_refs;
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_17
     u32 role;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     TuPool *pool;
 #endif
     u64 arena_offset;
@@ -90,7 +90,7 @@ static int tu_bo_zero(TuBo *bo, u32 card, bool recover)
                             TU_BO_RESERVED_BYTES + bo->arena_offset + done,
                             bytes, false) != 0) {
             if (!recover ||
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
                 tu_ring_recover(&tu_bo_rings[card]) != 0) {
 #else
                 tu_ring_init(&tu_bo_rings[card], &tu_devices[card],
@@ -129,14 +129,14 @@ static int tu_bo_create_inner(TuTask *owner, u64 context_handle,
     status = tu_context_acquire(owner, context_handle, &context);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_external_busy(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
 #endif
     device = tu_context_device(context);
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (tu_stream_device_busy(device)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -160,7 +160,7 @@ static int tu_bo_create_inner(TuTask *owner, u64 context_handle,
     bo->owner_generation = owner->generation;
     bo->context = context;
     bo->device = device;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     bo->pool = pool_token; /* Set before zeroing can retain this BO. */
 #else
     (void)pool_token;
@@ -171,7 +171,7 @@ static int tu_bo_create_inner(TuTask *owner, u64 context_handle,
             tu_vram_free(&tu_bo_arenas[device], arena_offset, bytes);
             tu_context_put(context);
             bo->context = NULL;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
             bo->pool = NULL;
 #endif
         }
@@ -180,15 +180,13 @@ static int tu_bo_create_inner(TuTask *owner, u64 context_handle,
     ++bo->slot_generation;
     /* The live BO retains the Context reference acquired before zeroing. */
     bo->references = 0;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
     bo->transfer_refs = 0;
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_17
     bo->role = TU_BO_ROLE_PUBLIC;
-#if TU_UNIT >= 29
     if (pool_token)
         bo->role = TU_BO_ROLE_POOL;
-#endif
 #endif
     bo->active = true;
     *handle = ((u64)bo->slot_generation << 32) |
@@ -201,7 +199,7 @@ int tu_bo_create(TuTask *owner, u64 context_handle, u64 bytes, u64 *handle)
     return tu_bo_create_inner(owner, context_handle, bytes, handle, true,
                                NULL);
 }
-#if TU_UNIT >= 51
+#if TU_HAS_UNIT_53
 int tu_bo_rebase_idle_card(u32 device)
 {
     if (!tu_bo_ready || device >= tu_device_count)
@@ -210,7 +208,7 @@ int tu_bo_rebase_idle_card(u32 device)
 }
 #endif
 
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 int tu_bo_module_create(TuTask *owner, u64 context_handle, u64 bytes,
                         u64 *handle)
 {
@@ -219,7 +217,7 @@ int tu_bo_module_create(TuTask *owner, u64 context_handle, u64 bytes,
 }
 #endif
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
                        TuPool *pool, u64 *handle)
 {
@@ -242,19 +240,19 @@ static int tu_bo_destroy_inner(TuTask *owner, u64 context_handle,
     bo = tu_bo_owned(owner, context, handle);
     if (!bo)
         return TU_UAPI_STALE;
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (bo->role != role)
         return TU_UAPI_BUSY;
 #else
     (void)role;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->pool != pool_token)
         return TU_UAPI_BUSY;
 #else
     (void)pool_token;
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_external_busy(context))
         return TU_UAPI_BUSY;
 #endif
@@ -266,7 +264,7 @@ static int tu_bo_destroy_inner(TuTask *owner, u64 context_handle,
     bo->active = false;
     tu_context_put(bo->context);
     bo->context = NULL;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     bo->pool = NULL;
 #endif
     return TU_UAPI_OK;
@@ -278,7 +276,7 @@ int tu_bo_destroy(TuTask *owner, u64 context_handle, u64 handle)
                                 TU_BO_ROLE_PUBLIC, NULL);
 }
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_bo_pool_destroy(TuTask *owner, u64 context_handle, u64 handle,
                         TuPool *pool)
 {
@@ -331,7 +329,7 @@ static int tu_bo_submit_dma(TuBo *bo, u64 offset, u64 guest_phys,
            TU_UAPI_OK : TU_UAPI_EXECUTION;
 }
 
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
 static int tu_bo_submit_dma_engine(TuBo *bo, u64 offset, u64 guest_phys,
                                     u32 bytes, bool from_vram,
                                     TuEngineTicket *ticket)
@@ -351,7 +349,7 @@ static int tu_bo_submit_dma_engine(TuBo *bo, u64 offset, u64 guest_phys,
 }
 #endif
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 static int tu_bo_dma_span_check(TuBo *bo, u64 offset, u64 bytes)
 {
     if (bo->quarantined)
@@ -381,7 +379,7 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
     TuContext *context;
     TuBo *bo;
     u64 seqno;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuEngineTicket engine_ticket = {0};
 #endif
     int status;
@@ -399,10 +397,10 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_STALE;
     }
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29 || TU_HAS_UNIT_17
     if ((bo->role != (module_params ? TU_BO_ROLE_MODULE_PARAMS :
                                       TU_BO_ROLE_PUBLIC)
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
          && (module_params || bo->role != TU_BO_ROLE_POOL)
 #endif
          ) ||
@@ -413,7 +411,7 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
 #else
     (void)module_params;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->role == TU_BO_ROLE_POOL) {
         status = tu_pool_span_check(bo->pool, context, offset, bytes);
         if (status != TU_UAPI_OK) {
@@ -422,13 +420,13 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
         }
     }
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (!module_params && tu_gpu_vm_external_busy(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
 #endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
     status = tu_bo_dma_span_check(bo, offset, bytes);
     if (status != TU_UAPI_OK) {
         tu_context_put(context);
@@ -444,13 +442,13 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
         return TU_UAPI_INVALID;
     }
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (!module_params && tu_stream_device_busy(bo->device)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
 #endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
     status = tu_bo_dma_ref_get(bo);
     if (status != TU_UAPI_OK) {
         tu_context_put(context);
@@ -458,7 +456,7 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
     }
 #else
     if (bo->references == ~0U
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
         || bo->transfer_refs == ~0U
 #endif
         ) {
@@ -466,11 +464,11 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
         return TU_UAPI_NO_MEMORY;
     }
     ++bo->references;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
     ++bo->transfer_refs;
 #endif
 #endif
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (module_params) {
         status = tu_bo_submit_dma_engine(bo, offset, guest_phys, bytes,
                                          from_vram, &engine_ticket);
@@ -482,10 +480,10 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
     tu_context_put(context);
     if (status != TU_UAPI_OK) {
         --bo->references;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
         --bo->transfer_refs;
 #endif
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
         return status == TU_UAPI_BUSY ? TU_UAPI_BUSY : TU_UAPI_EXECUTION;
 #else
         return TU_UAPI_EXECUTION;
@@ -495,7 +493,7 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
                                .ring = &tu_bo_rings[bo->device],
                                .seqno = seqno,
                                .submitted = true};
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (module_params) {
         transfer->engine_ticket = engine_ticket;
     }
@@ -503,7 +501,7 @@ static int tu_bo_transfer_begin_inner(TuTask *owner, u64 context_handle,
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 static int tu_bo_copy_lease_get(TuBo *bo, u64 offset, u64 bytes,
                                 TuBoCopyLease *lease)
 {
@@ -523,7 +521,7 @@ int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
                        u64 offset, u64 bytes, TuBoCopyLease *lease)
 {
     TuBo *bo;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     int status;
 #endif
 
@@ -534,12 +532,12 @@ int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
     if (!bo)
         return TU_UAPI_STALE;
     if (bo->role != TU_BO_ROLE_PUBLIC
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         && bo->role != TU_BO_ROLE_POOL
 #endif
         )
         return TU_UAPI_BUSY;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->role == TU_BO_ROLE_POOL) {
         status = tu_pool_span_check(bo->pool, context, offset, bytes);
         if (status != TU_UAPI_OK)
@@ -549,7 +547,7 @@ int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
     return tu_bo_copy_lease_get(bo, offset, bytes, lease);
 }
 
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_bo_graph_copy_acquire(TuTask *owner, TuContext *context,
                               u64 handle, u64 offset, u64 bytes,
                               TuBoCopyLease *lease)
@@ -578,12 +576,12 @@ u64 tu_bo_graph_copy_physical(const TuBoCopyLease *lease,
 }
 #endif
 
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
                               u64 physical, u64 bytes, TuBoCopyLease *lease)
 {
     u64 base;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     int status;
 #endif
 
@@ -599,12 +597,12 @@ int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
         bytes > bo->bytes - (physical - base))
         return TU_UAPI_INVALID;
     if (bo->role != TU_BO_ROLE_PUBLIC
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         && bo->role != TU_BO_ROLE_POOL
 #endif
         )
         return TU_UAPI_BUSY;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->role == TU_BO_ROLE_POOL) {
         status = tu_pool_span_check(bo->pool, context,
                                      physical - base, bytes);
@@ -621,7 +619,7 @@ int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
 {
     GPGPUCommand command = {0};
     u64 seqno;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuEngineTicket ticket = {0};
     int status;
 #endif
@@ -641,7 +639,7 @@ int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
     command.kernel_args = destination_va;
     command.grid_dim[0] = bytes;
     command.flags = GPGPU_CMD_FLAG_VM | context_slot;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     status = tu_ring_submit_engine(source->ring, &command, &ticket);
     if (status != TU_UAPI_OK)
         return status == TU_UAPI_BUSY ? status : TU_UAPI_EXECUTION;
@@ -654,7 +652,7 @@ int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,
                                .ring = source->ring,
                                .seqno = seqno,
                                .submitted = true};
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     transfer->engine_ticket = ticket;
 #endif
     return TU_UAPI_OK;
@@ -667,7 +665,7 @@ int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
 {
     u64 seqno;
     int status;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuEngineTicket ticket = {0};
 #endif
 
@@ -678,7 +676,7 @@ int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
         bytes > PHYSTOP - guest_phys ||
         bytes > TU_DMA_PAGE_BYTES - (guest_phys & (TU_DMA_PAGE_BYTES - 1U)))
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     status = tu_bo_submit_dma_engine(lease->bo,
                                      lease->offset + relative_offset,
                                      guest_phys, bytes, from_vram, &ticket);
@@ -693,7 +691,7 @@ int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
                                .ring = lease->ring,
                                .seqno = seqno,
                                .submitted = true};
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     transfer->engine_ticket = ticket;
 #endif
     return TU_UAPI_OK;
@@ -727,7 +725,7 @@ int tu_bo_transfer_wait(TuBoTransfer *transfer)
         transfer->quiet = true;
         return TU_UAPI_OK;
     }
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (tu_ring_recover(transfer->ring) == 0)
 #else
     if (tu_ring_init(transfer->ring, transfer->ring->card,
@@ -742,13 +740,13 @@ void tu_bo_transfer_end(TuBoTransfer *transfer)
 {
     if (!transfer || !transfer->submitted || !transfer->quiet ||
         !transfer->bo || !transfer->bo->references
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
         || !transfer->bo->transfer_refs
 #endif
         )
         panic("tutorial BO transfer not quiet");
     --transfer->bo->references;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
     --transfer->bo->transfer_refs;
 #endif
     transfer->submitted = false;
@@ -779,9 +777,9 @@ int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
         tu_context_put(context);
         return TU_UAPI_STALE;
     }
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (bo->role != TU_BO_ROLE_PUBLIC
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         && bo->role != TU_BO_ROLE_POOL
 #endif
         ) {
@@ -789,7 +787,7 @@ int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
         return TU_UAPI_BUSY;
     }
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->role == TU_BO_ROLE_POOL) {
         status = tu_pool_span_check(bo->pool, context, offset, bytes);
         if (status != TU_UAPI_OK) {
@@ -802,7 +800,7 @@ int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
         tu_context_put(context);
         return TU_UAPI_INVALID;
     }
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (tu_pool_context_closing(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -862,11 +860,11 @@ int tu_bo_drop_owner(TuTask *owner)
             bo->owner_slot != owner->slot ||
             bo->owner_generation != owner->generation)
             continue;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (bo->pool)
             return TU_UAPI_EXECUTION;
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
         if (tu_gpu_vm_external_busy(bo->context))
             return TU_UAPI_EXECUTION;
 #endif
@@ -881,7 +879,7 @@ int tu_bo_drop_owner(TuTask *owner)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 int tu_bo_scope_preflight(TuContext *context)
 {
     if (!context)
@@ -891,7 +889,7 @@ int tu_bo_scope_preflight(TuContext *context)
 
         if ((!bo->active && !bo->quarantined) || bo->context != context)
             continue;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (bo->pool) {
             if (bo->quarantined)
                 return TU_UAPI_EXECUTION;
@@ -915,7 +913,7 @@ int tu_bo_scope_drop(TuContext *context)
 
         if (!bo->active || bo->context != context)
             continue;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (bo->pool)
             return TU_UAPI_EXECUTION;
 #endif
@@ -945,7 +943,7 @@ u64 tu_bo_free_bytes(u32 device)
     return free;
 }
 
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 int tu_bo_backing_alloc(u32 device, u64 bytes, u64 *vram_offset)
 {
     u64 relative;
@@ -998,18 +996,18 @@ static int tu_bo_map_acquire_inner(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_STALE;
     }
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->role != (pool_token ? TU_BO_ROLE_POOL : TU_BO_ROLE_PUBLIC)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
-#elif TU_UNIT >= 20
+#elif TU_HAS_UNIT_29
     if (bo->role != TU_BO_ROLE_PUBLIC) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (bo->pool != pool_token) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -1040,7 +1038,7 @@ int tu_bo_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
                                     bytes, token, vram_offset, NULL);
 }
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_bo_pool_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
                             u64 offset, u64 bytes, TuPool *pool,
                             TuBo **token, u64 *vram_offset)
@@ -1060,7 +1058,7 @@ void tu_bo_map_release(TuBo *token)
 }
 #endif
 
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 int tu_bo_module_mark(TuTask *owner, u64 context_handle, u64 handle,
                       u32 role)
 {
@@ -1090,7 +1088,7 @@ int tu_bo_module_destroy(TuTask *owner, u64 context_handle, u64 handle,
     return tu_bo_destroy_inner(owner, context_handle, handle, role, NULL);
 }
 
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 int tu_bo_graph_mark(TuTask *owner, u64 context_handle, u64 handle)
 {
     TuContext *context;
@@ -1236,7 +1234,7 @@ int tu_bo_owner_preflight(TuTask *owner)
 }
 #endif
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 int tu_bo_module_stage_start(TuTask *owner, u64 context_handle,
                             u64 handle, const void *bytes, u32 size,
                             TuBoModuleStage *stage)
@@ -1253,7 +1251,7 @@ int tu_bo_module_stage_start(TuTask *owner, u64 context_handle,
         return TU_UAPI_NO_MEMORY;
     stage->allocated = true;
     memcpy(stage->page.cpu_addr, bytes, size);
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     stage->owner = owner;
     stage->context_handle = context_handle;
     stage->bo_handle = handle;
@@ -1262,7 +1260,7 @@ int tu_bo_module_stage_start(TuTask *owner, u64 context_handle,
     status = tu_bo_transfer_begin_inner(owner, context_handle, handle, 0,
                                         stage->page.phys_addr, size, false,
                                         &stage->transfer, true);
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (status == TU_UAPI_BUSY)
         return TU_UAPI_OK; /* Keep immutable bounce and retry publication. */
 #endif
@@ -1281,7 +1279,7 @@ int tu_bo_module_stage_poll(TuBoModuleStage *stage)
         return TU_UAPI_INVALID;
     if (!stage->allocated)
         return TU_UAPI_OK;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (!stage->transfer.submitted) {
         status = tu_bo_transfer_begin_inner(stage->owner,
                     stage->context_handle, stage->bo_handle, 0,

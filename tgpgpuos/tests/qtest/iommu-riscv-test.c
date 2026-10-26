@@ -15,7 +15,10 @@
 #include "hw/misc/iommu-testdev.h"
 #include "hw/riscv/riscv-iommu-bits.h"
 #include "libqos/qos-riscv-iommu.h"
+#include "libqos/qos-iommu-testdev.h"
 #include "libqos/riscv-iommu.h"
+#include "../../../shared/gpgpu_abi.h"
+#include "../../../shared/riscv_iommu_abi.h"
 
 #define DMA_LEN           4
 
@@ -240,6 +243,225 @@ static void test_riscv_iommu_s_stage_only(void)
     run_riscv_iommu_translation(&cfg);
 }
 
+static void s_stage_invalidate_and_fence(QTestState *qts,
+                                         uint64_t iommu_base,
+                                         uint32_t next_tail)
+{
+    uint64_t cq = QRIOMMU_SPACE_OFFS + QRIOMMU_CQ_BASE_ADDR;
+    gint64 deadline = g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
+
+    /* Queue capacity is 1024; this test uses two commands per mutation. */
+    qtest_writeq(qts, cq + (next_tail - 2U) * 16U,
+                 RISCV_IOMMU_CMD_IOTINVAL_OPCODE);
+    qtest_writeq(qts, cq + (next_tail - 2U) * 16U + 8U, 0);
+    qtest_writeq(qts, cq + (next_tail - 1U) * 16U,
+                 RISCV_IOMMU_CMD_IOFENCE_OPCODE);
+    qtest_writeq(qts, cq + (next_tail - 1U) * 16U + 8U, 0);
+    qtest_writel(qts, iommu_base + RISCV_IOMMU_REG_CQT, next_tail);
+    while (qtest_readl(qts, iommu_base + RISCV_IOMMU_REG_CQH) != next_tail) {
+        qtest_clock_step(qts, 100);
+        g_assert(g_get_monotonic_time() < deadline);
+    }
+    g_assert_cmphex(qtest_readl(qts, iommu_base + RISCV_IOMMU_REG_CQCSR) &
+                    (RISCV_IOMMU_CQCSR_CQMF | RISCV_IOMMU_CQCSR_CMD_ILL |
+                     RISCV_IOMMU_CQCSR_CMD_TO), ==, 0);
+}
+
+static void test_riscv_iommu_s_stage_user_leaf(void)
+{
+    RiscvIommuTestState state = { 0 };
+    QRIOMMUTestContext context;
+    uint64_t backing = riscv_iommu_expected_gpa(QRIOMMU_IOVA);
+    uint64_t leaf_addr = QRIOMMU_SPACE_OFFS + QRIOMMU_L1_PTE_VAL +
+                         ((QRIOMMU_IOVA >> 12) & 0x1ffU) * 8U;
+    uint64_t leaf, header;
+    uint8_t canary[DMA_LEN];
+    uint32_t result;
+
+    if (!riscv_iommu_test_setup(&state)) {
+        return;
+    }
+    riscv_iommu_check(state.qts, state.iommu_base,
+                      QRIOMMU_TM_S_STAGE_ONLY);
+    context = (QRIOMMUTestContext) {
+        .qts = state.qts,
+        .dev = state.testdev,
+        .bar = state.testdev_bar,
+        .iommu_base = state.iommu_base,
+        .device_id = state.testdev->devfn,
+        .config = {.trans_mode = QRIOMMU_TM_S_STAGE_ONLY},
+    };
+    g_assert_cmpuint(qriommu_setup_and_enable_translation(&context), ==, 0);
+    result = qos_iommu_testdev_trigger_dma(state.testdev, state.testdev_bar,
+                                          QRIOMMU_IOVA, backing, DMA_LEN, 0);
+    g_assert_cmphex(result, ==, 0); /* Warm a translated DMA first. */
+    leaf = qtest_readq(state.qts, leaf_addr);
+    g_assert_cmphex(leaf & 0x10U, !=, 0);
+    qtest_memset(state.qts, backing, 0xa5, DMA_LEN);
+    qtest_writeq(state.qts, leaf_addr, leaf & ~0x10ULL);
+    s_stage_invalidate_and_fence(state.qts, state.iommu_base, 2);
+    /* One denied byte yields one attributable FQ record; the synthetic
+     * endpoint may split a wider failed write into multiple transactions. */
+    result = qos_iommu_testdev_trigger_dma(state.testdev, state.testdev_bar,
+                                          QRIOMMU_IOVA, backing, 1, 0);
+    g_assert_cmphex(result, ==, ITD_DMA_ERR_TX_FAIL);
+    qtest_memread(state.qts, backing, canary, DMA_LEN);
+    for (size_t i = 0; i < DMA_LEN; i++) {
+        g_assert_cmphex(canary[i], ==, 0xa5);
+    }
+    g_assert_cmpuint(qtest_readl(state.qts,
+                     state.iommu_base + RISCV_IOMMU_REG_FQT), ==, 1);
+    header = qtest_readq(state.qts, QRIOMMU_SPACE_OFFS + QRIOMMU_FQ_BASE_ADDR);
+    g_assert_cmpuint(header & RISCV_IOMMU_FQ_HDR_CAUSE, ==,
+                     RISCV_IOMMU_FQ_CAUSE_WR_FAULT_S);
+    g_assert_cmpuint((header & RISCV_IOMMU_FQ_HDR_TTYPE) >> 34, ==,
+                     RISCV_IOMMU_FQ_TTYPE_UADDR_WR);
+    g_assert_cmpuint((header & RISCV_IOMMU_FQ_HDR_DID) >> 40, ==,
+                     state.testdev->devfn);
+    g_assert_cmphex(qtest_readq(state.qts, QRIOMMU_SPACE_OFFS +
+                     QRIOMMU_FQ_BASE_ADDR + 16), ==, QRIOMMU_IOVA);
+    g_assert_cmphex(qtest_readl(state.qts,
+                    state.iommu_base + RISCV_IOMMU_REG_FQCSR) &
+                    (RISCV_IOMMU_FQCSR_FQMF | RISCV_IOMMU_FQCSR_FQOF), ==, 0);
+    qtest_writeq(state.qts, leaf_addr, leaf);
+    s_stage_invalidate_and_fence(state.qts, state.iommu_base, 4);
+    result = qos_iommu_testdev_trigger_dma(state.testdev, state.testdev_bar,
+                                          QRIOMMU_IOVA, backing, DMA_LEN, 0);
+    g_assert_cmphex(result, ==, 0);
+    riscv_iommu_test_teardown(&state);
+}
+
+/* Exercise the production PCI endpoint, not the synthetic iommu-testdev.
+ * A direct 8-byte DMA crosses one mapped and one unmapped Sv39 leaf. */
+static void test_rscvos_gpgpu_cross_page_dma(void)
+{
+    const uint64_t ddt = 0x81000000ULL;
+    const uint64_t root = 0x81001000ULL;
+    const uint64_t middle = 0x81002000ULL;
+    const uint64_t leaf = 0x81003000ULL;
+    const uint64_t cq = 0x81004000ULL;
+    const uint64_t fq = 0x81005000ULL;
+    const uint64_t backing = 0x81006000ULL;
+    const uint64_t iova = RV_IOMMU_IOVA_BASE + 0xffcULL;
+    const uint64_t ecam = 0x30008000ULL;
+    const uint64_t bar0 = 0x40000000ULL;
+    const uint64_t bar2 = 0x400000000ULL;
+    QTestState *qts;
+    uint64_t hdr;
+    uint8_t bytes[8];
+
+    if (!qtest_has_machine("rscvos")) {
+        g_test_skip("rscvos machine not available");
+        return;
+    }
+    qts = qtest_init("-machine rscvos,iommu=on -cpu max -smp 1 -m 1G "
+                     "-bios none -net none "
+                     "-device gpgpu,vram_size=16777216,addr=1.0");
+    g_assert_cmphex(qtest_readw(qts, ecam + PCI_VENDOR_ID), ==, 0x1234);
+    g_assert_cmphex(qtest_readw(qts, ecam + PCI_DEVICE_ID), ==, 0x1337);
+    qtest_writel(qts, ecam + PCI_BASE_ADDRESS_0, bar0);
+    qtest_writel(qts, ecam + PCI_BASE_ADDRESS_0 + 4, 0);
+    qtest_writel(qts, ecam + PCI_BASE_ADDRESS_2, 0);
+    qtest_writel(qts, ecam + PCI_BASE_ADDRESS_2 + 4, bar2 >> 32);
+    qtest_writew(qts, ecam + PCI_COMMAND,
+                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
+    g_assert_cmphex(qtest_readl(qts, bar0 + GPGPU_REG_DEV_ID), ==,
+                    0x47505055);
+
+    riscv_iommu_check(qts, RV_IOMMU_BASE, QRIOMMU_TM_S_STAGE_ONLY);
+    qtest_memset(qts, ddt, 0, 4096);
+    qtest_memset(qts, root, 0, 4096);
+    qtest_memset(qts, middle, 0, 4096);
+    qtest_memset(qts, leaf, 0, 4096);
+    qtest_memset(qts, cq, 0, 4096);
+    qtest_memset(qts, fq, 0, 4096);
+    qtest_writeq(qts, root + ((iova >> 30) & 511U) * 8U,
+                 (middle >> 2) | RV_IOMMU_PTE_V);
+    qtest_writeq(qts, middle + ((iova >> 21) & 511U) * 8U,
+                 (leaf >> 2) | RV_IOMMU_PTE_V);
+    qtest_writeq(qts, leaf + ((iova >> 12) & 511U) * 8U,
+                 (backing >> 2) | RV_IOMMU_PTE_V | RV_IOMMU_PTE_R |
+                 RV_IOMMU_PTE_W | RV_IOMMU_PTE_U | RV_IOMMU_PTE_A |
+                 RV_IOMMU_PTE_D);
+    qtest_writeq(qts, ddt + 8U * 32U, RV_IOMMU_DC_VALID);
+    qtest_writeq(qts, ddt + 8U * 32U + 16U, 1ULL << 12);
+    qtest_writeq(qts, ddt + 8U * 32U + 24U,
+                 RV_IOMMU_FSC_SV39 | (root >> 12));
+    qtest_writeq(qts, RV_IOMMU_BASE + RV_IOMMU_REG_CQB,
+                 (cq >> 2) | 7U);
+    qtest_writeq(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQB,
+                 (fq >> 2) | 6U);
+    qtest_writel(qts, RV_IOMMU_BASE + RV_IOMMU_REG_CQCSR, RV_IOMMU_CQEN);
+    qtest_writel(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQCSR, RV_IOMMU_FQEN);
+    g_assert_cmphex(qtest_readl(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQCSR) &
+                    RV_IOMMU_FQON, ==, RV_IOMMU_FQON);
+    qtest_writeq(qts, RV_IOMMU_BASE + RV_IOMMU_REG_DDTP,
+                 (ddt >> 2) | RV_IOMMU_DDTP_1LVL);
+    g_assert_cmphex(qtest_readq(qts, RV_IOMMU_BASE + RV_IOMMU_REG_DDTP) &
+                    15U, ==, RV_IOMMU_DDTP_1LVL);
+
+    qtest_writel(qts, bar0 + GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    qtest_memset(qts, backing + 0xffc, 0xa5, sizeof(bytes));
+    qtest_memset(qts, bar2 + 0x2000, 0x69, sizeof(bytes));
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_SRC_LO, 0x2000);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_DST_LO, (uint32_t)iova);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_DST_HI, iova >> 32);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_SIZE, sizeof(bytes));
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_CTRL,
+                 GPGPU_DMA_START | GPGPU_DMA_DIR_FROM_VRAM);
+    g_assert_cmphex(qtest_readl(qts, bar0 + GPGPU_REG_DMA_STATUS), ==,
+                    GPGPU_DMA_ERROR);
+    g_assert_cmphex(qtest_readl(qts, bar0 + GPGPU_REG_IRQ_STATUS) &
+                    GPGPU_IRQ_DMA_DONE, ==, 0);
+    qtest_memread(qts, backing + 0xffc, bytes, sizeof(bytes));
+    for (size_t i = 0; i < 4; i++) {
+        g_assert_cmphex(bytes[i], ==, 0x69);
+    }
+    for (size_t i = 4; i < sizeof(bytes); i++) {
+        g_assert_cmphex(bytes[i], ==, 0xa5);
+    }
+    g_assert_cmphex(qtest_readl(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQT), ==,
+                    1);
+    hdr = qtest_readq(qts, fq);
+    g_assert_cmphex(hdr & RISCV_IOMMU_FQ_HDR_CAUSE, ==,
+                    RISCV_IOMMU_FQ_CAUSE_WR_FAULT_S);
+    g_assert_cmphex((hdr & RISCV_IOMMU_FQ_HDR_DID) >> 40, ==, 8);
+    g_assert_cmphex((hdr & RISCV_IOMMU_FQ_HDR_TTYPE) >> 34, ==,
+                    RISCV_IOMMU_FQ_TTYPE_UADDR_WR);
+    g_assert_cmphex(qtest_readq(qts, fq + 16), ==, iova + 4);
+    g_assert_cmphex(qtest_readl(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQCSR) &
+                    RV_IOMMU_FQ_ERROR, ==, 0);
+
+    qtest_writel(qts, bar0 + GPGPU_REG_ERROR_STATUS, 0xffffffffU);
+    qtest_memset(qts, bar2 + 0x2000, 0x69, sizeof(bytes));
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_SRC_LO, (uint32_t)iova);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_SRC_HI, iova >> 32);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_DST_LO, 0x2000);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_DST_HI, 0);
+    qtest_writel(qts, bar0 + GPGPU_REG_DMA_CTRL, GPGPU_DMA_START);
+    g_assert_cmphex(qtest_readl(qts, bar0 + GPGPU_REG_DMA_STATUS), ==,
+                    GPGPU_DMA_ERROR);
+    g_assert_cmphex(qtest_readl(qts, bar0 + GPGPU_REG_IRQ_STATUS) &
+                    GPGPU_IRQ_DMA_DONE, ==, 0);
+    qtest_memread(qts, bar2 + 0x2000, bytes, sizeof(bytes));
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        g_assert_cmphex(bytes[i], ==, 0x69);
+    }
+    g_assert_cmphex(qtest_readl(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQT), ==,
+                    2);
+    hdr = qtest_readq(qts, fq + sizeof(RvIommuFault));
+    g_assert_cmphex(hdr & RISCV_IOMMU_FQ_HDR_CAUSE, ==,
+                    RISCV_IOMMU_FQ_CAUSE_RD_FAULT_S);
+    g_assert_cmphex((hdr & RISCV_IOMMU_FQ_HDR_DID) >> 40, ==, 8);
+    g_assert_cmphex((hdr & RISCV_IOMMU_FQ_HDR_TTYPE) >> 34, ==,
+                    RISCV_IOMMU_FQ_TTYPE_UADDR_RD);
+    g_assert_cmphex(qtest_readq(qts, fq + sizeof(RvIommuFault) + 16), ==,
+                    iova + 4);
+    g_assert_cmphex(qtest_readl(qts, RV_IOMMU_BASE + RV_IOMMU_REG_FQCSR) &
+                    RV_IOMMU_FQ_ERROR, ==, 0);
+    qtest_quit(qts);
+}
+
 static void test_riscv_iommu_g_stage_only(void)
 {
     QRIOMMUTestConfig cfg = {
@@ -271,9 +493,13 @@ int main(int argc, char **argv)
                    test_riscv_iommu_bare);
     qtest_add_func("/iommu-testdev/translation/s-stage-only",
                    test_riscv_iommu_s_stage_only);
+    qtest_add_func("/iommu-testdev/translation/s-stage-user-leaf",
+                   test_riscv_iommu_s_stage_user_leaf);
     qtest_add_func("/iommu-testdev/translation/g-stage-only",
                    test_riscv_iommu_g_stage_only);
     qtest_add_func("/iommu-testdev/translation/ns-nested",
                    test_riscv_iommu_nested);
+    qtest_add_func("/rscvos/gpgpu/iommu-cross-page",
+                   test_rscvos_gpgpu_cross_page_dma);
     return g_test_run();
 }

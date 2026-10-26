@@ -1,6 +1,6 @@
 #ifndef RVOS_TUTORIAL_TRANSFORMER_LAYOUT_H
 #define RVOS_TUTORIAL_TRANSFORMER_LAYOUT_H
-/* U51 exercise: assign disjoint offsets in one 64 KiB GPUVA arena. */
+/* U53 exercise: assign disjoint offsets in one 64 KiB GPUVA arena. */
 #define TU_T_EMBED 0x0000U
 #define TU_T_X 0x0200U
 #define TU_T_N1 0x0240U

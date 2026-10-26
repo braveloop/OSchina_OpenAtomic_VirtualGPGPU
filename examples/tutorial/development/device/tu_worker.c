@@ -1,11 +1,11 @@
 #include "qemu/osdep.h"
 #include "tu_worker.h"
 
-/* U09 development scaffold: no queued work is ever reported complete.
- * TODO U45: bracket the single-CTA Cycle capture with worker/resident/retire
+/* U11 development scaffold: no queued work is ever reported complete.
+ * TODO U47: bracket the single-CTA Cycle capture with worker/resident/retire
  * records and close after the worker has stopped producing records.
- * TODO U34: generation/dispatch/token-scoped WAIT mailbox, matching RESUME,
- * ABORT and reset wakeup. TODO U35: keep execution holds during fault DMA. */
+ * TODO U22: generation/dispatch/token-scoped WAIT mailbox, matching RESUME,
+ * ABORT and reset wakeup. TODO U23: keep execution holds during fault DMA. */
 void tu_worker_init(TuWorkerPool *pool, uint8_t *vram, uint64_t vram_size,
                     QEMUBH *done_bh
 #if TU_STAGE >= 17

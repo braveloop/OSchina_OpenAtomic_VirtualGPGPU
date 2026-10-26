@@ -1,94 +1,317 @@
 #include "tu_contract.h"
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_22
 #include "tu_uapi.h"
 #endif
+#if TU_IOMMU
+#include "iommu.h"
+#endif
+#include <rvos/os.h>
+#include <rvos/mmio.h>
 
-int tu_ring_init(TuRing *ring, const TuPciDevice *card, u64 offset,
-                 u32 entries)
+static volatile u32 *tu_reg(const TuRing *ring, u32 offset)
 {
-    (void)ring;
-    (void)card;
-    (void)offset;
-    (void)entries;
-    /* TODO S03: configure VRAM ring and enable PCI bus mastering. */
-    return -1;
+    return (volatile u32 *)(ring->card->bar[0].addr + offset);
 }
 
-int tu_ring_submit(TuRing *ring, const GPGPUCommand *command, u64 *seqno)
+static u64 tu_read64(const TuRing *ring, u32 low, u32 high)
 {
-    (void)ring;
-    (void)command;
-    (void)seqno;
-    /* TODO S03: publish a validated descriptor, tail, then doorbell. */
-    return -1;
+    u32 first, last, lo;
+    do {
+        first = *tu_reg(ring, high);
+        lo = *tu_reg(ring, low);
+        last = *tu_reg(ring, high);
+    }while(first != last);
+    return ((u64)last << 32) | lo;
 }
 
-#if TU_UNIT >= 27
-int tu_ring_submit_engine(TuRing *ring, const GPGPUCommand *command,
-                          TuEngineTicket *ticket)
+#if TU_IOMMU
+typedef struct {
+    TuIommuMap *map;
+    u64 seqno;
+    u32 generation;
+    bool active;
+} TuIommuOp;
+
+static TuIommuOp tu_iommu_ops[TU_CARD_COUNT][TU_RING_ENTRIES];
+
+static u32 tu_card_index(const TuRing *ring)
 {
-    (void)ring; (void)command; (void)ticket;
-    /* TODO U29: unordered private publication with one engine ticket. */
-    return TU_UAPI_NOT_SUPPORTED;
+    for (u32 card = 0; card < tu_device_count; card++)
+        if (ring->card == &tu_devices[card])
+            return card;
+    return TU_CARD_COUNT;
 }
 
-int tu_ring_poll_engine(TuRing *ring, const TuEngineTicket *ticket)
+static void tu_iommu_op_drop(TuIommuOp *op)
 {
-    (void)ring; (void)ticket;
-    /* TODO U29: poll this engine's timeline, not the global prefix. */
-    return TU_UAPI_NOT_SUPPORTED;
+    if (tu_iommu_unmap(op->map))
+        tu_iommu_failstop("operation unmap");
+    *op = (TuIommuOp){0};
+}
+
+static TuIommuOp *tu_iommu_op_reserve(u32 card)
+{
+    for (u32 i = 0; i < TU_RING_ENTRIES; i++)
+        if (!tu_iommu_ops[card][i].active)
+            return &tu_iommu_ops[card][i];
+    return 0;
+}
+
+static void tu_ring_reap_iommu(TuRing *ring, bool after_reset)
+{
+    u32 card = tu_card_index(ring);
+    u32 current = *tu_reg(ring, GPGPU_REG_RESET_GENERATION);
+    u64 completed = 0;
+
+    if (card == TU_CARD_COUNT)
+        tu_iommu_failstop("unknown card");
+    if (!after_reset)
+        completed = tu_read64(ring, GPGPU_REG_COMPLETED_SEQ_LO,
+                             GPGPU_REG_COMPLETED_SEQ_HI);
+    for (u32 i = 0; i < TU_RING_ENTRIES; i++) {
+        TuIommuOp *op = &tu_iommu_ops[card][i];
+        if (!op->active || !op->seqno)
+            continue;
+        if ((after_reset && op->generation != current) ||
+            (!after_reset && op->generation == current &&
+             completed >= op->seqno)) {
+            mmio_acquire();
+            tu_iommu_op_drop(op);
+        }
+    }
+}
+
+static bool tu_iommu_op_pending(const TuRing *ring)
+{
+    u32 card = tu_card_index(ring);
+    if (card == TU_CARD_COUNT)
+        return false;
+    for (u32 i = 0; i < TU_RING_ENTRIES; i++)
+        if (tu_iommu_ops[card][i].active &&
+            tu_iommu_ops[card][i].seqno)
+            return true;
+    return false;
+}
+
+static bool tu_ring_fault_quiet_iommu(TuRing *ring, u32 generation)
+{
+    u32 status;
+    u32 card = tu_card_index(ring);
+
+    if (card == TU_CARD_COUNT || ring->generation != generation ||
+        *tu_reg(ring, GPGPU_REG_RESET_GENERATION) != generation)
+        return false;
+    status = *tu_reg(ring, GPGPU_REG_GLOBAL_STATUS);
+    if ((status & (GPGPU_STATUS_ERROR | GPGPU_STATUS_BUSY)) !=
+        GPGPU_STATUS_ERROR ||
+        !*tu_reg(ring, GPGPU_REG_ERROR_STATUS))
+        return false;
+    mmio_acquire();
+    if (ring->generation != *tu_reg(ring, GPGPU_REG_RESET_GENERATION) ||
+        (*tu_reg(ring, GPGPU_REG_GLOBAL_STATUS) &
+         (GPGPU_STATUS_ERROR | GPGPU_STATUS_BUSY)) != GPGPU_STATUS_ERROR ||
+        !*tu_reg(ring, GPGPU_REG_ERROR_STATUS))
+        return false;
+    for (u32 i = 0; i < TU_RING_ENTRIES; i++) {
+        TuIommuOp *op = &tu_iommu_ops[card][i];
+        if (op->active && op->seqno && op->generation == generation)
+            tu_iommu_op_drop(op);
+    }
+    return true;
+}
+
+static int tu_iommu_prepare(TuRing *ring, GPGPUCommand *command,
+                            TuIommuOp **prepared)
+{
+    u32 card = tu_card_index(ring);
+    TuIommuOp *op;
+    u64 iova;
+
+    if (card == TU_CARD_COUNT)
+        return -1;
+    op = tu_iommu_op_reserve(card);
+    if (!op || tu_iommu_map(card, command->kernel_addr,
+                            command->grid_dim[0],
+                            !!(command->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM),
+                            &op->map, &iova))
+        return -1;
+    op->active = true;
+    command->kernel_addr = iova;
+    *prepared = op;
+    return 0;
 }
 #endif
 
-#if TU_UNIT >= 39
-int tu_ring_submit_graph_batch(TuRing *ring,
-                                const GPGPUCommand *requests, u32 count,
-                                u64 *last_seq)
-{
-    (void)ring; (void)requests; (void)count; (void)last_seq;
-    /* TODO U39: reserve all outer IB slots, then publish one Ring tail. */
-    return TU_UAPI_NOT_SUPPORTED;
+static u16 tu_config_command(const TuPciDevice *card) {
+    u64 address = PCIE_ECAM_BASE + ((u64)card->bus << 20) +
+                  ((u64)card->dev << 15) + ((u64)card->func << 12) +
+                  PCI_CFG_COMMAND;
+    return *(volatile u16 *)address;
 }
+
+static void tu_set_config_command(const TuPciDevice *card, u16 value)
+{
+    u64 address = PCIE_ECAM_BASE + ((u64)card->bus << 20) +
+                  ((u64)card->dev << 15) + ((u64)card->func << 12) +
+                  PCI_CFG_COMMAND;
+    *(volatile u16 *)address = value;
+}
+
+int tu_ring_reset(TuRing *ring)
+{
+    u32 previous;
+    if (!ring || !ring->card)
+        return -1;
+    previous = *tu_reg(ring, GPGPU_REG_RESET_GENERATION);
+    *tu_reg(ring, GPGPU_REG_GLOBAL_CTRL) = GPGPU_CTRL_RESET;
+    mmio_mb();
+    ring->generation = *tu_reg(ring, GPGPU_REG_RESET_GENERATION);
+    if (ring->generation != previous + 1U) {
+#if TU_IOMMU
+        if (tu_iommu_op_pending(ring))
+            tu_iommu_failstop("reset acknowledgment");
 #endif
+        return -1;
+    }
+    mmio_acquire();
+#if TU_IOMMU
+    tu_ring_reap_iommu(ring, true);
+#endif
+    ring->tail = 0;
+    ring->next_seq = ((u64)ring->generation << 32) | 1U;
+    return 0;
+}
+
+int tu_ring_init(TuRing *ring, const TuPciDevice *card, u64 offset, u32 entries)
+{
+    u16 command;
+    if (!ring || !card || entries < GPGPU_RING_MIN_ENTRIES ||
+        entries > GPGPU_RING_MAX_ENTRIES || (entries & (entries - 1U)) ||
+        (offset & (GPGPU_CMD_SIZE - 1U)) ||
+        offset > card->bar[2].size ||
+        (u64)entries * GPGPU_CMD_SIZE > card->bar[2].size - offset ||
+        offset + (u64)entries * GPGPU_CMD_SIZE > TU_MAPPED_VRAM_SIZE)
+        return -1;
+    ring->card = card;
+    ring->offset = offset;
+    ring->entries = entries;
+    if(tu_ring_reset(ring) != 0)
+        return -1;
+    command = tu_config_command(card);
+    tu_set_config_command(card, command | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
+    if(!(tu_config_command(card) & PCI_CMD_BUS_MASTER))
+        return -1;
+    *tu_reg(ring, GPGPU_REG_RING_BASE_LO) = (u32)offset;
+    *tu_reg(ring, GPGPU_REG_RING_BASE_HI) = (u32)(offset >> 32);
+    *tu_reg(ring, GPGPU_REG_RING_SIZE) = entries;
+    *tu_reg(ring, GPGPU_REG_RING_CTRL) = GPGPU_RING_ENABLE;
+    *tu_reg(ring, GPGPU_REG_IRQ_ENABLE) = GPGPU_IRQ_DMA_DONE |
+                                          GPGPU_IRQ_ERROR;
+    mmio_mb();
+    return *tu_reg(ring, GPGPU_REG_RING_SIZE) == entries ? 0 : -1;
+}
+
+int tu_ring_submit(TuRing *ring, const GPGPUCommand *request, u64 *seqno)
+{
+    GPGPUCommand command;
+    u32 head;
+#if TU_IOMMU
+    TuIommuOp *prepared = 0;
+#endif
+
+    if (!ring || !ring->card || !request || !seqno ||
+        request->version != GPGPU_CMD_VERSION)
+        return -1;
+    if (request->opcode != GPGPU_CMD_DMA ||
+        (request->flags & ~GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
+        !request->grid_dim[0] ||
+        request->grid_dim[0] > TU_DMA_PAGE_BYTES ||
+        request->kernel_addr < KERNBASE ||
+        request->kernel_addr >= PHYSTOP ||
+        request->grid_dim[0] > PHYSTOP - request->kernel_addr ||
+        request->grid_dim[0] > TU_DMA_PAGE_BYTES -
+            (request->kernel_addr & (TU_DMA_PAGE_BYTES - 1U)) ||
+        request->kernel_args > TU_VRAM_SIZE ||
+        request->grid_dim[0] > TU_VRAM_SIZE - request->kernel_args ||
+        (request->kernel_args < ring->offset +
+            (u64)ring->entries * GPGPU_CMD_SIZE &&
+         request->kernel_args + request->grid_dim[0] > ring->offset))
+        return -1;
+    if (*tu_reg(ring, GPGPU_REG_RESET_GENERATION) != ring->generation ||
+        *tu_reg(ring, GPGPU_REG_ERROR_STATUS))
+        return -1;
+    head = *tu_reg(ring, GPGPU_REG_RING_HEAD);
+    if ((u32)(ring->tail - head) >= ring->entries ||
+        ring->next_seq == ~(u64)0)
+        return -1;
+    command = *request;
+#if TU_IOMMU
+    tu_ring_reap_iommu(ring, false);
+    if (tu_iommu_prepare(ring, &command, &prepared))
+        return -1;
+#endif
+    command.seqno = ring->next_seq++;
+#if TU_IOMMU
+    prepared->seqno = command.seqno;
+    prepared->generation = ring->generation;
+#endif
+    *((volatile GPGPUCommand *)(ring->card->bar[2].addr + ring->offset +
+        (ring->tail & (ring->entries - 1U)) * GPGPU_CMD_SIZE)) = command;
+    mmio_release();
+    *tu_reg(ring, GPGPU_REG_RING_TAIL) = ++ring->tail;
+    *tu_reg(ring, GPGPU_REG_RING_CTRL) = GPGPU_RING_ENABLE;
+    mmio_mb();
+    *(volatile u32 *)ring->card->bar[4].addr = 1U;
+    *seqno = command.seqno;
+    return 0;
+}
 
 int tu_ring_wait(TuRing *ring, u64 seqno)
 {
-    (void)ring;
-    (void)seqno;
-    /* TODO S03: check generation, sticky fault and completed fence. */
+    if (!ring || !ring->card || (u32)(seqno >> 32) != ring->generation)
+        return -1;
+    for (u32 spins = 0; spins < 20000000U; ++spins) {
+        u32 generation = *tu_reg(ring, GPGPU_REG_RESET_GENERATION);
+        u32 error = *tu_reg(ring, GPGPU_REG_ERROR_STATUS);
+        u64 fault = tu_read64(ring, GPGPU_REG_FAULT_SEQ_LO,
+                             GPGPU_REG_FAULT_SEQ_HI);
+        u64 completed = tu_read64(ring, GPGPU_REG_COMPLETED_SEQ_LO,
+                                  GPGPU_REG_COMPLETED_SEQ_HI);
+
+        if (generation != ring->generation) {
+#if TU_IOMMU
+            mmio_acquire();
+            tu_ring_reap_iommu(ring, true);
+#endif
+            return -1;
+        }
+        if (error || fault) {
+#if TU_IOMMU
+            if (!tu_ring_fault_quiet_iommu(ring, generation))
+                continue;
+#endif
+            return -1;
+        }
+        if (completed >= seqno) {
+            mmio_acquire();
+#if TU_IOMMU
+            tu_ring_reap_iommu(ring, false);
+#endif
+            return 0;
+        }
+    }
+#if TU_IOMMU
+    if (tu_iommu_op_pending(ring))
+        tu_iommu_failstop("wait timeout owns DMA");
+#endif
     return -1;
 }
 
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_22
 int tu_ring_poll(TuRing *ring, u64 seqno)
 {
     (void)ring;
     (void)seqno;
-    /* TODO U17: inspect one Fence state without spinning or ACK. */
-    return TU_UAPI_NOT_SUPPORTED;
+    return TU_UAPI_NOT_SUPPORTED; /* TODO: implement the chapter's poll path. */
 }
-#endif
-
-int tu_ring_reset(TuRing *ring)
-{
-    (void)ring;
-    /* TODO S03: cancel work and invalidate pre-reset fence generation. */
-    return -1;
-}
-
-#if TU_UNIT >= 26
-int tu_ring_recover(TuRing *ring)
-{
-    (void)ring;
-    /* TODO U26: never hide a same-generation D2D fault with Reset. */
-    return -1;
-}
-#if TU_UNIT >= 51
-int tu_ring_rebase_if_idle(TuRing *ring)
-{
-    (void)ring;
-    /* TODO U51: rebase a quiet BO ring after the direct GPU probe. */
-    return -1;
-}
-#endif
 #endif

@@ -3,7 +3,7 @@
 
 #include "context.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 #include "pool.h"
 #endif
 
@@ -13,10 +13,10 @@
 #define TU_BO_ROLE_PUBLIC 0U
 #define TU_BO_ROLE_MODULE_CODE 1U
 #define TU_BO_ROLE_MODULE_PARAMS 2U
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 #define TU_BO_ROLE_GRAPH_PARAMS 4U
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 #define TU_BO_ROLE_POOL 3U
 #endif
 
@@ -28,7 +28,7 @@ typedef struct TuBoTransfer {
     u64 seqno;
     bool submitted;
     bool quiet;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuEngineTicket engine_ticket;
 #endif
 } TuBoTransfer;
@@ -44,12 +44,12 @@ void tu_bo_transfer_end(TuBoTransfer *transfer);
 int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
                     u64 offset, u64 user_va, u64 bytes, u32 direction);
 int tu_bo_drop_owner(TuTask *owner);
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 int tu_bo_scope_preflight(TuContext *context);
 int tu_bo_scope_drop(TuContext *context);
 #endif
 u64 tu_bo_free_bytes(u32 device);
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 int tu_bo_backing_alloc(u32 device, u64 bytes, u64 *vram_offset);
 int tu_bo_backing_free(u32 device, u64 vram_offset, u64 bytes);
 TuRing *tu_bo_device_ring(u32 device);
@@ -57,7 +57,7 @@ int tu_bo_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
                       u64 offset, u64 bytes, TuBo **token,
                       u64 *vram_offset);
 void tu_bo_map_release(TuBo *token);
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_bo_pool_create(TuTask *owner, u64 context_handle, u64 bytes,
                        TuPool *pool, u64 *handle);
 int tu_bo_pool_destroy(TuTask *owner, u64 context_handle, u64 handle,
@@ -70,7 +70,7 @@ int tu_bo_pool_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
                             TuBo **token, u64 *vram_offset);
 #endif
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 int tu_bo_module_create(TuTask *owner, u64 context_handle, u64 bytes,
                         u64 *handle);
 int tu_bo_module_mark(TuTask *owner, u64 context_handle, u64 handle,
@@ -82,19 +82,19 @@ int tu_bo_module_code_upload(TuTask *owner, u64 context_handle, u64 handle,
 int tu_bo_module_upload(TuTask *owner, u64 context_handle, u64 handle,
                         const void *bytes, u32 size, bool *quiet);
 int tu_bo_owner_preflight(TuTask *owner);
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 int tu_bo_graph_mark(TuTask *owner, u64 context_handle, u64 handle);
 int tu_bo_graph_write(TuTask *owner, u64 context_handle, u64 handle,
                        u64 offset, const void *bytes, u32 size);
 int tu_bo_graph_destroy(TuTask *owner, u64 context_handle, u64 handle);
 #endif
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 typedef struct TuBoModuleStage {
     TuBoTransfer transfer;
     DmaBuffer page;
     bool allocated;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuTask *owner;
     u64 context_handle;
     u64 bo_handle;
@@ -108,7 +108,7 @@ int tu_bo_module_stage_start(TuTask *owner, u64 context_handle,
 int tu_bo_module_stage_poll(TuBoModuleStage *stage);
 #endif
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 typedef struct TuBoCopyLease {
     TuBo *bo;
     TuRing *ring;
@@ -119,7 +119,7 @@ typedef struct TuBoCopyLease {
 
 int tu_bo_copy_acquire(TuTask *owner, TuContext *context, u64 handle,
                        u64 offset, u64 bytes, TuBoCopyLease *lease);
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_bo_graph_copy_acquire(TuTask *owner, TuContext *context,
                               u64 handle, u64 offset, u64 bytes,
                               TuBoCopyLease *lease);
@@ -130,7 +130,7 @@ int tu_bo_copy_submit(TuBoCopyLease *lease, u64 relative_offset,
                       u64 guest_phys, u32 bytes, bool from_vram,
                       TuBoTransfer *transfer);
 void tu_bo_copy_release(TuBoCopyLease *lease);
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 int tu_bo_copy_acquire_mapped(TuTask *owner, TuContext *context, TuBo *bo,
                               u64 physical, u64 bytes, TuBoCopyLease *lease);
 int tu_bo_copy_submit_d2d(TuBoCopyLease *source, TuBoCopyLease *destination,

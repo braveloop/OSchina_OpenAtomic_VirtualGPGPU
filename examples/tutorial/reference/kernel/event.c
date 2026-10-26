@@ -1,7 +1,7 @@
 #include "event.h"
 #include "task.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 #include "graph.h"
 #endif
 
@@ -64,7 +64,7 @@ static int tu_event_identity(TuEvent *event)
     return status;
 }
 
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_event_capture_check(TuTask *owner, u64 handle,
                            TuContext *expected)
 {
@@ -162,7 +162,7 @@ int tu_event_destroy(TuTask *owner, u64 handle)
 
 int tu_event_record(TuTask *owner, u64 handle, u64 stream)
 {
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_capturing(owner))
         return tu_graph_capture_event_record(owner, handle, stream);
 #endif
@@ -234,7 +234,7 @@ int tu_event_sync(TuTask *owner, u64 handle)
 
 int tu_event_stream_wait(TuTask *owner, u64 handle, u64 stream)
 {
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_capturing(owner))
         return tu_graph_capture_event_wait(owner, handle, stream);
 #endif

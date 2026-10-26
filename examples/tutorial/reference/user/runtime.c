@@ -124,7 +124,7 @@ TuS64 tu_runtime_free(TuRuntimeBuffer *buffer)
     return status;
 }
 
-#if TU_UNIT >= 28
+#if TU_HAS_UNIT_37
 TuS64 tu_runtime_stream_create(TuU64 *stream)
 {
     TuRuntimeResolve resolved;
@@ -231,7 +231,7 @@ TuS64 tu_runtime_event_sync(TuU64 event)
 {
     return tu_runtime_event_handle(TU_UAPI_EVENT_SYNC, event);
 }
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 TuS64 tu_runtime_graph_begin(TuU64 stream)
 {
     TuRuntimeResolve resolved;

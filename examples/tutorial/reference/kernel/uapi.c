@@ -1,40 +1,40 @@
 #include "uapi.h"
 #include "usercopy.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 11
+#if TU_HAS_UNIT_13
 #include "context.h"
 #endif
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
 #include "bo.h"
 #endif
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_15
 #include "gpuva.h"
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 #include "gpu_vm.h"
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 #include "fence.h"
 #endif
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 #include "primary.h"
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 #include "module.h"
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
 #include "stream.h"
 #endif
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 #include "event.h"
 #endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 #include "pin.h"
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 #include "pool.h"
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 #include "graph.h"
 #endif
 
@@ -45,10 +45,10 @@ static bool tu_header_valid(const TuUapiHeader *header, u32 exact)
            !header->reserved[0] && !header->reserved[1];
 }
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 static TuS64 tu_capture_error(TuTask *task, int status)
 {
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     return tu_graph_capturing(task) ?
            tu_graph_invalidate(task, status) : status;
 #else
@@ -58,7 +58,7 @@ static TuS64 tu_capture_error(TuTask *task, int status)
 }
 #endif
 
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 static TuS64 tu_graph_request(TuTask *task, u64 operation, u64 address,
                               u64 bytes)
 {
@@ -145,7 +145,7 @@ static TuS64 tu_graph_request(TuTask *task, u64 operation, u64 address,
                tu_graph_launch(task, launch.exec, launch.stream) :
                TU_UAPI_INVALID;
     }
-#if TU_UNIT >= 58
+#if TU_HAS_UNIT_60
     if (operation == TU_UAPI_GRAPH_LAUNCH_EXIT_TEST) {
         if (bytes != sizeof(launch) ||
             tu_copy_from_user(&task->user_table, &launch, address,
@@ -183,7 +183,7 @@ static TuS64 tu_graph_request(TuTask *task, u64 operation, u64 address,
 }
 #endif
 
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 /* A syscall cannot reschedule this hart; the bounded copy precedes mutation. */
 static u8 tu_module_image_copy[TU_MODULE_IMAGE_MAX];
 static u8 tu_module_params_copy[TU_MODULE_PARAMS_MAX];
@@ -291,7 +291,7 @@ static TuS64 tu_launch_sync_request(TuTask *task, u64 address)
 }
 #endif
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
 static TuS64 tu_stream_create_request(TuTask *task, u64 address)
 {
     TuStreamCreate request;
@@ -334,20 +334,21 @@ static TuS64 tu_stream_handle_request(TuTask *task, u64 address,
         return tu_stream_destroy(task, request.stream);
     if (operation == TU_UAPI_STREAM_QUERY)
         return tu_stream_query(task, request.stream);
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32
     if (operation == TU_UAPI_STREAM_CANCEL_QUEUED)
         return tu_stream_cancel_queued(task, request.stream);
 #endif
     return tu_stream_sync(task, request.stream);
 }
 
+#if TU_HAS_UNIT_30
 static TuS64 tu_launch_async_request(TuTask *task, u64 address)
 {
     TuLaunchAsync request;
 
     if (tu_copy_from_user(&task->user_table, &request, address,
                           sizeof(request)) != 0)
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
         return tu_capture_error(task, TU_UAPI_FAULT);
 #else
         return TU_UAPI_FAULT;
@@ -370,8 +371,9 @@ static TuS64 tu_launch_async_request(TuTask *task, u64 address)
                                    request.block, request.shared_bytes);
 }
 #endif
+#endif
 
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 static TuS64 tu_event_create_request(TuTask *task, u64 address)
 {
     TuEventCreate request;
@@ -424,13 +426,13 @@ static TuS64 tu_event_stream_request(TuTask *task, u64 address,
 
     if (tu_copy_from_user(&task->user_table, &request, address,
                           sizeof(request)) != 0)
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
         return tu_capture_error(task, TU_UAPI_FAULT);
 #else
         return TU_UAPI_FAULT;
 #endif
     if (!tu_header_valid(&request.header, sizeof(request)))
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
         return tu_capture_error(task, TU_UAPI_INVALID);
 #else
         return TU_UAPI_INVALID;
@@ -472,7 +474,7 @@ static TuS64 tu_query(TuTask *task, u64 address)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 11
+#if TU_HAS_UNIT_13
 static TuS64 tu_create(TuTask *task, u64 address)
 {
     TuContextCreate request;
@@ -545,7 +547,7 @@ static TuS64 tu_info(TuTask *task, u64 address)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 18
+#if TU_HAS_UNIT_27
 static TuS64 tu_driver_create(TuTask *task, u64 address)
 {
     TuContextCreate request;
@@ -617,7 +619,7 @@ static TuS64 tu_current_request(TuTask *task, u64 address, u64 operation)
     return TU_UAPI_OK;
 }
 #endif
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 static TuS64 tu_primary_retain_request(TuTask *task, u64 address)
 {
     TuPrimaryRetain request;
@@ -722,7 +724,7 @@ static TuS64 tu_runtime_resolve_request(TuTask *task, u64 address)
 #endif
 #endif
 
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_15
 static TuS64 tu_va_reserve_request(TuTask *task, u64 address)
 {
     TuVaReserve request;
@@ -767,7 +769,7 @@ static TuS64 tu_va_release_request(TuTask *task, u64 address)
 }
 #endif
 
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 static TuS64 tu_vm_map_request(TuTask *task, u64 address)
 {
     TuVmMap request;
@@ -797,7 +799,7 @@ static TuS64 tu_vm_unmap_request(TuTask *task, u64 address)
     return tu_gpu_vm_unmap(task, request.context, request.address,
                            request.bytes);
 }
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_25
 static TuS64 tu_vm_bind_request(TuTask *task, u64 address)
 {
     TuVmBind request;
@@ -818,7 +820,7 @@ static TuS64 tu_vm_bind_request(TuTask *task, u64 address)
                           request.count);
 }
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 static TuS64 tu_vm_bind_async_request(TuTask *task, u64 address)
 {
     TuVmBindAsync request;
@@ -896,7 +898,7 @@ static TuS64 tu_fence_destroy_request(TuTask *task, u64 address)
 #endif
 #endif
 
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
 static TuS64 tu_bo_create_request(TuTask *task, u64 address)
 {
     TuBoCreate request;
@@ -953,7 +955,7 @@ static TuS64 tu_bo_copy_request(TuTask *task, u64 address)
 }
 #endif
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 static TuS64 tu_host_register_request(TuTask *task, u64 address)
 {
     TuHostRegister request;
@@ -1003,7 +1005,7 @@ static TuS64 tu_copy_async_request(TuTask *task, u64 address)
 
     if (tu_copy_from_user(&task->user_table, &request, address,
                           sizeof(request)) != 0)
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
         return tu_capture_error(task, TU_UAPI_FAULT);
 #else
         return TU_UAPI_FAULT;
@@ -1014,7 +1016,7 @@ static TuS64 tu_copy_async_request(TuTask *task, u64 address)
         return tu_capture_error(task, TU_UAPI_INVALID);
     return tu_stream_copy_async(task, &request);
 }
-#if TU_UNIT >= 25
+#if TU_HAS_UNIT_34
 static TuS64 tu_copy_2d_async_request(TuTask *task, u64 address)
 {
     TuCopy2DAsync request;
@@ -1028,7 +1030,7 @@ static TuS64 tu_copy_2d_async_request(TuTask *task, u64 address)
     return tu_stream_copy_2d_async(task, &request);
 }
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 static TuS64 tu_copy_d2d_async_request(TuTask *task, u64 address)
 {
     TuCopyD2DAsync request;
@@ -1044,7 +1046,7 @@ static TuS64 tu_copy_d2d_async_request(TuTask *task, u64 address)
 #endif
 #endif
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 static TuS64 tu_pool_create_request(TuTask *task, u64 address)
 {
     TuPoolCreate request;
@@ -1122,7 +1124,7 @@ static TuS64 tu_pool_free_request(TuTask *task, u64 address)
         return TU_UAPI_INVALID;
     return tu_pool_free(task, request.pool, request.block);
 }
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 static TuS64 tu_pool_free_async_request(TuTask *task, u64 address)
 {
     TuPoolFreeAsync request;
@@ -1142,7 +1144,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
 {
     if (!task)
         return TU_UAPI_EXECUTION;
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_capturing(task) &&
         operation != TU_UAPI_GRAPH_END &&
         operation != TU_UAPI_GRAPH_BEGIN &&
@@ -1153,7 +1155,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_graph_invalidate(task, TU_UAPI_NOT_SUPPORTED);
     if (operation >= TU_UAPI_GRAPH_BEGIN &&
         operation <= TU_UAPI_GRAPH_EXEC_DESTROY
-#if TU_UNIT >= 58
+#if TU_HAS_UNIT_60
         || operation == TU_UAPI_GRAPH_LAUNCH_EXIT_TEST
 #endif
         )
@@ -1164,7 +1166,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
             return TU_UAPI_INVALID;
         return tu_query(task, address);
     }
-#if TU_UNIT >= 11
+#if TU_HAS_UNIT_13
     if (operation == TU_UAPI_CONTEXT_CREATE) {
         if (bytes != sizeof(TuContextCreate))
             return TU_UAPI_INVALID;
@@ -1180,7 +1182,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
             return TU_UAPI_INVALID;
         return tu_info(task, address);
     }
-#if TU_UNIT >= 18
+#if TU_HAS_UNIT_27
     if (operation == TU_UAPI_DRIVER_CONTEXT_CREATE) {
         if (bytes != sizeof(TuContextCreate))
             return TU_UAPI_INVALID;
@@ -1195,7 +1197,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_current_request(task, address, operation);
     }
 #endif
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
     if (operation == TU_UAPI_PRIMARY_RETAIN) {
         if (bytes != sizeof(TuPrimaryRetain))
             return TU_UAPI_INVALID;
@@ -1219,7 +1221,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_runtime_resolve_request(task, address);
     }
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (operation == TU_UAPI_MODULE_LOAD) {
         if (bytes != sizeof(TuModuleLoad))
             return TU_UAPI_INVALID;
@@ -1241,7 +1243,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_launch_sync_request(task, address);
     }
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
     if (operation == TU_UAPI_STREAM_CREATE) {
         if (bytes != sizeof(TuStreamCreate))
             return TU_UAPI_INVALID;
@@ -1250,7 +1252,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
     if (operation == TU_UAPI_STREAM_DESTROY ||
         operation == TU_UAPI_STREAM_QUERY ||
         operation == TU_UAPI_STREAM_SYNC
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32
         || operation == TU_UAPI_STREAM_CANCEL_QUEUED
 #endif
         ) {
@@ -1258,13 +1260,15 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
             return TU_UAPI_INVALID;
         return tu_stream_handle_request(task, address, operation);
     }
+#if TU_HAS_UNIT_30
     if (operation == TU_UAPI_LAUNCH_ASYNC) {
         if (bytes != sizeof(TuLaunchAsync))
             return tu_capture_error(task, TU_UAPI_INVALID);
         return tu_launch_async_request(task, address);
     }
 #endif
-#if TU_UNIT >= 22
+#endif
+#if TU_HAS_UNIT_31
     if (operation == TU_UAPI_EVENT_CREATE) {
         if (bytes != sizeof(TuEventCreate))
             return TU_UAPI_INVALID;
@@ -1284,7 +1288,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_event_stream_request(task, address, operation);
     }
 #endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
     if (operation == TU_UAPI_HOST_REGISTER) {
         if (bytes != sizeof(TuHostRegister))
             return TU_UAPI_INVALID;
@@ -1300,14 +1304,14 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
             return tu_capture_error(task, TU_UAPI_INVALID);
         return tu_copy_async_request(task, address);
     }
-#if TU_UNIT >= 25
+#if TU_HAS_UNIT_34
     if (operation == TU_UAPI_COPY_2D_ASYNC) {
         if (bytes != sizeof(TuCopy2DAsync))
             return TU_UAPI_INVALID;
         return tu_copy_2d_async_request(task, address);
     }
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (operation == TU_UAPI_COPY_D2D_ASYNC) {
         if (bytes != sizeof(TuCopyD2DAsync))
             return TU_UAPI_INVALID;
@@ -1316,7 +1320,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
 #endif
 #endif
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (operation == TU_UAPI_POOL_CREATE) {
         if (bytes != sizeof(TuPoolCreate))
             return TU_UAPI_INVALID;
@@ -1337,7 +1341,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
             return TU_UAPI_INVALID;
         return tu_pool_free_request(task, address);
     }
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (operation == TU_UAPI_POOL_FREE_ASYNC) {
         if (bytes != sizeof(TuPoolFreeAsync))
             return TU_UAPI_INVALID;
@@ -1345,7 +1349,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
     }
 #endif
 #endif
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
     if (operation == TU_UAPI_BO_CREATE) {
         if (bytes != sizeof(TuBoCreate))
             return TU_UAPI_INVALID;
@@ -1362,7 +1366,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_bo_copy_request(task, address);
     }
 #endif
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_15
     if (operation == TU_UAPI_VA_RESERVE) {
         if (bytes != sizeof(TuVaReserve))
             return TU_UAPI_INVALID;
@@ -1374,7 +1378,7 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
         return tu_va_release_request(task, address);
     }
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
     if (operation == TU_UAPI_VM_MAP) {
         if (bytes != sizeof(TuVmMap))
             return TU_UAPI_INVALID;
@@ -1385,14 +1389,14 @@ TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
             return TU_UAPI_INVALID;
         return tu_vm_unmap_request(task, address);
     }
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_25
     if (operation == TU_UAPI_VM_BIND) {
         if (bytes != sizeof(TuVmBind))
             return TU_UAPI_INVALID;
         return tu_vm_bind_request(task, address);
     }
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (operation == TU_UAPI_ASYNC_VM_BIND) {
         if (bytes != sizeof(TuVmBindAsync))
             return TU_UAPI_INVALID;

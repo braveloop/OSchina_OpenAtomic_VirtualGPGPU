@@ -14,7 +14,7 @@
 
 ## 从这里开始
 
-先在仓库页面切换到 **`tutorial/gpgpu-os` 分支并直接 Fork**，该分支就是后续自主实现使用的起点，克隆后沿 `examples/tutorial/development/` 累计完成 U00–U58，不需要修改主仓的生产实现。
+先在仓库页面切换到 **`tutorial/gpgpu-os` 分支并直接 Fork**，该分支就是后续自主实现使用的起点，克隆后沿 `examples/tutorial/development/` 累计完成 U00–U60，不需要修改主仓的生产实现。
 
 ```bash
 git clone --branch tutorial/gpgpu-os <你的-fork-URL> virtual-gpgpu
@@ -27,13 +27,13 @@ cd virtual-gpgpu
 make -C examples/tutorial run UNIT=00
 ```
 
-默认使用 `PROFILE=development`。随后按 [U01](manuscripts/part-01-device-foundation/01-pci-enumeration.md) 到 U58 的顺序扩展 `development/`；`tests/` 固定每章输入与结果，`support/` 提供启动、链接和共享 ABI，59 个程序沿同一棵源码树累计前进。`PROFILE=reference` 可运行同一组固定程序，用于对照预期行为。
+默认使用 `PROFILE=development`。随后按 [U01](manuscripts/part-01-device-foundation/01-pci-enumeration.md) 到 U60 的顺序扩展 `development/`；`tests/` 固定每章输入与结果，`support/` 提供启动、链接和共享 ABI，61 个程序沿同一棵源码树累计前进。`PROFILE=reference` 可运行同一组固定程序，用于对照预期行为。
 
 ## 适合谁读
 
 具备 C 语言或 RISC-V 基础的读者，可以通过本仓库追踪一次请求从 RVOS 用户任务到 GPGPU 软件设备、再返回任务的全过程。本项目全部运行在 QEMU RISC-V RV64 虚拟平台上，不依赖物理 GPU。正文从 PCI 设备发现、驱动对象管理和 GPUVA 地址翻译逐步展开到异步提交与完成顺序，除真实 Qwen 门禁章节外，其余内容无需准备模型资产。
 
-U00 是环境准备，U01–U58 分为十二个部分，每章对应一个可编译的累计程序。内容从 PCI、VRAM、命令环和 RV32 SIMT 开始，逐步进入 Context、GPUVA、异步队列、Managed 内存、Graph、多卡通信、时间线与模型周期观测、算子和六卡 Qwen 分片。每章都给出源码位置、关键实现、固定输入、运行命令和验收标记。
+U00 是环境准备；十二个部分包含第 01–61 章，其中第 06 章专门说明 QEMU GPGPU C-model，不分配程序 UNIT，其余 60 章分别对应 U01–U60。内容从 PCI、VRAM、命令环、IOMMU 和 RV32 SIMT 开始，逐步进入 Context、GPUVA、Managed 内存、VM_BIND、异步队列、Graph、多卡通信、时间线与模型周期观测、算子和六卡 Qwen 分片。配套程序章节给出源码位置、固定输入、运行命令和验收标记；第 06 章用于理解设备侧实现边界。
 
 ## 内容目录
 
@@ -42,18 +42,18 @@ U00 是环境准备，U01–U58 分为十二个部分，每章对应一个可编
 <table align="center">
   <thead><tr><th align="center">单元</th><th align="center">主题</th><th align="center">核心问题</th></tr></thead>
   <tbody>
-    <tr><td align="center">01 · U01–U04</td><td align="center"><a href="manuscripts/part-01-device-foundation/01-pci-enumeration.md">PCI 发现、BAR 与命令提交</a></td><td align="center">设备怎样被发现、提交命令并完成中断？</td></tr>
-    <tr><td align="center">02 · U05–U09</td><td align="center"><a href="manuscripts/part-02-simt-execution/05-simt-control-flow.md">RV32 SIMT、Warp 与共享内存</a></td><td align="center">线程束怎样执行、分歧并协作？</td></tr>
-    <tr><td align="center">03 · U10–U14</td><td align="center"><a href="manuscripts/part-03-user-address-objects/10-user-gpu-uapi.md">用户 Context、BO 与 GPUVA</a></td><td align="center">用户任务怎样获得隔离的 GPU 资源？</td></tr>
-    <tr><td align="center">04 · U15–U19</td><td align="center"><a href="manuscripts/part-04-vm-context-management/15-context-tlb.md">GPU 页表、VM_BIND 与 Context 生命周期</a></td><td align="center">虚拟地址怎样映射、撤销并避免旧访问？</td></tr>
-    <tr><td align="center">05 · U20–U24</td><td align="center"><a href="manuscripts/part-05-asynchronous-runtime/20-module-kernel-arguments.md">Module、Stream/Event 与异步资源</a></td><td align="center">任务怎样提交异步工作并管理依赖？</td></tr>
-    <tr><td align="center">06 · U25–U28</td><td align="center"><a href="manuscripts/part-06-copy-engines/25-pitched-copies.md">Copy 引擎与跨引擎依赖</a></td><td align="center">数据搬运怎样与计算保持正确顺序？</td></tr>
-    <tr><td align="center">07 · U29–U35</td><td align="center"><a href="manuscripts/part-07-memory-coherence/29-memory-pools.md">显存池、Managed 内存与缺页恢复</a></td><td align="center">页怎样迁移、复用并恢复访问？</td></tr>
-    <tr><td align="center">08 · U36–U40</td><td align="center"><a href="manuscripts/part-08-graphs/36-graph-capture.md">Graph 捕获、回放与间接命令缓冲区</a></td><td align="center">重复工作怎样安全地预先编排？</td></tr>
-    <tr><td align="center">09 · U41–U45</td><td align="center"><a href="manuscripts/part-09-multicard-observability/41-multi-device-contexts.md">六卡传输、统一 Trace 与 Cycle 观测</a></td><td align="center">跨卡工作怎样传输并核对时间线？</td></tr>
-    <tr><td align="center">10 · U46–U50</td><td align="center"><a href="manuscripts/part-10-operators-model-assets/46-gemv-kernel.md">GPU 算子与模型资产导入</a></td><td align="center">模型权重怎样进入可验证的算子路径？</td></tr>
-    <tr><td align="center">11 · U51–U54</td><td align="center"><a href="manuscripts/part-11-transformer-generation/51-transformer-block.md">Transformer 生成、六卡分片与异步 Fast</a></td><td align="center">生成请求怎样跨六卡执行并交接？</td></tr>
-    <tr><td align="center">12 · U55–U58</td><td align="center"><a href="manuscripts/part-12-integrated-system/55-fast-mapping-cache.md">映射缓存、Reset、真实 Qwen 与系统收口</a></td><td align="center">缓存、恢复与生产模型怎样接受联合验收？</td></tr>
+    <tr><td align="center">01 · 第01–05章</td><td align="center"><a href="manuscripts/part-01-device-foundation/01-pci-enumeration.md">PCI、BAR、命令环与 IOMMU</a></td><td align="center">设备怎样安全提交命令并限制 DMA？</td></tr>
+    <tr><td align="center">02 · 第06–12章</td><td align="center"><a href="manuscripts/part-02-simt-execution/06-gpgpu-c-model.md">GPGPU C-model、RV32 SIMT、Warp 与共享内存</a></td><td align="center">设备模型怎样承接命令并执行线程束？</td></tr>
+    <tr><td align="center">03 · 第13–17章</td><td align="center"><a href="manuscripts/part-03-user-address-objects/13-user-gpu-uapi.md">用户 Context、BO 与 GPUVA</a></td><td align="center">用户任务怎样获得隔离的 GPU 资源？</td></tr>
+    <tr><td align="center">04 · 第18–24章</td><td align="center"><a href="manuscripts/part-04-memory-coherence/18-memory-pools.md">显存池、Managed 内存与缺页恢复</a></td><td align="center">页怎样迁移、复用并恢复访问？</td></tr>
+    <tr><td align="center">05 · 第25–29章</td><td align="center"><a href="manuscripts/part-05-vm-context-management/25-context-tlb.md">GPU 页表、VM_BIND 与 Context 生命周期</a></td><td align="center">虚拟地址怎样映射、撤销并避免旧访问？</td></tr>
+    <tr><td align="center">06 · 第30–34章</td><td align="center"><a href="manuscripts/part-06-asynchronous-runtime/30-module-kernel-arguments.md">Module、Stream/Event 与异步资源</a></td><td align="center">任务怎样提交异步工作并管理依赖？</td></tr>
+    <tr><td align="center">07 · 第35–38章</td><td align="center"><a href="manuscripts/part-07-copy-engines/35-pitched-copies.md">Copy 引擎与跨引擎依赖</a></td><td align="center">数据搬运怎样与计算保持正确顺序？</td></tr>
+    <tr><td align="center">08 · 第39–43章</td><td align="center"><a href="manuscripts/part-08-graphs/39-graph-capture.md">Graph 捕获、回放与间接命令缓冲区</a></td><td align="center">重复工作怎样安全地预先编排？</td></tr>
+    <tr><td align="center">09 · 第44–48章</td><td align="center"><a href="manuscripts/part-09-multicard-observability/44-multi-device-contexts.md">六卡传输、统一 Trace 与 Cycle 观测</a></td><td align="center">跨卡工作怎样传输并核对时间线？</td></tr>
+    <tr><td align="center">10 · 第49–53章</td><td align="center"><a href="manuscripts/part-10-operators-model-assets/49-gemv-kernel.md">GPU 算子与模型资产导入</a></td><td align="center">模型权重怎样进入可验证的算子路径？</td></tr>
+    <tr><td align="center">11 · 第54–57章</td><td align="center"><a href="manuscripts/part-11-transformer-generation/54-transformer-block.md">Transformer 生成、六卡分片与异步 Fast</a></td><td align="center">生成请求怎样跨六卡执行并交接？</td></tr>
+    <tr><td align="center">12 · 第58–61章</td><td align="center"><a href="manuscripts/part-12-integrated-system/58-fast-mapping-cache.md">映射缓存、Reset、真实 Qwen 与系统收口</a></td><td align="center">缓存、恢复与生产模型怎样接受联合验收？</td></tr>
   </tbody>
 </table>
 
@@ -119,7 +119,7 @@ RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
 
 设备数可设为 1–6，默认 6。`RVOSGPGPU_TRACE=1` 将每设备 NDJSON 保存到 `logs/gpgpu-trace.*`，正常结束后导出 Chrome/Perfetto 可打开的 `gpgpu-trace.json`，并打印 `GPU_TRACE_PATH`。`RVOSGPGPU_TRACE_INTERRUPTS=1` 独立开启 QEMU 中断日志。时间线按宿主时间绘制，QEMU 虚拟时间、RVOS tick 和模型 cycle 不能与它直接混算。
 
-正式 Qwen 的吞吐命令、单次结果及测量边界见 [U58：正式 Qwen 性能运行](manuscripts/part-12-integrated-system/58-integrated-system-workload.md#正式-qwen-性能运行)。
+正式 Qwen 的吞吐命令、单次结果及测量边界见 [U60：正式 Qwen 性能运行](manuscripts/part-12-integrated-system/61-integrated-system-workload.md#正式-qwen-性能运行)。
 
 ## 系统架构与驱动栈
 
@@ -191,7 +191,7 @@ host-thread current stack 由 RVOS `Task` 承载。
 
 配套章节和工程实现持续修订。可在 [Gitee 问题页](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/issues)指出具体章节或源码位置，附根仓版本、输入、复现命令、预期结果与实际输出；提出改法时，也请说明它如何改变对象归属、完成条件或实验结论。
 
-- **修正错误**：发现 [U02](manuscripts/part-01-device-foundation/02-sv39-vram.md) 的 BAR 映射/VRAM 分配断言，或 [U04](manuscripts/part-01-device-foundation/04-rv32-simt.md) 的 GPU 程序数值解释与源码不符，可附原文位置和对应代码、日志。
+- **修正错误**：发现 [U02](manuscripts/part-01-device-foundation/02-sv39-vram.md) 的 BAR 映射/VRAM 分配断言，或 [U06](manuscripts/part-02-simt-execution/07-rv32-simt.md) 的 GPU 程序数值解释与源码不符，可附原文位置和对应代码、日志。
 - **改进说明**：若 [U01](manuscripts/part-01-device-foundation/01-pci-enumeration.md) 的 BAR 地址或 [U03](manuscripts/part-01-device-foundation/03-ring-dma-irq.md) 的完成条件难以衔接，可指出缺失的前提并给出具体改写。
 - **补齐机制**：为后续章节增加开发版源码、独立固定程序和故障边界。
 - **修复实验**：在 [qtest](tgpgpuos/tests/qtest/) 或 [运行脚本](scripts/)中加入可复现的错误路径，说明用例输入、期望标记和首次失败输出。

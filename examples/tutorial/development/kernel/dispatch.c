@@ -32,7 +32,7 @@ int tu_dispatch_launch_geometry(TuRing *ring, u64 code_offset,
     (void)block;
     (void)shared;
     (void)seqno;
-    /* TODO U06: submit a checked grid/block/shared DISPATCH descriptor. */
+    /* TODO U08: submit a checked grid/block/shared DISPATCH descriptor. */
     return -1;
 }
 

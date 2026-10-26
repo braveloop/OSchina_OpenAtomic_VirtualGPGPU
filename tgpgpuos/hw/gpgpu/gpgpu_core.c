@@ -860,6 +860,14 @@ static GPGPUSlotState gpgpu_core_prepare_slot(GPGPUWarpWorker *worker,
         return GPGPU_SLOT_DRAIN;
     }
     if (slot->issued >= GPGPU_WARP_ISSUE_BUDGET) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "gpgpu: managed hang reason=issue-budget worker=%u "
+                      "slot=%td warp=%u issued=%" PRIu64 " pc=%08x "
+                      "run_state=%d\n",
+                      worker->id, slot - worker->slots, slot->linear_warp,
+                      slot->issued,
+                      warp->lanes[__builtin_ctz(issue->current_mask)].pc,
+                      qatomic_read(&slot->run_state));
         worker->vm.error_bits |= GPGPU_ERR_ENGINE_HANG;
         return GPGPU_SLOT_FAULT;
     }
@@ -1513,6 +1521,13 @@ static int worker_run_scheduler(GPGPUWarpWorker *worker)
                 if (waiting) {
                     return GPGPU_EXEC_WAITING;
                 }
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "gpgpu: managed hang reason=no-ready "
+                              "worker=%u resident=%u waiting=%u "
+                              "scoreboard=%u pending=%u rr=%u\n",
+                              worker->id, worker_resident_count(worker),
+                              waiting, scoreboard_waiters,
+                              worker_pending_count(worker), worker->rr_cursor);
                 worker->vm.error_bits |= GPGPU_ERR_ENGINE_HANG;
                 worker_cancel_slots(worker);
                 return GPGPU_EXEC_FAILED;

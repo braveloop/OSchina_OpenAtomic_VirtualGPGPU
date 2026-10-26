@@ -8,7 +8,7 @@ int tu_gpu_vm_map(TuTask *owner, u64 context_handle, u64 address,
                   u64 bo_handle, u64 bo_offset, u64 bytes, u32 permissions);
 int tu_gpu_vm_unmap(TuTask *owner, u64 context_handle,
                     u64 address, u64 bytes);
-#if TU_UNIT >= 16
+#if TU_UNIT >= 25
 int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
                    const TuVmBindOp *operations, u32 count);
 #endif
@@ -17,10 +17,10 @@ int tu_gpu_vm_drop_owner(TuTask *owner);
 int tu_gpu_vm_submit(TuTask *owner, u64 context_handle, u64 code_va,
                      u64 args_va, u32 grid, u32 block, u32 shared,
                      u64 *seqno);
-#if TU_UNIT >= 17
+#if TU_UNIT >= 26
 typedef struct TuFence TuFence;
 int tu_gpu_vm_hold_begin(TuContext *context);
-#if TU_UNIT >= 24
+#if TU_UNIT >= 33
 int tu_gpu_vm_copy_hold_begin(TuContext *context);
 #endif
 void tu_gpu_vm_hold_end(TuContext *context);
@@ -37,7 +37,7 @@ int tu_gpu_vm_async_prepare(TuTask *owner, u64 context_handle,
 void tu_gpu_vm_async_arm(TuFence *output);
 void tu_gpu_vm_async_rollback(TuFence *output);
 #endif
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 typedef struct TuVmMapping TuVmMapping;
 typedef struct TuVmCopyEndpoint {
     TuVmMapping *mapping;
@@ -53,14 +53,14 @@ int tu_gpu_vm_copy_endpoint_acquire(TuTask *owner, TuContext *context,
 void tu_gpu_vm_copy_endpoint_release(TuVmCopyEndpoint *endpoint);
 void tu_gpu_vm_copy_poison(TuContext *context);
 #endif
-#if TU_UNIT >= 29
+#if TU_UNIT >= 17
 int tu_gpu_vm_pool_map(TuTask *owner, u64 context_handle, u64 address,
                         u64 bo_handle, u64 bytes, TuPool *pool);
 int tu_gpu_vm_pool_unmap(TuTask *owner, u64 context_handle, u64 address,
                           u64 bytes, TuPool *pool);
 bool tu_gpu_vm_pool_retained(const TuPool *pool);
 #endif
-#if TU_UNIT >= 31
+#if TU_UNIT >= 19
 int tu_gpu_vm_managed_set_gpu(TuTask *owner, u64 context_handle,
                               u64 address, u64 bytes, bool gpu_owned);
 int tu_gpu_vm_managed_unmap(TuTask *owner, u64 context_handle,
@@ -69,7 +69,7 @@ int tu_gpu_vm_managed_state(TuTask *owner, u64 context_handle,
                             u64 address, u64 bytes, bool *gpu_valid,
                             bool *managed_invalid, u64 *physical);
 #endif
-#if TU_UNIT >= 33
+#if TU_UNIT >= 21
 typedef struct TuGpuFaultInfo {
     u64 seqno;
     u64 completed_seqno;
@@ -85,7 +85,7 @@ int tu_gpu_vm_fault_query(TuTask *owner, u64 context_handle,
                           TuGpuFaultInfo *info);
 #endif
 
-#if TU_UNIT >= 34
+#if TU_UNIT >= 22
 typedef struct TuGpuWaitInfo {
     u64 seqno;
     u32 reset_generation;
@@ -104,7 +104,7 @@ int tu_gpu_vm_wait_abort(TuTask *owner, u64 context_handle,
 int tu_gpu_vm_fault_publish_page(TuTask *owner, u64 context_handle,
                                   u64 address, u64 bytes,
                                   const TuGpuWaitInfo *info);
-#if TU_UNIT >= 35
+#if TU_UNIT >= 23
 int tu_gpu_vm_fault_dma_page(TuTask *owner, u64 context_handle,
                               u64 guest_physical, u64 vram_physical,
                               const TuGpuWaitInfo *info);

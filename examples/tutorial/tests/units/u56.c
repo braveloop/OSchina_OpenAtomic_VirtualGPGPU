@@ -1,105 +1,116 @@
-#include "tu_contract.h"
+#include "tu_test_support.h"
+#include "tu_engine_abi.h"
+#include "tu_device_abi.h"
+#include "context.h"
 #include "bo.h"
+#include "gpuva.h"
+#include "gpu_vm.h"
+#include "module.h"
+#include "task.h"
 
-static int copy_reset(void)
+static int prepared_hold(u32 card)
 {
-    TuTask owner = {.slot = 0U, .generation = 0x5600U};
-    TuBoTransfer transfer = {0};
-    DmaBuffer page = {0};
-    u64 context = 0, bo = 0, old_seq = 0;
-    u32 peer_generation = 0;
-    volatile u32 *peer = NULL;
+    static const u32 image[4] = {TU_FAST_MAGIC, TU_FAST_VERSION,
+                                 TU_FAST_GEMV, 0U};
+    static const char main_name[8] = {'m', 'a', 'i', 'n'};
+    static const u32 params[7] = {0x40000U, 0x40040U, 0x40050U,
+                                  0x40060U, 4U, 4U, 1U};
+    TuTask owner = {0};
+    u64 context = 0, bo = 0, va = 0, module = 0, function = 0, job = 0;
+    u32 device = ~0U;
     int result = -1;
 
-    if (tu_device_count > 1U) {
-        peer = (volatile u32 *)tu_devices[1].bar[0].addr;
-        peer_generation = peer[GPGPU_REG_RESET_GENERATION / 4U];
-    }
-    if (tu_bo_rebase_idle_card(0U) ||
-        tu_context_create(&owner, 0U, &context) != TU_UAPI_OK ||
-        tu_bo_create(&owner, context, TU_BO_GRANULARITY, &bo) != TU_UAPI_OK ||
-        dma_alloc_pages(0, &page) != 0)
-        goto done;
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        ((u8 *)page.cpu_addr)[i] = 0x3cU;
-    if (tu_bo_transfer_begin(&owner, context, bo, 0U, page.phys_addr,
-                             TU_DMA_PAGE_BYTES, false, &transfer) != TU_UAPI_OK ||
-        tu_bo_transfer_wait(&transfer) != TU_UAPI_OK || !transfer.quiet)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    memset(page.cpu_addr, 0xa5, TU_DMA_PAGE_BYTES);
-    if (tu_bo_transfer_begin(&owner, context, bo, 0U, page.phys_addr,
-                             TU_DMA_PAGE_BYTES, true, &transfer) != TU_UAPI_OK)
-        goto done;
-    old_seq = transfer.seqno;
-    if (tu_ring_reset(transfer.ring) != 0 ||
-        tu_bo_transfer_wait(&transfer) != TU_UAPI_EXECUTION ||
-        !transfer.quiet ||
-        tu_ring_wait(transfer.ring, old_seq) == 0 ||
-        tu_ring_wait(transfer.ring, old_seq) == 0)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    /* A reset may preserve a copied prefix.  It may not expose bytes from
-     * any unrelated command, nor append to the prefix after quiet ACK. */
-    bool poison_seen = false;
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i) {
-        u8 value = ((u8 *)page.cpu_addr)[i];
-        if (value == 0xa5U)
-            poison_seen = true;
-        else if (poison_seen || value != 0x3cU)
-            goto done;
-    }
-    if (peer && peer[GPGPU_REG_RESET_GENERATION / 4U] != peer_generation)
-        goto done;
-    if (tu_bo_destroy(&owner, context, bo) != TU_UAPI_OK ||
+    owner.slot = 0U;
+    owner.generation = 0x5400U + card;
+    if (tu_context_create(&owner, card, &context) != TU_UAPI_OK ||
+        tu_bo_create(&owner, context, 65536U, &bo) != TU_UAPI_OK ||
+        tu_gpuva_reserve(&owner, context, 0x40000U,
+                          65536U, &va) != TU_UAPI_OK ||
+        tu_gpu_vm_map(&owner, context, va, bo, 0U, 65536U,
+                       TU_VM_ACCESS_R | TU_VM_ACCESS_W) != TU_UAPI_OK ||
+        tu_module_load(&owner, context, image, sizeof(image),
+                       sizeof(params), 0U, &module) != TU_UAPI_OK ||
+        tu_module_function_get(&owner, module, main_name,
+                               &function) != TU_UAPI_OK ||
+        tu_module_job_prepare(&owner, context, function, params,
+                              sizeof(params), 1U, 32U, 0U,
+                              &job, &device) != TU_UAPI_OK ||
+        device != card ||
+        tu_module_unload(&owner, module) != TU_UAPI_BUSY ||
+        tu_bo_destroy(&owner, context, bo) != TU_UAPI_BUSY ||
+        tu_module_job_cancel(job) != TU_UAPI_OK ||
+        tu_module_unload(&owner, module) != TU_UAPI_OK ||
+        tu_gpu_vm_unmap(&owner, context, va, 65536U) != TU_UAPI_OK ||
+        tu_gpuva_release(&owner, context, va, 65536U) != TU_UAPI_OK ||
+        tu_bo_destroy(&owner, context, bo) != TU_UAPI_OK ||
         tu_context_destroy(&owner, context) != TU_UAPI_OK)
         goto done;
-    bo = context = 0;
     result = 0;
 done:
-    if (transfer.submitted && transfer.quiet)
-        tu_bo_transfer_end(&transfer);
-    if (bo)
-        (void)tu_bo_destroy(&owner, context, bo);
-    if (context)
-        (void)tu_context_destroy(&owner, context);
-    if (page.cpu_addr)
-        dma_free_pages(&page);
+    if (result)
+        tu_puts("TU U56 PREPARED HOLD FAIL\n");
     tu_task_release(&owner);
     return result;
 }
 
-/* Each existing probe owns its resources and proves a different reset edge.
- * Replaying them in one boot also tests that their retired handles and
- * generations cannot poison the next owner. */
+static u64 read64(const TuPciDevice *card, u32 lo, u32 hi)
+{
+    volatile u32 *base = (volatile u32 *)card->bar[0].addr;
+    u32 first, last, low;
+    do {
+        first = base[hi / 4U];
+        low = base[lo / 4U];
+        last = base[hi / 4U];
+    } while (first != last);
+    return ((u64)last << 32) | low;
+}
+
 int tu_test_unit56(void)
 {
-    if (tu_test_unit09() != 0) {
-        tu_puts("TU U56 FAIL phase=running-simt\n");
-        return -1;
-    }
-    if (copy_reset() != 0) {
-        tu_puts("TU U56 FAIL phase=copy-terminal\n");
-        return -1;
-    }
-    for (u32 card = 0; card < tu_device_count; ++card)
+    u64 before[TU_CARD_COUNT], accepted, completed;
+    for (u32 card = 0; card < tu_device_count; ++card) {
         if (tu_bo_rebase_idle_card(card))
             return -1;
-    if (tu_test_unit42() != 0) {
-        tu_puts("TU U56 FAIL phase=host-staged-abort\n");
+        before[card] = read64(&tu_devices[card],
+                              TU_REG_COMPUTE_ACCEPTED_LO,
+                              TU_REG_COMPUTE_ACCEPTED_HI);
+    }
+    if (tu_run_user_unit(56U))
         return -1;
+    for (u32 card = 0; card < tu_device_count; ++card) {
+        accepted = read64(&tu_devices[card], TU_REG_COMPUTE_ACCEPTED_LO,
+                          TU_REG_COMPUTE_ACCEPTED_HI);
+        completed = read64(&tu_devices[card], TU_REG_COMPUTE_DONE_LO,
+                           TU_REG_COMPUTE_DONE_HI);
+        if (accepted < before[card] + 4U || completed != accepted) {
+            tu_puts("TU U56 TICKET DIAG card="); tu_print_dec(card);
+            tu_puts(" before="); tu_print_dec(before[card]);
+            tu_puts(" accepted="); tu_print_dec(accepted);
+            tu_puts(" completed="); tu_print_dec(completed);
+            tu_puts("\n");
+            return -1;
+        }
     }
     for (u32 card = 0; card < tu_device_count; ++card)
-        if (tu_bo_rebase_idle_card(card))
+        if (prepared_hold(card))
             return -1;
-    if (tu_test_unit40() != 0) {
-        tu_puts("TU U56 FAIL phase=queued-graph\n");
+    /* All user Modules, Streams, Pins and arena mappings have been released.
+     * Reinitialize the real BO ring, which resets its card, then rerun the
+     * same ELF in fresh Tasks to prove post-reset construction and IRQ. */
+    for (u32 card = 0; card < tu_device_count; ++card)
+        if (tu_ring_init(tu_bo_device_ring(card), &tu_devices[card],
+                         TU_RING_OFFSET, TU_RING_ENTRIES) != 0)
+            return -1;
+    if (tu_run_user_unit(56U))
         return -1;
+    for (u32 card = 0; card < tu_device_count; ++card) {
+        accepted = read64(&tu_devices[card], TU_REG_COMPUTE_ACCEPTED_LO,
+                          TU_REG_COMPUTE_ACCEPTED_HI);
+        completed = read64(&tu_devices[card], TU_REG_COMPUTE_DONE_LO,
+                           TU_REG_COMPUTE_DONE_HI);
+        if (accepted < 4U || completed != accepted)
+            return -1;
     }
-    if (tu_test_unit54() != 0) {
-        tu_puts("TU U56 FAIL phase=fast-reuse\n");
-        return -1;
-    }
-    tu_puts("TU U56 CHECK simt=reset-observed copy=prefix-terminal host-staged=abort graph=queued fast=prepared-reset-replay fresh=pass\n");
+    tu_puts("TU U56 CHECK fast=gemv-residual stream=2 event=1 tickets=4 guards=1 reset-replay=1\n");
     return 0;
 }

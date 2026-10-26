@@ -152,6 +152,7 @@ config RSCVOS
     select GOLDFISH_RTC
     select PCI
     select PCI_EXPRESS_GENERIC_BRIDGE
+    select RISCV_IOMMU
     select PFLASH_CFI01
     select RISCV_ACLINT
     select RISCV_NUMA

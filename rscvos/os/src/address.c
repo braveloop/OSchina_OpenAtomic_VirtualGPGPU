@@ -208,7 +208,12 @@ int dma_alloc_pages(u32 order, DmaBuffer *buffer)
         first = (FrameAllocatorImpl.current + pages - 1) & ~(pages - 1);
         if (first > FrameAllocatorImpl.end ||
             pages > FrameAllocatorImpl.end - first) {
+            u64 end = FrameAllocatorImpl.end;
+            u64 current = FrameAllocatorImpl.current;
             spin_unlock_irqrestore(&frame_allocator_lock, flags);
+            printk("DMA ALLOC FAIL order=%d first=%lx end=%lx current=%lx\n",
+                   order, first << PAGE_SIZE_BITS,
+                   end << PAGE_SIZE_BITS, current << PAGE_SIZE_BITS);
             return -1;
         }
         FrameAllocatorImpl.current = first + pages;
@@ -249,6 +254,17 @@ void dma_free_pages(DmaBuffer *buffer)
     buffer->size = 0;
     buffer->order = 0;
 }
+
+#if RVOS_IOMMU_FIXTURE
+u64 frame_allocator_highwater(void)
+{
+    reg_t flags = spin_lock_irqsave(&frame_allocator_lock);
+    u64 highwater = FrameAllocatorImpl.current << PAGE_SIZE_BITS;
+
+    spin_unlock_irqrestore(&frame_allocator_lock, flags);
+    return highwater;
+}
+#endif
 
 
 

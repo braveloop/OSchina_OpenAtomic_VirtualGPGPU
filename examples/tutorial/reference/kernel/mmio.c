@@ -1,5 +1,6 @@
 #include "tu_contract.h"
 #include <rvos/os.h>
+#include "../../../../shared/riscv_iommu_abi.h"
 
 extern PageTable kernel_pagetable;
 
@@ -32,6 +33,10 @@ int tu_mmio_map(const TuPciDevice *devices, u32 count)
     /* S03 sets PCI Bus Master after S02 installs Sv39.  ECAM must remain
      * reachable as supervisor-only CPU MMIO at that later point. */
     if (tu_map_window(PCIE_ECAM_BASE, PCIE_ECAM_MAP_SIZE) != 0)
+        return -1;
+#endif
+#if TU_IOMMU
+    if (tu_map_window(RV_IOMMU_BASE, RV_IOMMU_PAGE_SIZE) != 0)
         return -1;
 #endif
     return 0;

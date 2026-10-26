@@ -48,7 +48,7 @@ int tu_graph_begin(TuTask *owner, u64 context, u64 stream)
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 37
+#if TU_UNIT >= 39
 int tu_graph_test_set_edge(TuTask *owner, u64 graph, u32 node, u32 dep)
 {
     (void)owner; (void)graph; (void)node; (void)dep;

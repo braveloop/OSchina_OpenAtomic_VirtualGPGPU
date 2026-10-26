@@ -15,7 +15,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 EXPORTER = ROOT / "scripts/export-gpgpu-trace.py"
 OBSERVED = re.compile(
-    r"^TU U44 TRACE card=(\d+) generation=(\d+) seq=(\d+) "
+    r"^TU U46 TRACE card=(\d+) generation=(\d+) seq=(\d+) "
     r"engine=(\d+) begin=(\d+) end=(\d+)$", re.MULTILINE)
 FIELDS = (
     "version stage work_kind status device_id context_id stream_id "
@@ -48,10 +48,10 @@ def main():
     args = parser.parse_args()
     serial = args.serial.read_text(errors="replace")
     captures = [tuple(map(int, match)) for match in OBSERVED.findall(serial)]
-    if "TU U44 TRACE ON version=1 records-per-card=5" not in serial or \
+    if "TU U46 TRACE ON version=1 records-per-card=5" not in serial or \
             not captures or sorted(card for card, *_ in captures) != \
             list(range(len(captures))):
-        raise SystemExit("missing or duplicate U44 teaching capture")
+        raise SystemExit("missing or duplicate U46 teaching capture")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     inputs = []
     for card, generation, seq, engine, begin, end in captures:

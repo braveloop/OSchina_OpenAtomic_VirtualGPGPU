@@ -1,6 +1,6 @@
 #include "context.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 #include "gpu_vm.h"
 #endif
 
@@ -12,11 +12,13 @@ struct TuContext {
     u32 device_generation;
     u32 references;
     bool active;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
+    u64 resource_epoch;
+#endif
+#if TU_HAS_UNIT_28
     bool primary;
     bool resources_active;
     bool poisoned;
-    u64 resource_epoch;
 #endif
 };
 
@@ -65,11 +67,13 @@ int tu_context_create(TuTask *owner, u32 device, u64 *handle)
         regs[GPGPU_REG_RESET_GENERATION / sizeof(u32)];
     context->references = 0;
     context->active = true;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
+    context->resource_epoch = 1;
+#endif
+#if TU_HAS_UNIT_28
     context->primary = false;
     context->resources_active = true;
     context->poisoned = false;
-    context->resource_epoch = 1;
 #endif
     *handle = ((u64)context->slot_generation << 32) |
               (u32)(context - tu_contexts + 1U);
@@ -82,18 +86,18 @@ int tu_context_destroy(TuTask *owner, u64 handle)
 
     if (!context)
         return TU_UAPI_STALE;
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
     if (context->primary)
         return TU_UAPI_NOT_SUPPORTED; /* Use Primary release/reset. */
 #endif
     if (context->references)
         return TU_UAPI_BUSY;
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
     if (tu_gpu_vm_drop_context(context) != TU_UAPI_OK)
         return TU_UAPI_EXECUTION;
 #endif
     context->active = false;
-#if TU_UNIT >= 18
+#if TU_HAS_UNIT_27
     if (owner->current_depth &&
         owner->current_contexts[owner->current_depth - 1U] == handle)
         tu_task_current_remove_top(owner, handle);
@@ -132,11 +136,11 @@ void tu_context_drop_owner(TuTask *owner)
 
         if (context->active && context->owner_slot == owner->slot &&
             context->owner_generation == owner->generation) {
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
             if (context->references)
                 panic("tutorial Context owner cleanup still referenced");
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
             if (tu_gpu_vm_drop_context(context) != TU_UAPI_OK)
                 panic("tutorial Context GPUVM cleanup not quiet");
 #endif
@@ -145,7 +149,7 @@ void tu_context_drop_owner(TuTask *owner)
     }
 }
 
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
 int tu_context_resolve(TuTask *owner, u64 handle, TuContext **out)
 {
     TuContext *context = tu_context_owned(owner, handle);
@@ -161,12 +165,12 @@ int tu_context_resolve(TuTask *owner, u64 handle, TuContext **out)
 int tu_context_acquire(TuTask *owner, u64 handle, TuContext **out)
 {
     TuContext *context;
-#if TU_UNIT < 19
+#if !TU_HAS_UNIT_28
     volatile u32 *regs;
 #endif
     int status;
 
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
     status = tu_context_validate_identity(owner, handle, &context);
     if (status != TU_UAPI_OK)
         return status;
@@ -192,7 +196,7 @@ int tu_context_acquire(TuTask *owner, u64 handle, TuContext **out)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_17
 int tu_context_validate_identity(TuTask *owner, u64 handle,
                                  TuContext **out)
 {
@@ -213,6 +217,13 @@ int tu_context_validate_identity(TuTask *owner, u64 handle,
     return TU_UAPI_OK;
 }
 
+u64 tu_context_resource_epoch(const TuContext *context)
+{
+    return context ? context->resource_epoch : 0;
+}
+#endif
+
+#if TU_HAS_UNIT_28
 int tu_context_create_primary(TuTask *owner, u32 device, u64 *handle)
 {
     TuContext *context;
@@ -240,11 +251,6 @@ bool tu_context_resources_active(const TuContext *context)
 bool tu_context_primary_poisoned(const TuContext *context)
 {
     return context && context->poisoned;
-}
-
-u64 tu_context_resource_epoch(const TuContext *context)
-{
-    return context ? context->resource_epoch : 0;
 }
 
 int tu_context_primary_deactivate(TuContext *context)
@@ -293,7 +299,7 @@ u32 tu_context_device(const TuContext *context)
 {
     return context ? context->device : TU_CARD_COUNT;
 }
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 u32 tu_context_slot(const TuContext *context)
 {
     /* Caller passes an already owner-validated object from this table. */

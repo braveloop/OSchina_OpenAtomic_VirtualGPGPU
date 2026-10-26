@@ -7,11 +7,11 @@
 
 int tu_copy_job_prepare(TuTask *owner, const TuCopyAsync *request,
                         u64 *job, u32 *device);
-#if TU_UNIT >= 25
+#if TU_UNIT >= 34
 int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
                            u64 *job, u32 *device);
 #endif
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
                             u64 *job, u32 *device);
 #endif

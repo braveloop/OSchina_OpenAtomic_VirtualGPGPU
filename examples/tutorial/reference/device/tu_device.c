@@ -11,6 +11,7 @@
 #include "hw/pci/pci_ids.h"
 #include "qom/object.h"
 #include "../../../shared/gpgpu_abi.h"
+#include "../../../shared/riscv_iommu_abi.h"
 #if TU_STAGE >= 4
 #include "tu_simt.h"
 #endif
@@ -67,6 +68,9 @@ struct TuDeviceState {
     PCIDevice parent_obj;
     MemoryRegion control;
     MemoryRegion vram;
+#if TU_HAS_LOCKED_VRAM
+    MemoryRegion vram_backing;
+#endif
     MemoryRegion doorbell;
     uint32_t unsupported_writes;
 #if TU_STAGE >= 3
@@ -86,8 +90,10 @@ struct TuDeviceState {
     uint32_t reset_generation;
     bool ring_faulted;
     uint8_t dma_page[TU_DMA_PAGE];
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     TuMemory memory;
+#endif
+#if TU_STAGE >= 17
     TuAcceptedCommand window[TU_ENGINE_WINDOW_CAPACITY];
     TuEngineTrace copy_trace;
     uint64_t engine_accepted[2];
@@ -99,12 +105,12 @@ struct TuDeviceState {
     int32_t active_index[2];
     bool copy_inflight;
     bool accepting;
-#if TU_STAGE >= 19
+#endif
+#if TU_HAS_UNIT_22
     uint64_t wait_dma_guest;
     uint64_t wait_dma_offset;
     uint32_t wait_dma_bytes;
     uint32_t wait_dma_status;
-#endif
 #endif
 #if TU_STAGE >= 4
     TuSimtStats simt_stats;
@@ -306,25 +312,35 @@ static bool tu_ring_configured(const TuDeviceState *card)
 }
 
 static bool tu_dma_shape_valid(TuDeviceState *card,
-                               const GPGPUCommand *command)
+                               const GPGPUCommand *command,
+                               bool ring_sequence)
 {
     uint64_t guest = command->kernel_addr;
     uint64_t offset = command->kernel_args;
     uint32_t bytes = command->grid_dim[0];
     uint32_t flags = command->flags;
+#if TU_STAGE >= 17
+    (void)ring_sequence;
+#endif
 
     return !(command->version != GPGPU_CMD_VERSION ||
         command->opcode != GPGPU_CMD_DMA ||
 #if TU_STAGE < 17
-        command->seqno <= card->last_seq ||
+        (ring_sequence && command->seqno <= card->last_seq) ||
 #endif
         (flags & ~GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
         command->grid_dim[1] || command->grid_dim[2] ||
         command->block_dim[0] || command->block_dim[1] ||
         command->block_dim[2] || command->shared_mem_size ||
         !bytes || bytes > TU_DMA_PAGE ||
+#if TU_IOMMU
+        guest < RV_IOMMU_IOVA_BASE ||
+        guest >= RV_IOMMU_IOVA_BASE + RV_IOMMU_IOVA_SIZE ||
+        bytes > RV_IOMMU_IOVA_BASE + RV_IOMMU_IOVA_SIZE - guest ||
+#else
         guest < TU_GUEST_RAM_BASE || guest >= TU_GUEST_RAM_END ||
         bytes > TU_GUEST_RAM_END - guest ||
+#endif
         bytes > TU_DMA_PAGE - (guest & (TU_DMA_PAGE - 1U)) ||
         offset > TU_BAR2_SIZE || bytes > TU_BAR2_SIZE - offset ||
         (offset < card->ring_base +
@@ -344,6 +360,8 @@ static bool tu_dma_payload(TuDeviceState *card, uint64_t guest,
 #if TU_STAGE >= 17
         if (trace)
             tu_copy_trace_begin_payload(card);
+#endif
+#if TU_HAS_LOCKED_VRAM
         if (!tu_memory_read(&card->memory, offset, card->dma_page, bytes))
             return false;
 #else
@@ -357,7 +375,7 @@ static bool tu_dma_payload(TuDeviceState *card, uint64_t guest,
 #endif
         result = pci_dma_read(PCI_DEVICE(card), guest, card->dma_page, bytes);
         if (result == MEMTX_OK) {
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
             if (!tu_memory_write(&card->memory, offset, card->dma_page,
                                  bytes))
                 return false;
@@ -371,7 +389,7 @@ static bool tu_dma_payload(TuDeviceState *card, uint64_t guest,
 
 static bool tu_dma_command(TuDeviceState *card, const GPGPUCommand *command)
 {
-    if (!tu_dma_shape_valid(card, command))
+    if (!tu_dma_shape_valid(card, command, true))
         return false;
     return tu_dma_payload(card, command->kernel_addr, command->kernel_args,
                           command->grid_dim[0],
@@ -379,7 +397,7 @@ static bool tu_dma_command(TuDeviceState *card, const GPGPUCommand *command)
                           true);
 }
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
 static bool tu_wait_dma(TuDeviceState *card, uint32_t token)
 {
     TuWorkerWaitFault wait;
@@ -424,7 +442,7 @@ static bool tu_wait_dma(TuDeviceState *card, uint32_t token)
     shape.kernel_addr = card->wait_dma_guest;
     shape.kernel_args = card->wait_dma_offset;
     shape.grid_dim[0] = card->wait_dma_bytes;
-    if (!tu_dma_shape_valid(card, &shape))
+    if (!tu_dma_shape_valid(card, &shape, false))
         return false;
     return tu_dma_payload(card, shape.kernel_addr, shape.kernel_args,
                           shape.grid_dim[0], false, false);
@@ -485,7 +503,7 @@ static bool tu_d2d_command(TuDeviceState *card, const GPGPUCommand *command
 #endif
     vm = (TuVmRun){.vram = card->vram_ptr,
                     .vram_size = TU_BAR2_SIZE,
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
                     .memory = &card->memory,
 #endif
                     .snapshot = &snapshot,
@@ -510,6 +528,8 @@ static bool tu_d2d_command(TuDeviceState *card, const GPGPUCommand *command
     }
 #if TU_STAGE >= 17
     tu_copy_trace_begin_payload(card);
+#endif
+#if TU_HAS_LOCKED_VRAM
     if (!tu_memory_copy(&card->memory, source, destination, bytes))
         return false;
 #else
@@ -553,11 +573,18 @@ static bool tu_indirect_load(TuDeviceState *card,
         (outer->flags & ~(GPGPU_CMD_FLAG_VM | 0xffU)) ||
         context >= TU_VM_MAX_CONTEXTS || !outer->kernel_addr ||
         (outer->kernel_addr & (GPGPU_CMD_SIZE - 1U)) ||
+#if TU_IOMMU
+        outer->kernel_addr < RV_IOMMU_IOVA_BASE ||
+        outer->kernel_addr >= RV_IOMMU_IOVA_BASE + RV_IOMMU_IOVA_SIZE ||
+        bytes > RV_IOMMU_IOVA_BASE + RV_IOMMU_IOVA_SIZE -
+                outer->kernel_addr ||
+#else
         outer->kernel_addr < TU_GUEST_RAM_BASE ||
         outer->kernel_addr >= TU_GUEST_RAM_END ||
+        bytes > TU_GUEST_RAM_END - outer->kernel_addr ||
+#endif
         !outer->grid_dim[0] ||
         outer->grid_dim[0] > GPGPU_IB_MAX_COMMANDS ||
-        bytes > TU_GUEST_RAM_END - outer->kernel_addr ||
         bytes > TU_DMA_PAGE -
                 (outer->kernel_addr & (TU_DMA_PAGE - 1U)) ||
         outer->kernel_args || outer->grid_dim[1] || outer->grid_dim[2] ||
@@ -576,7 +603,7 @@ static bool tu_indirect_load(TuDeviceState *card,
             return false;
         if (copy) {
             if (inner->opcode != GPGPU_CMD_DMA ||
-                !tu_dma_shape_valid(card, inner))
+                !tu_dma_shape_valid(card, inner, true))
                 return false;
         } else if (inner->opcode != GPGPU_CMD_DISPATCH ||
                    inner->flags != (GPGPU_CMD_FLAG_VM | context) ||
@@ -686,7 +713,7 @@ static bool tu_window_admit_one(TuDeviceState *card)
                command.opcode == GPGPU_CMD_D2D) {
         engine = TU_ENGINE_COPY;
         if (command.opcode == GPGPU_CMD_DMA) {
-            if (!tu_dma_shape_valid(card, &command)) {
+            if (!tu_dma_shape_valid(card, &command, true)) {
                 tu_fault(card, GPGPU_ERR_DMA_FAULT, command.seqno);
                 return false;
             }
@@ -879,7 +906,7 @@ static void tu_dispatch_complete(void *opaque)
 #if TU_STAGE >= 22
     if (card->cycle && card->cycle->closed &&
         !tu_cycle_flush(card->cycle))
-        error_report("U45 Cycle capture publication failed for device %u",
+        error_report("U47 Cycle capture publication failed for device %u",
                      card->cycle->device_id);
 #endif
     card->dispatch_inflight = false;
@@ -991,7 +1018,15 @@ static void tu_ring_tick(void *opaque)
                       (card->ring_head & (card->ring_size - 1U)) *
                       GPGPU_CMD_SIZE;
 
+#if TU_HAS_LOCKED_VRAM
+        if (!tu_memory_read(&card->memory, at, &command,
+                            sizeof(command))) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+            return;
+        }
+#else
         memcpy(&command, card->vram_ptr + at, sizeof(command));
+#endif
         card->ring_head++;
 #if TU_STAGE >= 4
         if (command.version != GPGPU_CMD_VERSION ||
@@ -1026,6 +1061,9 @@ static void tu_ring_tick(void *opaque)
             if (!tu_worker_submit(&card->workers, &command
 #if TU_STAGE >= 14
                                   , &snapshot
+#endif
+#if TU_HAS_UNIT_22
+                                  , card->reset_generation
 #endif
                                   )) {
                 tu_fault(card, GPGPU_ERR_KERNEL_FAULT, command.seqno);
@@ -1103,7 +1141,7 @@ static void tu_reset(TuDeviceState *card)
     card->irq_enable = 0;
     card->error_status = 0;
     card->ring_faulted = false;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     card->wait_dma_guest = 0;
     card->wait_dma_offset = 0;
     card->wait_dma_bytes = 0;
@@ -1341,7 +1379,7 @@ static uint64_t tu_control_read(void *opaque, hwaddr address, unsigned size)
         }
     }
 #endif
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     case TU_REG_VM_WAIT_STATE:
     case TU_REG_VM_WAIT_TOKEN:
     case TU_REG_VM_WAIT_SEQ_LO:
@@ -1409,7 +1447,7 @@ static void tu_control_write(void *opaque, hwaddr address,
             tu_reset(card);
         }
         break;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     case TU_REG_VM_WAIT_INVALIDATE:
         (void)tu_worker_wait_invalidate(&card->workers, word);
         break;
@@ -1567,6 +1605,52 @@ static uint64_t tu_unbacked_read(void *opaque, hwaddr address, unsigned size)
     return 0;
 }
 
+#if TU_HAS_LOCKED_VRAM
+/* BAR2 remains byte-for-byte VRAM, but CPU PTE publication must share the
+ * exact stripe lock used by worker walks and DMA.  No lock spans PCI DMA. */
+static uint64_t tu_vram_read(void *opaque, hwaddr address, unsigned size)
+{
+    TuDeviceState *card = opaque;
+    uint8_t bytes[8] = {0};
+    uint64_t value = 0;
+
+    if ((size != 1U && size != 2U && size != 4U && size != 8U) ||
+        address > TU_BAR2_SIZE || size > TU_BAR2_SIZE - address ||
+        !tu_memory_read(&card->memory, address, bytes, size)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "tu-device: invalid BAR2 read\n");
+        return 0;
+    }
+    for (unsigned i = 0; i < size; ++i)
+        value |= (uint64_t)bytes[i] << (8U * i);
+    return value;
+}
+
+static void tu_vram_write(void *opaque, hwaddr address,
+                          uint64_t value, unsigned size)
+{
+    TuDeviceState *card = opaque;
+    uint8_t bytes[8];
+
+    if ((size != 1U && size != 2U && size != 4U && size != 8U) ||
+        address > TU_BAR2_SIZE || size > TU_BAR2_SIZE - address) {
+        qemu_log_mask(LOG_GUEST_ERROR, "tu-device: invalid BAR2 write\n");
+        return;
+    }
+    for (unsigned i = 0; i < size; ++i)
+        bytes[i] = (uint8_t)(value >> (8U * i));
+    if (!tu_memory_write(&card->memory, address, bytes, size))
+        qemu_log_mask(LOG_GUEST_ERROR, "tu-device: rejected BAR2 write\n");
+}
+
+static const MemoryRegionOps tu_vram_ops = {
+    .read = tu_vram_read,
+    .write = tu_vram_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
+#endif
+
 #if TU_STAGE >= 3
 static const MemoryRegionOps tu_doorbell_ops = {
     .read = tu_unbacked_read,
@@ -1595,14 +1679,25 @@ static void tu_device_realize(PCIDevice *pdev, Error **errp)
 
 #if TU_STAGE >= 2
     /* QEMU allocates sparse/lazy RAM; do not memset the 4 GiB BAR. */
+#if TU_HAS_LOCKED_VRAM
+    if (!memory_region_init_ram(&card->vram_backing, OBJECT(card),
+                                "tu-vram-backing", TU_BAR2_SIZE, errp)) {
+        return;
+    }
+    memory_region_init_io(&card->vram, OBJECT(card), &tu_vram_ops,
+                          card, "tu-vram", TU_BAR2_SIZE);
+#else
     if (!memory_region_init_ram(&card->vram, OBJECT(card), "tu-vram",
                                 TU_BAR2_SIZE, errp)) {
         return;
     }
+#endif
 #if TU_STAGE >= 3
-    card->vram_ptr = memory_region_get_ram_ptr(&card->vram);
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
+    card->vram_ptr = memory_region_get_ram_ptr(&card->vram_backing);
     tu_memory_init(&card->memory, card->vram_ptr, TU_BAR2_SIZE);
+#else
+    card->vram_ptr = memory_region_get_ram_ptr(&card->vram);
 #endif
     card->ring_bh = qemu_bh_new(tu_ring_tick, card);
 #if TU_STAGE >= 9
@@ -1614,7 +1709,7 @@ static void tu_device_realize(PCIDevice *pdev, Error **errp)
 #endif
     tu_worker_init(&card->workers, card->vram_ptr, TU_BAR2_SIZE,
                    card->complete_bh
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
                    , &card->memory
 #endif
 #if TU_STAGE >= 22
@@ -1654,11 +1749,11 @@ static void tu_device_exit(PCIDevice *pdev)
 #if TU_STAGE >= 22
     if (card->cycle && card->cycle->closed &&
         !tu_cycle_flush(card->cycle))
-        error_report("U45 Cycle capture exit publication failed for device %u",
+        error_report("U47 Cycle capture exit publication failed for device %u",
                      card->cycle->device_id);
     tu_cycle_destroy(card->cycle);
 #endif
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     tu_memory_destroy(&card->memory);
 #endif
     qemu_bh_cancel(card->complete_bh);

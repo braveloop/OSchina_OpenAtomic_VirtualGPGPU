@@ -6,7 +6,7 @@
 #define TU_STREAM_CAPACITY 8U
 #define TU_STREAM_FIFO_CAPACITY 4U
 
-#if TU_UNIT >= 22
+#if TU_UNIT >= 31
 typedef struct TuEventSnapshot TuEventSnapshot;
 typedef struct TuStream TuStream;
 typedef struct TuStreamPrefix {
@@ -50,24 +50,26 @@ bool tu_stream_owner_quiet(TuTask *owner);
 int tu_stream_drop_owner(TuTask *owner);
 int tu_stream_scope_preflight(TuContext *context);
 int tu_stream_scope_drop(TuContext *context);
-#if TU_UNIT >= 23
+#if TU_UNIT >= 18
 int tu_stream_cancel_queued(TuTask *owner, u64 handle);
+#endif
+#if TU_UNIT >= 32
 u64 tu_stream_exit_cancel_job_count(void);
 u64 tu_stream_exit_cancel_wait_count(void);
-#if TU_UNIT >= 58
+#if TU_UNIT >= 60
 u64 tu_stream_exit_cancel_graph_count(void);
 #endif
 #endif
-#if TU_UNIT >= 24
+#if TU_UNIT >= 33
 int tu_stream_copy_async(TuTask *owner, const TuCopyAsync *request);
-#if TU_UNIT >= 25
+#if TU_UNIT >= 34
 int tu_stream_copy_2d_async(TuTask *owner, const TuCopy2DAsync *request);
 #endif
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 int tu_stream_copy_d2d_async(TuTask *owner, const TuCopyD2DAsync *request);
 #endif
 #endif
-#if TU_UNIT >= 30
+#if TU_UNIT >= 18
 int tu_stream_pool_free_async(TuTask *owner,
                                const TuPoolFreeAsync *request);
 u64 tu_stream_exit_cancel_free_count(void);

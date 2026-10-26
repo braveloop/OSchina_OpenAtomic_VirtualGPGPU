@@ -19,7 +19,7 @@ void tu_event_snapshot_put(TuEventSnapshot *snapshot);
 int tu_event_drop_owner(TuTask *owner);
 int tu_event_scope_preflight(TuContext *context);
 int tu_event_scope_drop(TuContext *context);
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_event_capture_check(TuTask *owner, u64 handle,
                            TuContext *expected);
 #endif

@@ -7,10 +7,10 @@
 #define TU_TASK_CAPACITY       2U
 #define TU_TASK_PAGE_LIMIT     128U
 #define TU_USER_STACK_TOP      0x200000ULL
-#if TU_UNIT >= 22
+#if TU_UNIT >= 31
 typedef struct TuEventSnapshot TuEventSnapshot;
 #endif
-#if TU_UNIT >= 18
+#if TU_UNIT >= 27
 #define TU_CURRENT_STACK_LIMIT 8U
 #endif
 
@@ -33,7 +33,7 @@ typedef enum TuTaskState {
     TU_TASK_UNUSED,
     TU_TASK_READY,
     TU_TASK_RUNNING,
-#if TU_UNIT >= 21
+#if TU_UNIT >= 30
     TU_TASK_WAIT_GPU,
 #endif
     TU_TASK_EXITED,
@@ -51,7 +51,7 @@ typedef struct TuTask {
     TuTrapContext *trap;
     DmaBuffer pages[TU_TASK_PAGE_LIMIT];
     u8 page_kind[TU_TASK_PAGE_LIMIT];
-#if TU_UNIT >= 24
+#if TU_UNIT >= 33
     u32 pin_refs[TU_TASK_PAGE_LIMIT];
 #endif
     u32 page_count;
@@ -62,19 +62,19 @@ typedef struct TuTask {
     u64 kernel_stack_top;
     u64 user_stack_top;
     u64 entry;
-#if TU_UNIT >= 18
+#if TU_UNIT >= 27
     u64 current_contexts[TU_CURRENT_STACK_LIMIT];
     u32 current_depth;
 #endif
-#if TU_UNIT >= 19
+#if TU_UNIT >= 28
     u32 selected_device;
 #endif
-#if TU_UNIT >= 21
+#if TU_UNIT >= 30
     u64 wait_handle;
     u64 wait_tail;
     u32 wait_kind;
     int wait_result;
-#if TU_UNIT >= 22
+#if TU_UNIT >= 31
     TuEventSnapshot *wait_snapshot;
 #endif
 #endif
@@ -94,15 +94,15 @@ _Static_assert(sizeof(TuTaskContext) == 112 &&
                "switch context ABI");
 
 int tu_run_user_unit(u32 unit);
-#if TU_UNIT >= 21
+#if TU_UNIT >= 30
 int tu_task_wait_gpu_stream(TuTask *task, u64 handle, u64 tail);
-#if TU_UNIT >= 22
+#if TU_UNIT >= 31
 int tu_task_wait_gpu_event(TuTask *task, TuEventSnapshot *snapshot);
 #endif
 u64 tu_task_gpu_wait_count(void);
 u64 tu_task_gpu_idle_wfi_count(void);
 #endif
-#if TU_UNIT >= 18
+#if TU_UNIT >= 27
 int tu_task_current_can_push(const TuTask *task);
 int tu_task_current_push(TuTask *task, u64 handle);
 int tu_task_current_get(TuTask *task, u64 *handle);
@@ -112,7 +112,7 @@ int tu_task_current_set(TuTask *task, u64 handle);
 int tu_task_allocate_page(TuTask *task, TuTaskPageKind kind, u64 *physical);
 int tu_task_map_page(TuTask *task, u64 virtual_address, u64 physical,
                      u8 permissions);
-#if TU_UNIT >= 31
+#if TU_UNIT >= 19
 int tu_task_allocate_block(TuTask *task, u32 order, TuTaskPageKind kind,
                            DmaBuffer **buffer);
 #endif

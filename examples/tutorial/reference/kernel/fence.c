@@ -11,7 +11,7 @@ struct TuFence {
     TuContext *context;
     TuRing *ring;
     u64 seqno;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuEngineTicket engine_ticket;
     bool engine_armed;
 #endif
@@ -142,7 +142,7 @@ void tu_fence_arm_ring(TuFence *token, TuRing *ring, u64 seqno)
     token->kind = TU_FENCE_RING;
 }
 
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
 void tu_fence_arm_engine(TuFence *token, TuRing *ring,
                           const TuEngineTicket *ticket)
 {
@@ -156,7 +156,7 @@ void tu_fence_arm_engine(TuFence *token, TuRing *ring,
 
 static int tu_fence_poll_ring(TuFence *fence)
 {
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (fence->engine_armed)
         return tu_ring_poll_engine(fence->ring, &fence->engine_ticket);
 #endif
@@ -288,7 +288,7 @@ int tu_fence_drop_owner(TuTask *owner)
             int status = tu_fence_poll_ring(fence);
 
             if (status == TU_UAPI_NOT_READY) {
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
                 if (fence->engine_armed) {
                     for (u32 spin = 0; spin < 20000000U &&
                          status == TU_UAPI_NOT_READY; ++spin)
@@ -299,7 +299,7 @@ int tu_fence_drop_owner(TuTask *owner)
 #endif
                 if (tu_ring_wait(fence->ring, fence->seqno) == 0)
                     status = TU_UAPI_OK;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
                 else if (tu_ring_recover(fence->ring) == 0)
 #else
                 else if (tu_ring_init(fence->ring, fence->ring->card,
@@ -319,7 +319,7 @@ int tu_fence_drop_owner(TuTask *owner)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 int tu_fence_scope_preflight(TuContext *context)
 {
     if (!context)

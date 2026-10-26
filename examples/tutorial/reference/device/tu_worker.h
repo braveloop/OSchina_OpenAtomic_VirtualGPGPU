@@ -21,7 +21,7 @@ typedef struct TuWorkerThread {
     uint32_t index;
 } TuWorkerThread;
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
 typedef struct TuWorkerWaitFault {
     uint64_t seqno;
     uint32_t reset_generation;
@@ -39,7 +39,7 @@ struct TuWorkerPool {
     QEMUBH *done_bh;
     uint8_t *vram;
     uint64_t vram_size;
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     TuMemory *memory;
 #endif
     GPGPUCommand command;
@@ -73,7 +73,7 @@ struct TuWorkerPool {
     bool reset_eligible;
     bool reset_cancel_observed;
     bool stopping;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     TuWorkerWaitFault wait_fault;
     uint32_t wait_token_serial;
     uint32_t reset_generation;
@@ -84,7 +84,7 @@ struct TuWorkerPool {
 
 void tu_worker_init(TuWorkerPool *pool, uint8_t *vram, uint64_t vram_size,
                     QEMUBH *done_bh
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
                     , TuMemory *memory
 #endif
 #if TU_STAGE >= 22
@@ -96,8 +96,11 @@ bool tu_worker_submit(TuWorkerPool *pool, const GPGPUCommand *command
 #if TU_STAGE >= 14
                       , const TuVmSnapshot *snapshot
 #endif
+#if TU_STAGE >= 17 || TU_HAS_UNIT_22
+                      , uint32_t reset_generation
+#endif
 #if TU_STAGE >= 17
-                      , uint32_t reset_generation, uint64_t engine_seq
+                      , uint64_t engine_seq
 #endif
                       );
 bool tu_worker_take_result(TuWorkerPool *pool, bool *faulted,
@@ -112,11 +115,11 @@ void tu_worker_fault_stop(TuWorkerPool *pool);
 void tu_worker_trace_read(TuWorkerPool *pool, TuEngineTrace *out);
 void tu_worker_trace_invalidate(TuWorkerPool *pool,
                                 uint32_t reset_generation);
-#if TU_STAGE >= 19
+#endif
+#if TU_HAS_UNIT_22
 void tu_worker_wait_read(TuWorkerPool *pool, TuWorkerWaitFault *out);
 bool tu_worker_wait_resume(TuWorkerPool *pool, uint32_t token, bool abort);
 bool tu_worker_wait_invalidate(TuWorkerPool *pool, uint32_t token);
-#endif
 #endif
 #if TU_STAGE >= 14
 bool tu_worker_quiet(TuWorkerPool *pool);

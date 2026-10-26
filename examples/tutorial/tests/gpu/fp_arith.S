@@ -1,4 +1,4 @@
-/* U08: three FP32 arithmetic results per lane, with exact raw-bit outputs. */
+/* U10: three FP32 arithmetic results per lane, with exact raw-bit outputs. */
     .option norvc
     .option norelax
     .section .text

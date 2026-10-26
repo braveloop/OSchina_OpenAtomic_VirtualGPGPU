@@ -1,7 +1,7 @@
 #include "copy.h"
 #include "gpu_vm.h"
 #include "pin.h"
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 #include "pool.h"
 #endif
 
@@ -16,7 +16,7 @@ typedef struct TuCopyJob {
     TuContext *context;
     TuHostPin *pin;
     TuBoCopyLease lease;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     TuVmCopyEndpoint source;
     TuVmCopyEndpoint destination;
     u64 copied;
@@ -60,7 +60,7 @@ static void tu_copy_job_release(TuCopyJob *job)
     if (job->segment.submitted && !job->segment.quiet)
         panic("tutorial Copy DMA still owns pinned pages");
     tu_gpu_vm_hold_end(job->context);
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (job->device_copy) {
         tu_gpu_vm_copy_endpoint_release(&job->destination);
         tu_gpu_vm_copy_endpoint_release(&job->source);
@@ -68,7 +68,7 @@ static void tu_copy_job_release(TuCopyJob *job)
 #endif
     tu_bo_copy_release(&job->lease);
     tu_pin_put(job->pin);
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     }
 #endif
     tu_context_put(job->context);
@@ -109,7 +109,7 @@ static int tu_copy_job_prepare_shape(TuTask *owner,
     status = tu_context_acquire(owner, request->context, &context);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (tu_pool_context_closing(context)) {
         status = TU_UAPI_BUSY;
         goto put_context;
@@ -191,7 +191,7 @@ int tu_copy_job_prepare(TuTask *owner, const TuCopyAsync *request,
     return tu_copy_job_prepare_shape(owner, &shape, handle, device);
 }
 
-#if TU_UNIT >= 25
+#if TU_HAS_UNIT_34
 int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
                            u64 *handle, u32 *device)
 {
@@ -199,7 +199,7 @@ int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
 }
 #endif
 
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
                             u64 *handle, u32 *device)
 {
@@ -222,7 +222,7 @@ int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
     status = tu_context_acquire(owner, request->context, &context);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (tu_pool_context_closing(context)) {
         status = TU_UAPI_BUSY;
         goto put_context;
@@ -302,7 +302,7 @@ static int tu_copy_job_submit_next(TuCopyJob *job)
     tu_context_put(current);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (job->device_copy) {
         u64 source = job->source.address + job->copied;
         u64 destination = job->destination.address + job->copied;
@@ -354,7 +354,7 @@ int tu_copy_job_start(u64 handle)
     status = tu_copy_job_submit_next(job);
     if (status == TU_UAPI_OK)
         job->state = TU_COPY_RUNNING;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     else if (status == TU_UAPI_BUSY)
         return TU_UAPI_BUSY; /* Accepted Job keeps all refs and FIFO order. */
 #endif
@@ -376,7 +376,7 @@ int tu_copy_job_poll(u64 handle)
         return job->result;
     if (job->state != TU_COPY_RUNNING)
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (!job->segment.submitted) {
         status = tu_copy_job_submit_next(job);
         if (status == TU_UAPI_OK || status == TU_UAPI_BUSY)
@@ -401,7 +401,7 @@ int tu_copy_job_poll(u64 handle)
         return TU_UAPI_NOT_READY; /* Unknown quiet retains every owner. */
     job->segment.quiet = true; /* Poll terminal implies device quiet. */
     job->segment.submitted = false; /* Whole Job still owns the BO lease. */
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (job->device_copy) {
         if (status == TU_UAPI_OK) {
             job->copied += job->segment_bytes;
@@ -409,7 +409,7 @@ int tu_copy_job_poll(u64 handle)
                 status = tu_copy_job_submit_next(job);
                 if (status == TU_UAPI_OK)
                     return TU_UAPI_NOT_READY;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
                 if (status == TU_UAPI_BUSY)
                     return TU_UAPI_NOT_READY;
 #endif
@@ -432,7 +432,7 @@ int tu_copy_job_poll(u64 handle)
             status = tu_copy_job_submit_next(job);
             if (status == TU_UAPI_OK)
                 return TU_UAPI_NOT_READY;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
             if (status == TU_UAPI_BUSY)
                 return TU_UAPI_NOT_READY;
 #endif

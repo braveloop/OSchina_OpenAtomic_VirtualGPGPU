@@ -19,7 +19,7 @@ static int tu_user_page(PageTable *table, u64 address, u8 flags,
     return 0;
 }
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 int tu_user_resolve_page(PageTable *table, u64 address, u8 flags,
                          u64 *physical_page)
 {

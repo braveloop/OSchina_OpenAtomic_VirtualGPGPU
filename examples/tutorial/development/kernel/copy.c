@@ -7,7 +7,7 @@ int tu_copy_job_prepare(TuTask *owner, const TuCopyAsync *request,
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 25
+#if TU_UNIT >= 34
 int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
                            u64 *job, u32 *device)
 {
@@ -16,12 +16,12 @@ int tu_copy_job_prepare_2d(TuTask *owner, const TuCopy2DAsync *request,
 }
 #endif
 
-#if TU_UNIT >= 26
+#if TU_UNIT >= 35
 int tu_copy_job_prepare_d2d(TuTask *owner, const TuCopyD2DAsync *request,
                             u64 *job, u32 *device)
 {
     (void)owner; (void)request; (void)job; (void)device;
-    return TU_UAPI_NOT_SUPPORTED; /* U26: two endpoints, one held Job. */
+    return TU_UAPI_NOT_SUPPORTED; /* U35: two endpoints, one held Job. */
 }
 #endif
 

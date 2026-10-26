@@ -44,7 +44,8 @@ int gpu_vm_system_init(GpuDevice *device);
 int gpu_vm_context_program(GpuDevice *device, u32 context_id, u64 root, u32 generation,
                            bool enable);
 int gpu_vm_range_invalidate(GpuDevice *device, u32 context_id, u64 va_start, u32 page_count);
-void gpu_umd_vm_restore(GpuDevice *device);
+int gpu_umd_vm_restore(GpuDevice *device);
+void gpu_finish_deferred_recovery(GpuDevice *device);
 void gpu_umd_progress(void);
 int gpu_umd_managed_fault_service(GpuDevice *device, u32 context_id, u32 va, u32 access,
                                   u32 reset_generation, u64 dispatch_id);
@@ -107,6 +108,9 @@ void gpu_handle_timer_tick(void);
 void gpu_irq_selftest(GpuDevice *device);
 void gpu_multidevice_reset_selftest(void);
 void gpu_shared_irq_selftest(void);
+#if RVOS_IOMMU_FIXTURE
+void gpu_iommu_dma_fixture(void);
+#endif
 void gpu_inject_hang_next(GpuDevice *device);
 void test_gpu_ras(void);
 void gpu_dump_stats(GpuDevice *device);

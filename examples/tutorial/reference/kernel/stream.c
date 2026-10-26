@@ -1,41 +1,47 @@
 #include "stream.h"
+#if TU_HAS_UNIT_30
 #include "module.h"
+#endif
 #include "task.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 #include "copy.h"
 #endif
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 #include "pool.h"
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 #include "graph.h"
 #endif
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 #include "event.h"
-#define TU_STREAM_ENTRY_JOB 0U
 #define TU_STREAM_ENTRY_WAIT 1U
-#if TU_UNIT >= 24
+#endif
+#if TU_HAS_UNIT_30
+#define TU_STREAM_ENTRY_JOB 0U
+#endif
+#if TU_HAS_UNIT_33
 #define TU_STREAM_ENTRY_COPY 2U
 #endif
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 #define TU_STREAM_ENTRY_FREE 3U
 #endif
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
 #define TU_STREAM_ENTRY_GRAPH 4U
-#endif
 #endif
 
 typedef struct TuStreamEntry {
     u64 job;
     u64 tail;
     u64 order;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     TuEventSnapshot *snapshot;
-    u32 kind;
-#if TU_UNIT >= 30
-    TuPoolFreeToken free;
 #endif
+#if TU_HAS_UNIT_31 || TU_HAS_UNIT_18
+    u32 kind;
+#endif
+#if TU_HAS_UNIT_18
+    TuPoolFreeToken free;
 #endif
 } TuStreamEntry;
 
@@ -56,11 +62,11 @@ typedef struct TuStream {
     u32 internal_refs;
     int first_error;
     bool active;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31 || TU_HAS_UNIT_18
     u64 canceled_tail;
     u64 canceled_first;
 #endif
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
     bool closing;
 #endif
     TuStreamEntry fifo[TU_STREAM_FIFO_CAPACITY];
@@ -72,7 +78,7 @@ typedef struct TuStreamCard {
     u64 active_job;
     u64 sync_job;
     u64 next_order;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuStream *copy_stream;
     u64 copy_job;
 #endif
@@ -80,13 +86,14 @@ typedef struct TuStreamCard {
 
 static TuStream tu_streams[TU_STREAM_CAPACITY];
 static TuStreamCard tu_stream_cards[TU_CARD_COUNT];
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32
 static u64 tu_exit_cancel_jobs;
 static u64 tu_exit_cancel_waits;
-#if TU_UNIT >= 58
+#if TU_HAS_UNIT_60
 static u64 tu_exit_cancel_graphs;
 #endif
-#if TU_UNIT >= 30
+#endif
+#if TU_HAS_UNIT_18
 static u64 tu_exit_cancel_frees;
 static u64 tu_retired_frees;
 
@@ -101,6 +108,7 @@ u64 tu_stream_free_retire_count(void)
 }
 #endif
 
+#if TU_HAS_UNIT_32
 u64 tu_stream_exit_cancel_job_count(void)
 {
     return tu_exit_cancel_jobs;
@@ -110,7 +118,7 @@ u64 tu_stream_exit_cancel_wait_count(void)
 {
     return tu_exit_cancel_waits;
 }
-#if TU_UNIT >= 58
+#if TU_HAS_UNIT_60
 u64 tu_stream_exit_cancel_graph_count(void)
 {
     return tu_exit_cancel_graphs;
@@ -125,7 +133,7 @@ bool tu_stream_device_busy(u32 device)
     if (tu_stream_cards[device].active_job ||
         tu_stream_cards[device].sync_job)
         return true;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (tu_stream_cards[device].copy_job)
         return true;
 #endif
@@ -173,7 +181,7 @@ static int tu_stream_identity(TuStream *stream)
     return status;
 }
 
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_stream_capture_check(TuTask *owner, u64 handle,
                             TuContext *expected)
 {
@@ -197,7 +205,7 @@ static int tu_stream_prefix(TuStream *stream, u64 tail)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
 static void tu_stream_note_error(TuStream *stream, u64 tail, int result)
 {
     if (result != TU_UAPI_OK &&
@@ -208,7 +216,7 @@ static void tu_stream_note_error(TuStream *stream, u64 tail, int result)
 }
 #endif
 
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 int tu_stream_prefix_capture(TuTask *owner, u64 handle,
                              TuContext *expected, TuStreamPrefix *prefix)
 {
@@ -417,17 +425,35 @@ int tu_stream_sync(TuTask *owner, u64 handle)
     if (stream->internal_refs == ~0U)
         return TU_UAPI_NO_MEMORY;
     ++stream->internal_refs;
-    status = tu_task_wait_gpu_stream(owner, handle, tail);
+#if TU_HAS_UNIT_30
+    status = tu_stream_prefix(stream, tail);
+    if (status == TU_UAPI_NOT_READY)
+        status = tu_task_wait_gpu_stream(owner, handle, tail);
+#else
+    status = TU_UAPI_NOT_READY;
+    for (u32 spin = 0; spin < 20000000U; ++spin) {
+        if (tu_stream_progress() != TU_UAPI_OK) {
+            status = TU_UAPI_EXECUTION;
+            break;
+        }
+        status = tu_stream_prefix(stream, tail);
+        if (status != TU_UAPI_NOT_READY)
+            break;
+    }
+    if (status == TU_UAPI_NOT_READY)
+        status = TU_UAPI_TIMEOUT;
+#endif
     --stream->internal_refs;
     return status;
 }
 
+#if TU_HAS_UNIT_30
 int tu_stream_launch_async(TuTask *owner, u64 context_handle, u64 handle,
                             u64 function, const void *params,
                             u32 param_bytes, u32 grid, u32 block,
                             u32 shared_bytes)
 {
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_capturing(owner))
         return tu_graph_capture_kernel(owner, context_handle, handle,
                                         function, params, param_bytes,
@@ -445,7 +471,7 @@ int tu_stream_launch_async(TuTask *owner, u64 context_handle, u64 handle,
     status = tu_stream_identity(stream);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
     if (stream->closing)
         return TU_UAPI_BUSY;
 #endif
@@ -472,8 +498,9 @@ int tu_stream_launch_async(TuTask *owner, u64 context_handle, u64 handle,
     ++stream->count;
     return TU_UAPI_OK;
 }
+#endif
 
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
 int tu_stream_graph_launch_async(TuTask *owner, u64 exec, u64 handle)
 {
     TuStream *stream = tu_stream_owned(owner, handle);
@@ -514,11 +541,11 @@ int tu_stream_graph_launch_async(TuTask *owner, u64 exec, u64 handle)
 }
 #endif
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 static int tu_stream_copy_accept(TuTask *owner, u64 context, u64 handle,
                                   const TuCopyAsync *linear,
                                   const TuCopy2DAsync *rectangle
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
                                   , const TuCopyD2DAsync *device_copy
 #endif
                                   )
@@ -530,7 +557,7 @@ static int tu_stream_copy_accept(TuTask *owner, u64 context, u64 handle,
     u32 index;
     int status;
 
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if ((!!linear + !!rectangle + !!device_copy) != 1)
 #else
     if ((!linear && !rectangle) || (linear && rectangle))
@@ -549,13 +576,13 @@ static int tu_stream_copy_accept(TuTask *owner, u64 context, u64 handle,
         return TU_UAPI_BUSY;
     if (stream->accepted_tail == ~0ULL || card->next_order == ~0ULL)
         return TU_UAPI_NO_MEMORY;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     status = device_copy ? tu_copy_job_prepare_d2d(owner, device_copy,
                                                     &job, &device) :
              rectangle ? tu_copy_job_prepare_2d(owner, rectangle,
                                                  &job, &device) :
                          tu_copy_job_prepare(owner, linear, &job, &device);
-#elif TU_UNIT >= 25
+#elif TU_HAS_UNIT_34
     status = rectangle ? tu_copy_job_prepare_2d(owner, rectangle,
                                                 &job, &device) :
                          tu_copy_job_prepare(owner, linear, &job, &device);
@@ -580,32 +607,32 @@ int tu_stream_copy_async(TuTask *owner, const TuCopyAsync *request)
 {
     if (!request)
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_capturing(owner))
         return tu_graph_capture_copy(owner, request);
 #endif
     return tu_stream_copy_accept(owner, request->context, request->stream,
                                   request, NULL
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
                                   , NULL
 #endif
                                   );
 }
 
-#if TU_UNIT >= 25
+#if TU_HAS_UNIT_34
 int tu_stream_copy_2d_async(TuTask *owner, const TuCopy2DAsync *request)
 {
     if (!request)
         return TU_UAPI_INVALID;
     return tu_stream_copy_accept(owner, request->context, request->stream,
                                   NULL, request
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
                                   , NULL
 #endif
                                   );
 }
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 int tu_stream_copy_d2d_async(TuTask *owner, const TuCopyD2DAsync *request)
 {
     if (!request)
@@ -616,7 +643,7 @@ int tu_stream_copy_d2d_async(TuTask *owner, const TuCopyD2DAsync *request)
 #endif
 #endif
 
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 int tu_stream_pool_free_async(TuTask *owner,
                                const TuPoolFreeAsync *request)
 {
@@ -659,11 +686,11 @@ int tu_stream_pool_free_async(TuTask *owner,
 }
 #endif
 
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 int tu_stream_wait_event(TuTask *owner, u64 handle,
                           TuContext *expected, TuEventSnapshot *snapshot)
 {
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_capturing(owner))
         return tu_graph_invalidate(owner, TU_UAPI_NOT_SUPPORTED);
 #endif
@@ -677,7 +704,7 @@ int tu_stream_wait_event(TuTask *owner, u64 handle,
     status = tu_stream_identity(stream);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
     if (stream->closing)
         return TU_UAPI_BUSY;
 #endif
@@ -696,33 +723,49 @@ int tu_stream_wait_event(TuTask *owner, u64 handle,
     return TU_UAPI_OK;
 }
 
+#endif
+
+#if TU_HAS_UNIT_31 || TU_HAS_UNIT_18
 static void tu_stream_cancel_entry(TuStreamEntry *entry)
 {
+#if TU_HAS_UNIT_31
     if (entry->kind == TU_STREAM_ENTRY_WAIT) {
         if (entry->snapshot)
             tu_event_snapshot_put(entry->snapshot);
+        return;
     }
-#if TU_UNIT >= 30
-    else if (entry->kind == TU_STREAM_ENTRY_FREE)
-        tu_pool_free_async_cancel(&entry->free);
 #endif
-#if TU_UNIT >= 24
-    else if (entry->kind == TU_STREAM_ENTRY_COPY) {
+#if TU_HAS_UNIT_18
+    if (entry->kind == TU_STREAM_ENTRY_FREE) {
+        tu_pool_free_async_cancel(&entry->free);
+        return;
+    }
+#endif
+#if TU_HAS_UNIT_33
+    if (entry->kind == TU_STREAM_ENTRY_COPY) {
         if (tu_copy_job_cancel(entry->job) != TU_UAPI_OK)
             panic("tutorial queued Copy cancel failed");
+        return;
     }
 #endif
-#if TU_UNIT >= 38
-    else if (entry->kind == TU_STREAM_ENTRY_GRAPH) {
+#if TU_HAS_UNIT_40
+    if (entry->kind == TU_STREAM_ENTRY_GRAPH) {
         if (tu_graph_job_cancel(entry->job) != TU_UAPI_OK)
             panic("tutorial queued Graph cancel failed");
+        return;
     }
 #endif
-    else if (tu_module_job_cancel(entry->job) != TU_UAPI_OK)
-        panic("tutorial queued Job cancel failed");
+#if TU_HAS_UNIT_30
+    if (entry->kind == TU_STREAM_ENTRY_JOB) {
+        if (tu_module_job_cancel(entry->job) != TU_UAPI_OK)
+            panic("tutorial queued Job cancel failed");
+        return;
+    }
+#endif
+    panic("tutorial unknown Stream FIFO kind");
 }
 
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
 static void tu_stream_cancel_suffix(TuStream *stream, u32 keep,
                                     int result, bool owner_exit)
 {
@@ -738,28 +781,32 @@ static void tu_stream_cancel_suffix(TuStream *stream, u32 keep,
         TuStreamEntry *entry = &stream->fifo[(stream->head + j) %
                                              TU_STREAM_FIFO_CAPACITY];
 
+#if TU_HAS_UNIT_32
         bool released_wait = entry->kind == TU_STREAM_ENTRY_WAIT &&
                              entry->snapshot != NULL;
         bool released_job = entry->kind == TU_STREAM_ENTRY_JOB;
-#if TU_UNIT >= 58
+#endif
+#if TU_HAS_UNIT_60
         bool released_graph = entry->kind == TU_STREAM_ENTRY_GRAPH;
 #endif
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
         bool released_free = entry->kind == TU_STREAM_ENTRY_FREE &&
                              entry->free.active;
 #endif
 
         tu_stream_cancel_entry(entry);
         if (owner_exit) {
+#if TU_HAS_UNIT_32
             if (released_wait)
                 ++tu_exit_cancel_waits;
             if (released_job)
                 ++tu_exit_cancel_jobs;
-#if TU_UNIT >= 58
+#endif
+#if TU_HAS_UNIT_60
             if (released_graph)
                 ++tu_exit_cancel_graphs;
 #endif
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
             if (released_free)
                 ++tu_exit_cancel_frees;
 #endif
@@ -788,7 +835,7 @@ int tu_stream_cancel_queued(TuTask *owner, u64 handle)
         return status;
     stream->closing = true;
     keep = tu_stream_cards[stream->device].active_stream == stream ? 1U : 0U;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (tu_stream_cards[stream->device].copy_stream == stream)
         keep = 1U;
 #endif
@@ -806,7 +853,7 @@ static bool tu_stream_retire_controls(u32 device)
 
         if (!stream->active || stream->device != device ||
             tu_stream_cards[device].active_stream == stream
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
             || tu_stream_cards[device].copy_stream == stream
 #endif
             )
@@ -815,30 +862,38 @@ static bool tu_stream_retire_controls(u32 device)
             TuStreamEntry *entry = &stream->fifo[stream->head];
             int status;
 
+#if TU_HAS_UNIT_31
             if (entry->kind != TU_STREAM_ENTRY_WAIT
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
                 && entry->kind != TU_STREAM_ENTRY_FREE
 #endif
                 )
                 break;
-#if TU_UNIT >= 30
+#else
+            if (entry->kind != TU_STREAM_ENTRY_FREE)
+                break;
+#endif
+#if TU_HAS_UNIT_18
             if (entry->kind == TU_STREAM_ENTRY_FREE)
                 status = tu_pool_free_async_poll(&entry->free);
-            else {
+            else
 #endif
-            status = tu_stream_identity(stream);
+#if TU_HAS_UNIT_31
+            {
+                status = tu_stream_identity(stream);
             if (status == TU_UAPI_NOT_READY)
                 status = TU_UAPI_STALE;
             if (status == TU_UAPI_OK)
                 status = entry->snapshot ?
                          tu_event_wait_result(entry->snapshot) :
                          TU_UAPI_OK;
-#if TU_UNIT >= 30
             }
+#else
+                status = TU_UAPI_EXECUTION; /* Only FREE exists before Event. */
 #endif
             if (status == TU_UAPI_NOT_READY)
                 break;
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
             tu_stream_note_error(stream, entry->tail, status);
 #else
             if (status != TU_UAPI_OK && !stream->first_error_seq) {
@@ -851,14 +906,14 @@ static bool tu_stream_retire_controls(u32 device)
             stream->head = (stream->head + 1U) %
                            TU_STREAM_FIFO_CAPACITY;
             --stream->count;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
             if (entry->kind == TU_STREAM_ENTRY_FREE &&
                 status == TU_UAPI_OK)
                 ++tu_retired_frees;
 #endif
             changed = true;
             if (status != TU_UAPI_OK) {
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
                 tu_stream_cancel_suffix(stream, 0U, status, false);
 #else
                 while (stream->count) {
@@ -878,7 +933,8 @@ static bool tu_stream_retire_controls(u32 device)
 }
 #endif
 
-#if TU_UNIT < 27
+#if TU_HAS_UNIT_30
+#if !TU_HAS_UNIT_36
 static TuStream *tu_stream_next(u32 device)
 {
     TuStream *next = NULL;
@@ -889,12 +945,15 @@ static TuStream *tu_stream_next(u32 device)
 
         if (!stream->active || stream->device != device || !stream->count)
             continue;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
         if (stream->fifo[stream->head].kind == TU_STREAM_ENTRY_WAIT
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
             || stream->fifo[stream->head].kind == TU_STREAM_ENTRY_FREE
 #endif
             )
+            continue;
+#elif TU_HAS_UNIT_18
+        if (stream->fifo[stream->head].kind == TU_STREAM_ENTRY_FREE)
             continue;
 #endif
         if (stream->fifo[stream->head].order < order) {
@@ -921,7 +980,7 @@ static TuStream *tu_stream_next_engine(u32 device, bool copy)
         entry = &stream->fifo[stream->head];
         if (copy ? entry->kind != TU_STREAM_ENTRY_COPY :
                    entry->kind != TU_STREAM_ENTRY_JOB
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
                    && entry->kind != TU_STREAM_ENTRY_GRAPH
 #endif
                    )
@@ -950,13 +1009,13 @@ static int tu_stream_retire_engine(TuStreamCard *card, bool copy)
     if (entry->job != job ||
         (copy ? entry->kind != TU_STREAM_ENTRY_COPY :
                 entry->kind != TU_STREAM_ENTRY_JOB
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
                 && entry->kind != TU_STREAM_ENTRY_GRAPH
 #endif
                 ))
         return TU_UAPI_EXECUTION;
     status = copy ? tu_copy_job_poll(job) :
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
              entry->kind == TU_STREAM_ENTRY_GRAPH ?
              tu_graph_job_poll(job) :
 #endif
@@ -964,7 +1023,7 @@ static int tu_stream_retire_engine(TuStreamCard *card, bool copy)
     if (status == TU_UAPI_NOT_READY)
         return TU_UAPI_OK;
     status = copy ? tu_copy_job_reap(job, &result) :
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
              entry->kind == TU_STREAM_ENTRY_GRAPH ?
              tu_graph_job_reap(job, &result) :
 #endif
@@ -1004,7 +1063,7 @@ static int tu_stream_start_engine(TuStreamCard *card, u32 device, bool copy)
         return TU_UAPI_OK;
     job = next->fifo[next->head].job;
     status = copy ? tu_copy_job_start(job) :
-#if TU_UNIT >= 38
+#if TU_HAS_UNIT_40
              next->fifo[next->head].kind == TU_STREAM_ENTRY_GRAPH ?
              tu_graph_job_start(job) :
 #endif
@@ -1023,13 +1082,19 @@ static int tu_stream_start_engine(TuStreamCard *card, u32 device, bool copy)
     return TU_UAPI_OK;
 }
 #endif
+#endif
 
 int tu_stream_progress(void)
 {
-#if TU_UNIT >= 22
+#if !TU_HAS_UNIT_30
+    /* The first Stream chapter owns only FREE controls, no Module engine. */
+    for (u32 device = 0; device < tu_device_count; ++device)
+        while (tu_stream_retire_controls(device)) {}
+#else
+#if TU_HAS_UNIT_31
     tu_event_progress();
 #endif
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     for (u32 device = 0; device < tu_device_count; ++device) {
         TuStreamCard *card = &tu_stream_cards[device];
 
@@ -1047,7 +1112,7 @@ int tu_stream_progress(void)
         int status;
 
         if (card->active_job) {
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
             if (card->active_stream &&
                 card->active_stream->fifo[card->active_stream->head].kind ==
                     TU_STREAM_ENTRY_COPY)
@@ -1063,7 +1128,7 @@ int tu_stream_progress(void)
 
                     if (!stream->count || entry->job != card->active_job)
                         return TU_UAPI_EXECUTION;
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
                     if (entry->kind == TU_STREAM_ENTRY_COPY)
                         status = tu_copy_job_reap(card->active_job,
                                                    &result);
@@ -1074,7 +1139,7 @@ int tu_stream_progress(void)
                     if (status != TU_UAPI_OK)
                         return TU_UAPI_EXECUTION;
                     stream->retired_tail = entry->tail;
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
                     tu_stream_note_error(stream, entry->tail, result);
 #else
                     if (result != TU_UAPI_OK && !stream->first_error_seq) {
@@ -1085,9 +1150,9 @@ int tu_stream_progress(void)
                     stream->head = (stream->head + 1U) %
                                    TU_STREAM_FIFO_CAPACITY;
                     --stream->count;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31 || TU_HAS_UNIT_18
                     if (stream->canceled_tail) {
-#if TU_UNIT < 23
+#if !TU_HAS_UNIT_32
                         if (!stream->first_error_seq) {
                             stream->first_error_seq =
                                 stream->canceled_first;
@@ -1102,12 +1167,12 @@ int tu_stream_progress(void)
                 }
                 card->active_job = 0;
                 card->active_stream = NULL;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
                 tu_event_progress();
 #endif
             }
         }
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31 || TU_HAS_UNIT_18
         /* WAIT heads do not own the physical card.  Retire every ready
          * dependency before choosing the next executable Job. */
         while (tu_stream_retire_controls(device)) {}
@@ -1119,7 +1184,7 @@ int tu_stream_progress(void)
         if (next) {
             card->active_stream = next;
             card->active_job = next->fifo[next->head].job;
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
             if (next->fifo[next->head].kind == TU_STREAM_ENTRY_COPY)
                 status = tu_copy_job_start(card->active_job);
             else
@@ -1134,9 +1199,11 @@ int tu_stream_progress(void)
         }
     }
 #endif
+#endif
     return TU_UAPI_OK;
 }
 
+#if TU_HAS_UNIT_30
 int tu_stream_launch_sync(TuTask *owner, u64 context_handle,
                            u64 function, const void *params,
                            u32 param_bytes, u32 grid, u32 block,
@@ -1156,7 +1223,7 @@ int tu_stream_launch_sync(TuTask *owner, u64 context_handle,
     tu_context_put(context);
     card = &tu_stream_cards[device];
     if (card->active_job || card->sync_job
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
         || card->copy_job
 #endif
         )
@@ -1194,6 +1261,7 @@ int tu_stream_launch_sync(TuTask *owner, u64 context_handle,
     card->sync_owner = NULL;
     return result;
 }
+#endif
 
 int tu_stream_cancel_owner(TuTask *owner)
 {
@@ -1209,15 +1277,15 @@ int tu_stream_cancel_owner(TuTask *owner)
             continue;
         card = &tu_stream_cards[stream->device];
         keep = card->active_stream == stream ? 1U : 0U;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
         if (card->copy_stream == stream)
             keep = 1U;
 #endif
-#if TU_UNIT >= 23
+#if TU_HAS_UNIT_32 || TU_HAS_UNIT_18
         stream->closing = true;
         tu_stream_cancel_suffix(stream, keep, TU_UAPI_CANCELLED, true);
 #else
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
         u64 canceled_first = keep < stream->count ?
                              stream->fifo[(stream->head + keep) %
                                           TU_STREAM_FIFO_CAPACITY].tail : 0;
@@ -1225,14 +1293,14 @@ int tu_stream_cancel_owner(TuTask *owner)
         for (u32 j = keep; j < stream->count; ++j) {
             u32 index = (stream->head + j) % TU_STREAM_FIFO_CAPACITY;
 
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
             tu_stream_cancel_entry(&stream->fifo[index]);
 #else
             if (tu_module_job_cancel(stream->fifo[index].job) != TU_UAPI_OK)
                 return TU_UAPI_EXECUTION;
 #endif
         }
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
         if (canceled_first) {
             if (keep) {
                 stream->canceled_first = canceled_first;

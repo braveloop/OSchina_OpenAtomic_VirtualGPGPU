@@ -1,4 +1,4 @@
-/* U17: a bounded real input job, then mapped-data and permission probes. */
+/* U26: a bounded real input job, then mapped-data and permission probes. */
     .option norvc
     .option norelax
     .section .text

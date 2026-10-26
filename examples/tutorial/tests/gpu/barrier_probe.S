@@ -1,4 +1,4 @@
-/* U06: expose thread/warp fields and a second shared barrier generation. */
+/* U08: expose thread/warp fields and a second shared barrier generation. */
     .option norvc
     .option norelax
     .section .text

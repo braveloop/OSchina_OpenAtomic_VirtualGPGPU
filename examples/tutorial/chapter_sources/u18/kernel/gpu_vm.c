@@ -1,0 +1,686 @@
+#include "gpu_vm.h"
+#include <rvos/mmio.h>
+
+#define TU_VM_PT_BYTES (17ULL * 65536ULL)
+#define TU_VM_PAGE_BYTES (1ULL << TU_VM_PAGE_SHIFT)
+
+typedef struct TuVmSpace {
+    TuContext *context; /* Borrowed; BO/range refs hold it while mapped. */
+    DmaBuffer bounce;
+    u64 root;
+    u32 device;
+    u32 generation;
+    bool allocated;
+    bool enabled;
+    bool configured;
+    bool poisoned;
+    bool unsafe;
+    bool pool_touched;
+} TuVmSpace;
+
+typedef struct TuVmMapping {
+    TuContext *context;
+    TuBo *bo;
+    TuGpuVaRange *range;
+    u64 address;
+    u64 bytes;
+    u64 physical;
+    u32 permissions;
+    u32 owner_slot;
+    u32 owner_generation;
+    bool active;
+    TuPool *pool;
+} TuVmMapping;
+
+static TuVmSpace tu_vm_spaces[TU_VM_MAX_CONTEXTS];
+static TuVmMapping tu_vm_mappings[TU_GPUVA_CAPACITY];
+static u32 tu_vm_last_generation[TU_CARD_COUNT];
+
+static volatile u32 *tu_vm_regs(u32 device)
+{
+    return (volatile u32 *)tu_devices[device].bar[0].addr;
+}
+
+static u64 tu_vm_load_le64(const u8 *bytes)
+{
+    u64 value = 0;
+
+    for (u32 i = 0; i < 8U; ++i)
+        value |= (u64)bytes[i] << (i * 8U);
+    return value;
+}
+
+static void tu_vm_store_le64(u8 *bytes, u64 value)
+{
+    for (u32 i = 0; i < 8U; ++i)
+        bytes[i] = (u8)(value >> (i * 8U));
+}
+
+static int tu_vm_quiet(TuVmSpace *space)
+{
+    TuRing *ring = tu_bo_device_ring(space->device);
+    volatile u32 *regs = tu_vm_regs(space->device);
+
+    if (!ring || !regs ||
+        regs[GPGPU_REG_RESET_GENERATION / sizeof(u32)] !=
+            ring->generation)
+        return TU_UAPI_STALE;
+    if (regs[GPGPU_REG_ERROR_STATUS / sizeof(u32)])
+        return TU_UAPI_EXECUTION;
+    for (u32 spins = 0; spins < 20000000U; ++spins) {
+        if (regs[GPGPU_REG_ERROR_STATUS / sizeof(u32)])
+            return TU_UAPI_EXECUTION;
+        if (regs[GPGPU_REG_RING_HEAD / sizeof(u32)] ==
+                regs[GPGPU_REG_RING_TAIL / sizeof(u32)] &&
+            !(regs[GPGPU_REG_GLOBAL_STATUS / sizeof(u32)] &
+              GPGPU_STATUS_BUSY)) {
+            mmio_acquire();
+            return TU_UAPI_OK;
+        }
+    }
+    return TU_UAPI_BUSY;
+}
+
+static int tu_vm_disable(TuVmSpace *space)
+{
+    volatile u32 *regs = tu_vm_regs(space->device);
+    u32 slot = tu_context_slot(space->context);
+
+    if (slot >= TU_VM_MAX_CONTEXTS || !regs ||
+        tu_vm_quiet(space) != TU_UAPI_OK)
+        return TU_UAPI_EXECUTION;
+    regs[TU_REG_VM_SELECT / sizeof(u32)] = slot;
+    mmio_mb();
+    if (regs[TU_REG_VM_SELECT / sizeof(u32)] != slot)
+        return TU_UAPI_EXECUTION;
+    regs[TU_REG_VM_CONTROL / sizeof(u32)] = 0;
+    mmio_mb();
+    if (regs[TU_REG_VM_CONTROL / sizeof(u32)] != 0)
+        return TU_UAPI_EXECUTION;
+    space->enabled = false;
+    return TU_UAPI_OK;
+}
+
+static int tu_vm_publish(TuVmSpace *space, u64 address, u64 bytes)
+{
+    volatile u32 *regs = tu_vm_regs(space->device);
+    u32 slot = tu_context_slot(space->context);
+    (void)address;
+    (void)bytes;
+
+    if (slot >= TU_VM_MAX_CONTEXTS || space->poisoned ||
+        tu_vm_quiet(space) != TU_UAPI_OK)
+        return TU_UAPI_EXECUTION;
+    regs[TU_REG_VM_ROOT_LO / sizeof(u32)] = (u32)space->root;
+    regs[TU_REG_VM_ROOT_HI / sizeof(u32)] = (u32)(space->root >> 32);
+    regs[TU_REG_VM_GENERATION / sizeof(u32)] = space->generation;
+    mmio_mb();
+    if (regs[TU_REG_VM_SELECT / sizeof(u32)] != slot ||
+        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != (u32)space->root ||
+        regs[TU_REG_VM_ROOT_HI / sizeof(u32)] !=
+            (u32)(space->root >> 32) ||
+        regs[TU_REG_VM_GENERATION / sizeof(u32)] != space->generation ||
+        regs[TU_REG_VM_CONTROL / sizeof(u32)] != 0 ||
+        regs[GPGPU_REG_ERROR_STATUS / sizeof(u32)])
+        return TU_UAPI_EXECUTION;
+    regs[TU_REG_VM_CONTROL / sizeof(u32)] = TU_VM_CONTROL_ENABLE;
+    mmio_mb();
+    if (regs[TU_REG_VM_CONTROL / sizeof(u32)] != TU_VM_CONTROL_ENABLE ||
+        regs[TU_REG_VM_GENERATION / sizeof(u32)] != space->generation)
+        return TU_UAPI_EXECUTION;
+    space->enabled = true;
+    space->configured = true;
+    return TU_UAPI_OK;
+}
+
+static int tu_vm_dma_page(TuVmSpace *space, u64 offset, bool from_vram,
+                          bool recover)
+{
+    TuRing *ring = tu_bo_device_ring(space->device);
+
+    if (!ring || !space->bounce.cpu_addr ||
+        offset < space->root || offset > space->root +
+        TU_VM_PT_BYTES - TU_DMA_PAGE_BYTES)
+        return TU_UAPI_INVALID;
+    if (tu_dma_transfer(ring, space->bounce.phys_addr, offset,
+                        TU_DMA_PAGE_BYTES, from_vram) == 0)
+        return TU_UAPI_OK;
+    /* A failed Fence cannot authorize freeing the bounce or PT extent. */
+    if (!recover ||
+        tu_ring_init(ring, &tu_devices[space->device],
+                     TU_RING_OFFSET, TU_RING_ENTRIES) != 0)
+        space->unsafe = true;
+    return TU_UAPI_EXECUTION;
+}
+
+static int tu_vm_reserve(TuVmSpace *space, TuContext *context)
+{
+    TuRing *ring;
+    u32 device = tu_context_device(context);
+    u32 generation;
+    int status;
+
+    if (device >= tu_device_count || space->allocated)
+        return TU_UAPI_INVALID;
+    ring = tu_bo_device_ring(device);
+    if (!ring || tu_vm_last_generation[device] == ~0U)
+        return TU_UAPI_NO_MEMORY;
+    status = tu_bo_backing_alloc(device, TU_VM_PT_BYTES, &space->root);
+    if (status != TU_UAPI_OK)
+        return status;
+    if (dma_alloc_pages(0, &space->bounce) != 0) {
+        tu_bo_backing_free(device, space->root, TU_VM_PT_BYTES);
+        space->root = 0;
+        return TU_UAPI_NO_MEMORY;
+    }
+    space->context = context;
+    space->device = device;
+    space->allocated = true;
+    generation = ++tu_vm_last_generation[device];
+    space->generation = generation;
+    return TU_UAPI_OK;
+}
+
+static int tu_vm_initialize(TuVmSpace *space, bool recover)
+{
+    int status;
+
+    if (!space->allocated || !space->bounce.cpu_addr)
+        return TU_UAPI_INVALID;
+    memset(space->bounce.cpu_addr, 0, TU_DMA_PAGE_BYTES);
+    for (u64 at = 0; at < TU_VM_PT_BYTES; at += TU_DMA_PAGE_BYTES) {
+        status = tu_vm_dma_page(space, space->root + at, false, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+    }
+    return TU_UAPI_OK;
+}
+
+static bool tu_vm_valid_range(u64 address, u64 bytes)
+{
+    return bytes && !(address & (TU_VM_PAGE_BYTES - 1U)) &&
+           !(bytes & (TU_VM_PAGE_BYTES - 1U)) &&
+           address >= TU_VM_PAGE_BYTES &&
+           address < 0x100000000ULL &&
+           bytes <= 0x100000000ULL - address;
+}
+
+static u64 tu_vm_leaf(u64 physical, u32 permissions)
+{
+    u64 entry = physical | TU_VM_PTE_VALID | TU_VM_PTE_LEAF;
+
+    if (permissions & TU_VM_ACCESS_R)
+        entry |= TU_VM_PTE_R;
+    if (permissions & TU_VM_ACCESS_W)
+        entry |= TU_VM_PTE_W;
+    if (permissions & TU_VM_ACCESS_X)
+        entry |= TU_VM_PTE_X;
+    return entry;
+}
+
+static int tu_vm_check_tables(TuVmSpace *space, u64 address, u64 bytes,
+                              u64 physical, u32 permissions, bool install,
+                              bool recover)
+{
+    u64 end = address + bytes;
+
+    for (u64 va = address; va < end;) {
+        u32 l1 = (u32)(va >> 24);
+        u64 table = space->root + TU_VM_TABLE_ALIGN * (1U + l1);
+        u64 next = ((va >> 24) + 1U) << 24;
+        int status = tu_vm_dma_page(space, table, true, recover);
+
+        if (status != TU_UAPI_OK)
+            return status;
+        if (next > end)
+            next = end;
+        for (u64 page = va; page < next; page += TU_VM_PAGE_BYTES) {
+            u32 l2 = ((u32)page >> TU_VM_PAGE_SHIFT) & 0xffU;
+            u8 *at = (u8 *)space->bounce.cpu_addr + l2 * sizeof(u64);
+            u64 observed = tu_vm_load_le64(at);
+            u64 wanted = tu_vm_leaf(physical + page - address,
+                                     permissions);
+
+            if (install ? observed != 0 : observed != wanted)
+                return TU_UAPI_INVALID;
+        }
+        va = next;
+    }
+    return TU_UAPI_OK;
+}
+
+static int tu_vm_write_tables(TuVmSpace *space, u64 address, u64 bytes,
+                              u64 physical, u32 permissions, bool install,
+                              bool recover)
+{
+    u64 end = address + bytes;
+
+    for (u64 va = address; va < end;) {
+        u32 l1 = (u32)(va >> 24);
+        u64 table = space->root + TU_VM_TABLE_ALIGN * (1U + l1);
+        u64 next = ((va >> 24) + 1U) << 24;
+        int status = tu_vm_dma_page(space, table, true, recover);
+
+        if (status != TU_UAPI_OK)
+            return status;
+        if (next > end)
+            next = end;
+        for (u64 page = va; page < next; page += TU_VM_PAGE_BYTES) {
+            u32 l2 = ((u32)page >> TU_VM_PAGE_SHIFT) & 0xffU;
+            u8 *at = (u8 *)space->bounce.cpu_addr + l2 * sizeof(u64);
+            u64 entry = install ?
+                        tu_vm_leaf(physical + page - address,
+                                    permissions) : 0;
+
+            tu_vm_store_le64(at, entry);
+        }
+        status = tu_vm_dma_page(space, table, false, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+        va = next;
+    }
+    if (!install)
+        return TU_UAPI_OK;
+    if (tu_vm_dma_page(space, space->root, true, recover) != TU_UAPI_OK)
+        return TU_UAPI_EXECUTION;
+    for (u64 va = address; va < end;) {
+        u32 l1 = (u32)(va >> 24);
+        u8 *at = (u8 *)space->bounce.cpu_addr + l1 * sizeof(u64);
+        u64 entry = (space->root + TU_VM_TABLE_ALIGN * (1U + l1)) |
+                    TU_VM_PTE_VALID;
+
+        tu_vm_store_le64(at, entry);
+        va = ((va >> 24) + 1U) << 24;
+    }
+    return tu_vm_dma_page(space, space->root, false, recover);
+}
+
+static void tu_vm_release_mapping(TuVmMapping *mapping)
+{
+    tu_bo_map_release(mapping->bo);
+    tu_gpuva_map_release(mapping->range);
+    *mapping = (TuVmMapping){0};
+}
+static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
+                                u64 address, u64 bo_handle, u64 bo_offset,
+                                u64 bytes, u32 permissions, TuPool *pool)
+{
+    TuContext *context;
+    TuGpuVaRange *range;
+    TuBo *bo;
+    TuVmSpace *space;
+    TuVmMapping *mapping = NULL;
+    u64 physical;
+    u32 slot;
+    bool updating = false;
+    bool zero_failed = false;
+    bool recover = !pool;
+    int status;
+
+    if (!tu_vm_valid_range(address, bytes) || !permissions ||
+        (permissions & ~(TU_VM_ACCESS_R | TU_VM_ACCESS_W |
+                         TU_VM_ACCESS_X)))
+        return TU_UAPI_INVALID;
+    status = tu_context_acquire(owner, context_handle, &context);
+    if (status != TU_UAPI_OK)
+        return status;
+    slot = tu_context_slot(context);
+    if (slot >= TU_VM_MAX_CONTEXTS) {
+        tu_context_put(context);
+        return TU_UAPI_EXECUTION;
+    }
+    space = &tu_vm_spaces[slot];
+    recover = recover && !space->pool_touched;
+    if (space->unsafe || space->poisoned ||
+        (space->allocated && space->context != context)) {
+        tu_context_put(context);
+        return TU_UAPI_BUSY;
+    }
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
+        if (!tu_vm_mappings[i].active) {
+            mapping = &tu_vm_mappings[i];
+            break;
+        }
+    }
+    if (!mapping) {
+        tu_context_put(context);
+        return TU_UAPI_NO_MEMORY;
+    }
+    status = pool ?
+        tu_bo_pool_map_acquire(owner, context_handle, bo_handle,
+                                bo_offset, bytes, pool, &bo, &physical) :
+        tu_bo_map_acquire(owner, context_handle, bo_handle,
+                           bo_offset, bytes, &bo, &physical);
+    if (status != TU_UAPI_OK) {
+        tu_context_put(context);
+        return status;
+    }
+    status = pool ?
+        tu_gpuva_pool_map_acquire(owner, context_handle, address,
+                                   bytes, pool, &range) :
+        tu_gpuva_map_acquire(owner, context_handle, address,
+                              bytes, &range);
+    if (status != TU_UAPI_OK) {
+        tu_bo_map_release(bo);
+        tu_context_put(context);
+        return status;
+    }
+    if (pool)
+        space->pool_touched = true;
+    if (!space->allocated) {
+        space->context = context;
+        space->device = tu_context_device(context);
+    }
+    if (tu_vm_quiet(space) != TU_UAPI_OK) {
+        status = TU_UAPI_BUSY;
+        goto release_new;
+    }
+    if (!space->allocated) {
+        status = tu_vm_reserve(space, context);
+        if (status == TU_UAPI_OK)
+            status = tu_vm_initialize(space, recover);
+        if (status != TU_UAPI_OK) {
+            zero_failed = space->allocated;
+            goto release_new;
+        }
+    }
+    status = tu_vm_check_tables(space, address, bytes, physical,
+                                permissions, true, recover);
+    if (status == TU_UAPI_OK) {
+        status = tu_vm_disable(space);
+        if (status == TU_UAPI_OK)
+            updating = true;
+    }
+    if (status == TU_UAPI_OK)
+        status = tu_vm_write_tables(space, address, bytes, physical,
+                                    permissions, true, recover);
+    if (status == TU_UAPI_OK) {
+        TuContext *current;
+
+        status = tu_context_acquire(owner, context_handle, &current);
+        if (status == TU_UAPI_OK)
+            tu_context_put(current);
+    }
+    if (status == TU_UAPI_OK)
+        status = tu_vm_publish(space, address, bytes);
+    if (status != TU_UAPI_OK)
+        goto release_new;
+    *mapping = (TuVmMapping){context, bo, range, address, bytes,
+                             physical, permissions, owner->slot,
+                             owner->generation, true};
+    mapping->pool = pool;
+    tu_context_put(context);
+    return TU_UAPI_OK;
+
+release_new:
+    if (updating || zero_failed)
+        space->poisoned = true;
+    if (updating && !space->unsafe &&
+        tu_vm_disable(space) != TU_UAPI_OK)
+        space->unsafe = true;
+    if (space->unsafe) {
+        space->context = context;
+        /* Retain both provisional refs; the device may still access them. */
+        *mapping = (TuVmMapping){context, bo, range, address, bytes,
+                                 physical, permissions, owner->slot,
+                                 owner->generation, true};
+        mapping->pool = pool;
+    } else {
+        tu_bo_map_release(bo);
+        tu_gpuva_map_release(range);
+    }
+    tu_context_put(context);
+    return status;
+}
+
+int tu_gpu_vm_map(TuTask *owner, u64 context_handle, u64 address,
+                  u64 bo_handle, u64 bo_offset, u64 bytes, u32 permissions)
+{
+    return tu_gpu_vm_map_inner(owner, context_handle, address, bo_handle,
+                                bo_offset, bytes, permissions, NULL);
+}
+
+int tu_gpu_vm_pool_map(TuTask *owner, u64 context_handle, u64 address,
+                       u64 bo_handle, u64 bytes, TuPool *pool)
+{
+    return pool ? tu_gpu_vm_map_inner(owner, context_handle, address,
+                                       bo_handle, 0, bytes,
+                                       TU_VM_ACCESS_R | TU_VM_ACCESS_W,
+                                       pool) : TU_UAPI_INVALID;
+}
+
+static int tu_vm_quiet_or_recover(TuVmSpace *space)
+{
+    TuRing *ring = tu_bo_device_ring(space->device);
+    int status = tu_vm_quiet(space);
+    if (space->pool_touched)
+        return status;
+    if ((status == TU_UAPI_STALE || status == TU_UAPI_EXECUTION) && ring &&
+        tu_ring_init(ring, &tu_devices[space->device],
+                     TU_RING_OFFSET, TU_RING_ENTRIES) == 0)
+        status = tu_vm_quiet(space);
+    return status;
+}
+static int tu_gpu_vm_unmap_inner(TuTask *owner, u64 context_handle,
+                                  u64 address, u64 bytes, TuPool *pool)
+{
+    TuContext *context;
+    TuVmMapping *mapping = NULL;
+    TuVmSpace *space;
+    bool recover = !pool;
+    int status;
+
+    if (!tu_vm_valid_range(address, bytes))
+        return TU_UAPI_INVALID;
+    status = tu_context_resolve(owner, context_handle, &context);
+    if (status != TU_UAPI_OK)
+        return status;
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
+        TuVmMapping *candidate = &tu_vm_mappings[i];
+
+        if (candidate->active && candidate->context == context &&
+            candidate->address == address && candidate->bytes == bytes) {
+            mapping = candidate;
+            break;
+        }
+    }
+    if (!mapping) {
+        return TU_UAPI_INVALID;
+    }
+    if (mapping->pool != pool)
+        return TU_UAPI_BUSY;
+    space = &tu_vm_spaces[tu_context_slot(context)];
+    recover = recover && !space->pool_touched;
+    if (!space->allocated || space->unsafe) {
+        return TU_UAPI_EXECUTION;
+    }
+    status = pool ? tu_vm_quiet(space) : tu_vm_quiet_or_recover(space);
+    if (status != TU_UAPI_OK)
+        return pool ? status : TU_UAPI_EXECUTION;
+    {
+        TuContext *current;
+        int generation_status = tu_context_acquire(owner, context_handle,
+                                                   &current);
+
+        if (generation_status == TU_UAPI_STALE) {
+            /* Old device generation: retire refs without touching old PTEs. */
+            if (tu_vm_disable(space) != TU_UAPI_OK) {
+                return TU_UAPI_EXECUTION;
+            }
+            tu_vm_release_mapping(mapping);
+            return TU_UAPI_OK;
+        }
+        if (generation_status != TU_UAPI_OK) {
+            return generation_status;
+        }
+        tu_context_put(current);
+    }
+    if (space->poisoned) {
+        if (tu_vm_disable(space) != TU_UAPI_OK) {
+            return TU_UAPI_EXECUTION;
+        }
+        tu_vm_release_mapping(mapping);
+        return TU_UAPI_OK;
+    }
+    status = tu_vm_check_tables(space, address, bytes, mapping->physical,
+                                mapping->permissions, false,
+                                recover);
+    if (status != TU_UAPI_OK) {
+        return status;
+    }
+    status = tu_vm_disable(space);
+    if (status == TU_UAPI_OK)
+        status = tu_vm_write_tables(space, address, bytes,
+                                    mapping->physical,
+                                    mapping->permissions, false,
+                                    recover);
+    if (status == TU_UAPI_OK) {
+        TuContext *current;
+        int generation_status = tu_context_acquire(owner, context_handle,
+                                                   &current);
+
+        if (generation_status == TU_UAPI_STALE) {
+            /* Reset made this old Context unusable; never re-enable it. */
+            tu_vm_release_mapping(mapping);
+            return TU_UAPI_OK;
+        }
+        if (generation_status != TU_UAPI_OK) {
+            return generation_status;
+        }
+        tu_context_put(current);
+        status = tu_vm_publish(space, address, bytes);
+    }
+    if (status != TU_UAPI_OK) {
+        space->poisoned = true;
+        if (tu_vm_disable(space) != TU_UAPI_OK)
+            space->unsafe = true;
+        return TU_UAPI_EXECUTION;
+    }
+    tu_vm_release_mapping(mapping);
+    return TU_UAPI_OK;
+}
+
+int tu_gpu_vm_unmap(TuTask *owner, u64 context_handle,
+                    u64 address, u64 bytes)
+{
+    return tu_gpu_vm_unmap_inner(owner, context_handle, address, bytes,
+                                  NULL);
+}
+
+int tu_gpu_vm_pool_unmap(TuTask *owner, u64 context_handle, u64 address,
+                         u64 bytes, TuPool *pool)
+{
+    return pool ? tu_gpu_vm_unmap_inner(owner, context_handle, address,
+                                        bytes, pool) : TU_UAPI_INVALID;
+}
+
+bool tu_gpu_vm_pool_retained(const TuPool *pool)
+{
+    if (!pool)
+        return false;
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i)
+        if (tu_vm_mappings[i].active && tu_vm_mappings[i].pool == pool)
+            return true;
+    return false;
+}
+
+bool tu_gpu_vm_external_busy(TuContext *context)
+{
+    (void)context;
+    return false;
+}
+
+int tu_gpu_vm_drop_context(TuContext *context)
+{
+    u32 slot = tu_context_slot(context);
+    TuVmSpace *space;
+
+    if (slot >= TU_VM_MAX_CONTEXTS)
+        return TU_UAPI_INVALID;
+    space = &tu_vm_spaces[slot];
+    if (!space->allocated) {
+        return TU_UAPI_OK;
+    }
+    if (space->context != context || space->unsafe)
+        return TU_UAPI_EXECUTION;
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i)
+        if (tu_vm_mappings[i].active &&
+            tu_vm_mappings[i].context == context)
+            return TU_UAPI_BUSY;
+    if (tu_vm_quiet_or_recover(space) != TU_UAPI_OK ||
+        tu_vm_disable(space) != TU_UAPI_OK)
+        return TU_UAPI_EXECUTION;
+    if (tu_bo_backing_free(space->device, space->root,
+                            TU_VM_PT_BYTES) != TU_UAPI_OK)
+        return TU_UAPI_EXECUTION;
+    dma_free_pages(&space->bounce);
+    *space = (TuVmSpace){0};
+    return TU_UAPI_OK;
+}
+
+int tu_gpu_vm_drop_owner(TuTask *owner)
+{
+    if (!owner)
+        return TU_UAPI_INVALID;
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
+        TuVmMapping *mapping = &tu_vm_mappings[i];
+        TuVmSpace *space;
+
+        if (!mapping->active || mapping->owner_slot != owner->slot ||
+            mapping->owner_generation != owner->generation)
+            continue;
+        space = &tu_vm_spaces[tu_context_slot(mapping->context)];
+        if (space->unsafe || tu_vm_quiet_or_recover(space) != TU_UAPI_OK ||
+            tu_vm_disable(space) != TU_UAPI_OK)
+            return TU_UAPI_EXECUTION;
+        tu_vm_release_mapping(mapping);
+    }
+    return TU_UAPI_OK;
+}
+int tu_gpu_vm_submit(TuTask *owner, u64 context_handle, u64 code_va,
+                     u64 args_va, u32 grid, u32 block, u32 shared,
+                     u64 *seqno)
+{
+    TuContext *context;
+    TuVmSpace *space;
+    TuRing *ring;
+    GPGPUCommand command = {0};
+    int status;
+
+    if (!seqno || code_va < TU_VM_PAGE_BYTES ||
+        args_va < TU_VM_PAGE_BYTES ||
+        code_va >= 0x100000000ULL || args_va >= 0x100000000ULL ||
+        (code_va & 3U) || (args_va & 3U) ||
+        !grid || grid > 16U || block < 32U || block > 128U ||
+        (block & 31U) || shared > 4096U)
+        return TU_UAPI_INVALID;
+    status = tu_context_acquire(owner, context_handle, &context);
+    if (status != TU_UAPI_OK)
+        return status;
+    if (tu_pool_context_closing(context)) {
+        tu_context_put(context);
+        return TU_UAPI_BUSY;
+    }
+    space = &tu_vm_spaces[tu_context_slot(context)];
+    ring = tu_bo_device_ring(tu_context_device(context));
+    if (!space->allocated || space->context != context ||
+        !space->enabled || space->unsafe || space->poisoned || !ring) {
+        tu_context_put(context);
+        return TU_UAPI_NOT_READY;
+    }
+    command.version = GPGPU_CMD_VERSION;
+    command.opcode = GPGPU_CMD_DISPATCH;
+    command.flags = GPGPU_CMD_FLAG_VM | tu_context_slot(context);
+    command.kernel_addr = code_va;
+    command.kernel_args = args_va;
+    command.grid_dim[0] = grid;
+    command.grid_dim[1] = command.grid_dim[2] = 1U;
+    command.block_dim[0] = block;
+    command.block_dim[1] = command.block_dim[2] = 1U;
+    command.shared_mem_size = shared;
+    status = tu_ring_submit(ring, &command, seqno) == 0 ?
+             TU_UAPI_OK : TU_UAPI_EXECUTION;
+    tu_context_put(context);
+    return status;
+}
+

@@ -6,30 +6,38 @@
 #define TU_UNIT 0
 #endif
 
-/* U05 private MMIO counters in BAR0's existing 1 MiB window.
+/* Managed's early CPU/GPU overlap needs the existing striped VRAM lock.
+ * The later dual-engine chapter uses that same storage core. */
+#if TU_HAS_UNIT_19 || TU_HAS_UNIT_36
+#define TU_HAS_LOCKED_VRAM 1
+#else
+#define TU_HAS_LOCKED_VRAM 0
+#endif
+
+/* U07 private MMIO counters in BAR0's existing 1 MiB window.
  * They are read-only u32 words, cleared for each dispatch and on reset.
  * These offsets do not advertise a production capability bit. */
 #define TU_REG_SIMT_SPLITS                 0xF0000
 #define TU_REG_SIMT_FULL_MASK_AFTER_SPLIT 0xF0004
 #define TU_REG_SIMT_ISSUES                 0xF0008
 
-/* U07 per-dispatch software load/scoreboard observations, read-only u32. */
+/* U09 per-dispatch software load/scoreboard observations, read-only u34. */
 #define TU_REG_LOAD_COMPLETIONS           0xF000C
 #define TU_REG_SCOREBOARD_WAITS           0xF0010
 #define TU_REG_OTHER_WARP_PROGRESS        0xF0014
 #define TU_REG_MODEL_CYCLES               0xF0018
 
-/* U08 per-dispatch IEEE-style exception bits in the private model. */
+/* U10 per-dispatch IEEE-style exception bits in the private model. */
 #define TU_REG_FP_FLAGS                   0xF001C
 
-/* U09 CTA start/completion observations are per dispatch.  Reset-aborted
+/* U11 CTA start/completion observations are per dispatch.  Reset-aborted
  * dispatches are counted over the device lifetime, including across reset. */
 #define TU_REG_WORKER0_JOBS               0xF0020
 #define TU_REG_WORKER1_JOBS               0xF0024
 #define TU_REG_CTA_COMPLETIONS            0xF0028
 #define TU_REG_RESET_ABORTED_DISPATCHES   0xF002C
 
-/* U06 CTA-local custom-1 instruction subset.  Raw words in the fixed RV32
+/* U08 CTA-local custom-1 instruction subset.  Raw words in the fixed RV32
  * programs use this encoding; no production device capability is implied. */
 #define TU_GPU_OPCODE_CUSTOM1             0x2b
 #define TU_GPU_FUNCT3_BARRIER             0
@@ -42,14 +50,14 @@
 #define TU_GPU_CTA_LANE_MASK              31
 #define TU_GPU_CTA_LOCAL_MASK             0x1fff
 
-/* U54 private Host Fast image.  Only the bounded GEMV and residual shapes
+/* U56 private Host Fast image.  Only the bounded GEMV and residual shapes
  * are recognized; this is not a public kernel ABI or a Qwen capability. */
 #define TU_FAST_MAGIC                     0x54534654U
 #define TU_FAST_VERSION                   1U
 #define TU_FAST_GEMV                      1U
 #define TU_FAST_RESIDUAL                  2U
 
-/* U14/15 private two-level GPU-VA wire subset.  U12 BO handles and U13
+/* U16/15 private two-level GPU-VA wire subset.  U14 BO handles and U15
  * reservations do not by themselves enable this device translation path. */
 #define TU_VM_PAGE_SHIFT                  16U
 #define TU_VM_TABLE_ENTRIES               256U
@@ -60,7 +68,7 @@
 #define TU_VM_PTE_W                       (1ULL << 2)
 #define TU_VM_PTE_X                       (1ULL << 3)
 #define TU_VM_PTE_LEAF                    (1ULL << 4)
-#if TU_UNIT >= 31 || TU_STAGE >= 18
+#if TU_HAS_UNIT_19 || TU_STAGE >= 18
 /* Invalid leaf that preserves the backing offset while CPU owns the block. */
 #define TU_VM_PTE_MANAGED                 (1ULL << 63)
 #endif
@@ -73,7 +81,7 @@
 #define TU_VM_REASON_PERMISSION           2U
 #define TU_VM_REASON_BAD_PTE              3U
 #define TU_VM_REASON_RANGE                4U
-#if TU_UNIT >= 31 || TU_STAGE >= 18
+#if TU_HAS_UNIT_19 || TU_STAGE >= 18
 #define TU_VM_REASON_MANAGED              5U
 #endif
 
@@ -91,14 +99,14 @@
 #define TU_REG_VM_FAULT_REASON            0xF012C
 #define TU_REG_VM_TLB_HITS                0xF0130
 #define TU_REG_VM_TLB_MISSES              0xF0134
-/* U55 observed Host Fast span cache, separate from the page TLB. */
+/* U57 observed Host Fast span cache, separate from the page TLB. */
 #define TU_REG_FAST_CACHE_HITS            0xF0190
 #define TU_REG_FAST_CACHE_MISSES          0xF0194
 #define TU_REG_FAST_CACHE_INVALIDATIONS   0xF0198
 #define TU_REG_FAST_CACHE_ENTRIES         0xF019C
 #define TU_REG_FAST_CACHE_SELFTEST        0xF01A0
 #define TU_FAST_CACHE_SELFTEST_ALL        0xFFU
-#if TU_UNIT >= 34 || TU_STAGE >= 19
+#if TU_HAS_UNIT_22 || TU_STAGE >= 19
 /* One reset/dispatch-scoped replay mailbox; writes require its token. */
 #define TU_REG_VM_WAIT_STATE               0xF0140
 #define TU_REG_VM_WAIT_TOKEN               0xF0144

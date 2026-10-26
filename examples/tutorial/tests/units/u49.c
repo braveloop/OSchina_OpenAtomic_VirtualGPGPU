@@ -1,187 +1,121 @@
 #include "tu_test_support.h"
+#include <rvos/mmio.h>
 
-#define U49_GEMV 0xb0000U
-#define U49_SWIGLU 0xb1000U
-#define U49_RESIDUAL 0xb2000U
-#define U49_ARGS 0xb3000U
-#define U49_X 0xb4000U
-#define U49_WG 0xb5000U
-#define U49_WU 0xb6000U
-#define U49_WD 0xb7000U
-#define U49_GATE 0xb8000U
-#define U49_UP 0xb9000U
-#define U49_MID 0xba000U
-#define U49_DOWN 0xbb000U
-#define U49_SKIP 0xbc000U
-#define U49_OUT 0xbd000U
+#define U49_CODE 0xb0000U
+#define U49_ARGS 0xb1000U
+#define U49_X 0xb2000U
+#define U49_G 0xb3000U
+#define U49_Y 0xb4000U
+#define U49_M 0xb5000U
+#define U49_MAX 896U
 #define U49_POISON 0xdeadbeefU
 
-extern const u8 tu_gpu_gemv_fp32_start[], tu_gpu_gemv_fp32_end[];
-extern const u8 tu_gpu_swiglu_fp32_start[], tu_gpu_swiglu_fp32_end[];
-extern const u8 tu_gpu_residual_add_start[], tu_gpu_residual_add_end[];
-
+extern const u8 tu_gpu_rmsnorm_fp32_start[], tu_gpu_rmsnorm_fp32_end[];
 static TuRing rings[TU_CARD_COUNT];
-static u32 input[7U], weight_gate[7U * 33U], weight_up[7U * 33U];
-static u32 weight_down[33U * 7U];
-static u32 gate[33U + 4U], up[33U + 4U], mid[33U + 4U];
-static u32 down[7U + 4U], skip[7U], output[7U + 4U];
+static u32 input[U49_MAX], gamma[U49_MAX], output[U49_MAX + 4U];
+static u32 middle[4U];
 
-static int near_positive(u32 actual, u32 expected)
+static u32 integer_float_bits(u32 value)
 {
-    if ((actual & 0x80000000U) || (actual & 0x7f800000U) == 0x7f800000U)
-        return 0;
-    return actual >= expected ? actual - expected <= 512U :
-                                expected - actual <= 512U;
+    u32 top = 0;
+    while ((value >> (top + 1U)) != 0U)
+        ++top;
+    return ((top + 127U) << 23) |
+           ((value << (23U - top)) & 0x7fffffU);
 }
 
-static int launch(TuRing *ring, DmaBuffer *page, u32 code,
-                  const u32 *args, u32 words, u32 grid)
+static int one_length(TuRing *ring, DmaBuffer *page, u32 length,
+                      u32 epsilon)
 {
+    u32 args[8] = {U49_X, U49_G, U49_Y, U49_M, length,
+                   epsilon ? 0x40400000U : 0U,
+                   integer_float_bits(length), 0x3f800000U};
     u64 seqno;
-    return tu_unit_copy(ring, page, U49_ARGS, (void *)args,
-                        words * 4U, false) ||
-           tu_dispatch_launch_geometry(ring, code, U49_ARGS,
-                                       grid, 32U, 0U, &seqno) ||
-           tu_ring_wait(ring, seqno) ? -1 : 0;
-}
-
-static int one_shape(TuRing *ring, DmaBuffer *page, u32 hidden)
-{
-    u32 gate_args[7U] = {U49_WG, U49_X, 0U, U49_GATE,
-                         7U, hidden, 0U};
-    u32 up_args[7U] = {U49_WU, U49_X, 0U, U49_UP,
-                       7U, hidden, 0U};
-    u32 silu_args[5U] = {U49_GATE, U49_UP, U49_MID, hidden,
-                         0x3f800000U};
-    u32 down_args[7U] = {U49_WD, U49_MID, 0U, U49_DOWN,
-                         hidden, 7U, 0U};
-    u32 residual_args[4U] = {U49_DOWN, U49_SKIP, U49_OUT, 7U};
-
-    for (u32 i = 0; i < 7U; ++i) {
-        input[i] = i ? 0U : 0x3f800000U;
-        skip[i] = 0x40400000U;
-        down[i] = output[i] = U49_POISON;
+    for (u32 i = 0; i < length; ++i) {
+        input[i] = 0x3f800000U;
+        gamma[i] = (i & 1U) ? 0x40000000U : 0x3f800000U;
     }
-    for (u32 i = 7U; i < 11U; ++i)
-        down[i] = output[i] = U49_POISON;
-    for (u32 i = 0; i < hidden + 4U; ++i)
-        gate[i] = up[i] = mid[i] = U49_POISON;
-    for (u32 row = 0; row < 7U; ++row)
-        for (u32 col = 0; col < hidden; ++col) {
-            weight_gate[row * hidden + col] =
-                row ? 0U : 0x3f800000U;
-            weight_up[row * hidden + col] =
-                row ? 0U : 0x40000000U;
-        }
-    for (u32 row = 0; row < hidden; ++row)
-        for (u32 col = 0; col < 7U; ++col)
-            weight_down[row * 7U + col] =
-                row ? 0U : 0x3f800000U;
-    if (tu_unit_copy(ring, page, U49_X, input, sizeof(input), false) ||
-        tu_unit_copy(ring, page, U49_WG, weight_gate,
-                     7U * hidden * 4U, false) ||
-        tu_unit_copy(ring, page, U49_WU, weight_up,
-                     7U * hidden * 4U, false) ||
-        tu_unit_copy(ring, page, U49_WD, weight_down,
-                     hidden * 7U * 4U, false) ||
-        tu_unit_copy(ring, page, U49_GATE, gate,
-                     (hidden + 4U) * 4U, false) ||
-        tu_unit_copy(ring, page, U49_UP, up,
-                     (hidden + 4U) * 4U, false) ||
-        tu_unit_copy(ring, page, U49_MID, mid,
-                     (hidden + 4U) * 4U, false) ||
-        tu_unit_copy(ring, page, U49_DOWN, down,
-                     sizeof(down), false) ||
-        tu_unit_copy(ring, page, U49_SKIP, skip,
-                     sizeof(skip), false) ||
-        tu_unit_copy(ring, page, U49_OUT, output,
-                     sizeof(output), false))
+    for (u32 i = 0; i < length + 4U; ++i)
+        output[i] = U49_POISON;
+    for (u32 i = 0; i < 4U; ++i)
+        middle[i] = U49_POISON;
+    if (tu_unit_copy(ring, page, U49_ARGS, args, sizeof(args), false) ||
+        tu_unit_copy(ring, page, U49_X, input, length * 4U, false) ||
+        tu_unit_copy(ring, page, U49_G, gamma, length * 4U, false) ||
+        tu_unit_copy(ring, page, U49_Y, output,
+                     (length + 4U) * 4U, false) ||
+        tu_unit_copy(ring, page, U49_M, middle, sizeof(middle), false) ||
+        tu_dispatch_launch_geometry(ring, U49_CODE, U49_ARGS,
+                                    1U, 128U, 512U, &seqno) ||
+        tu_ring_wait(ring, seqno) ||
+        tu_unit_copy(ring, page, U49_Y, output,
+                     (length + 4U) * 4U, true) ||
+        tu_unit_copy(ring, page, U49_M, middle, sizeof(middle), true))
         return -1;
-    if (launch(ring, page, U49_GEMV, gate_args, 7U,
-               (hidden + 31U) / 32U) ||
-        launch(ring, page, U49_GEMV, up_args, 7U,
-               (hidden + 31U) / 32U) ||
-        tu_unit_copy(ring, page, U49_GATE, gate,
-                     (hidden + 4U) * 4U, true) ||
-        tu_unit_copy(ring, page, U49_UP, up,
-                     (hidden + 4U) * 4U, true))
-        return -1;
-    for (u32 i = 0; i < hidden + 4U; ++i)
-        if (gate[i] != (i < hidden ? 0x3f800000U : U49_POISON) ||
-            up[i] != (i < hidden ? 0x40000000U : U49_POISON))
+    for (u32 i = 0; i < length; ++i) {
+        u32 expected = epsilon ?
+            ((i & 1U) ? 0x3f800000U : 0x3f000000U) : gamma[i];
+        if (output[i] != expected)
             return -1;
-    if (launch(ring, page, U49_SWIGLU, silu_args, 5U,
-               (hidden + 31U) / 32U) ||
-        tu_unit_copy(ring, page, U49_MID, mid,
-                     (hidden + 4U) * 4U, true))
-        return -1;
-    for (u32 i = 0; i < hidden + 4U; ++i)
-        if (i < hidden ? !near_positive(mid[i], 0x3fbb26a8U) :
-                         mid[i] != U49_POISON)
+    }
+    for (u32 i = length; i < length + 4U; ++i)
+        if (output[i] != U49_POISON)
             return -1;
-    if (launch(ring, page, U49_GEMV, down_args, 7U, 1U) ||
-        tu_unit_copy(ring, page, U49_DOWN, down,
-                     sizeof(down), true))
+    if (middle[0] != 0x3f800000U ||
+        middle[1] != (epsilon ? 0x40000000U : 0x3f800000U) ||
+        middle[2] != (epsilon ? 0x3f000000U : 0x3f800000U) ||
+        middle[3] != U49_POISON)
         return -1;
-    for (u32 i = 0; i < 11U; ++i)
-        if (i < 7U ? !near_positive(down[i], 0x3fbb26a8U) :
-                     down[i] != U49_POISON)
-            return -1;
-    if (launch(ring, page, U49_RESIDUAL, residual_args, 4U, 1U) ||
-        tu_unit_copy(ring, page, U49_OUT, output,
-                     sizeof(output), true))
-        return -1;
-    for (u32 i = 0; i < 11U; ++i)
-        if (i < 7U ? !near_positive(output[i], 0x408ec9aaU) :
-                     output[i] != U49_POISON)
-            return -1;
-    return 0;
+    mmio_acquire();
+    return *tu_unit_reg(ring, TU_REG_FP_FLAGS) == 0U ? 0 : -1;
 }
 
 int tu_test_unit49(void)
 {
     DmaBuffer page = {0};
-    static const struct {
-        u32 address;
-        const u8 *start;
-        const u8 *end;
-    } kernels[] = {
-        {U49_GEMV, tu_gpu_gemv_fp32_start, tu_gpu_gemv_fp32_end},
-        {U49_SWIGLU, tu_gpu_swiglu_fp32_start,
-         tu_gpu_swiglu_fp32_end},
-        {U49_RESIDUAL, tu_gpu_residual_add_start,
-         tu_gpu_residual_add_end},
-    };
-    u32 count = 0, shape = 0;
+    static const u32 lengths[] = {1U, 7U, 31U, 32U, 33U,
+                                  65U, 129U, 896U};
+    u32 count = 0, length_index = 0, epsilon = 0;
     int result = -1;
+    u64 bytes = tu_gpu_rmsnorm_fp32_end - tu_gpu_rmsnorm_fp32_start;
 
-    if (tu_run_user_unit(49U) || dma_alloc_pages(0, &page))
+    if (!bytes || bytes > TU_DMA_PAGE_BYTES || (bytes & 3U) ||
+        tu_run_user_unit(49U) || dma_alloc_pages(0, &page))
         goto done;
     for (u32 card = 0; card < tu_device_count; ++card) {
         TuRing *ring = &rings[card];
         ring->card = &tu_devices[card];
         count = card + 1U;
         if (tu_ring_init(ring, ring->card, TU_RING_OFFSET,
-                         TU_RING_ENTRIES))
+                         TU_RING_ENTRIES) ||
+            tu_dispatch_upload(ring, U49_CODE,
+                               tu_gpu_rmsnorm_fp32_start, (u32)bytes))
             goto done;
-        for (u32 index = 0; index < sizeof(kernels) / sizeof(kernels[0]);
-             ++index) {
-            u64 bytes = kernels[index].end - kernels[index].start;
-            if (!bytes || bytes > TU_DMA_PAGE_BYTES || (bytes & 3U) ||
-                tu_dispatch_upload(ring, kernels[index].address,
-                                   kernels[index].start, (u32)bytes))
-                goto done;
-        }
-        for (shape = 0; shape < 2U; ++shape)
-            if (one_shape(ring, &page, shape ? 33U : 31U))
-                goto done;
+        for (length_index = 0;
+             length_index < sizeof(lengths) / sizeof(lengths[0]);
+             ++length_index)
+            for (epsilon = 0; epsilon < 2U; ++epsilon)
+                if (one_length(ring, &page, lengths[length_index],
+                               epsilon)) {
+                    tu_puts("TU U49 VALUES mid0="); tu_print_hex(middle[0]);
+                    tu_puts(" mid1="); tu_print_hex(middle[1]);
+                    tu_puts(" mid2="); tu_print_hex(middle[2]);
+                    tu_puts(" y0="); tu_print_hex(output[0]);
+                    tu_puts(" error=");
+                    tu_print_hex(*tu_unit_reg(ring, GPGPU_REG_ERROR_STATUS));
+                    tu_puts(" flags=");
+                    tu_print_hex(*tu_unit_reg(ring, TU_REG_FP_FLAGS));
+                    tu_puts("\n");
+                    goto done;
+                }
     }
-    tu_puts("TU U49 CHECK launches=5 gate=1 up=1 swiglu=1 down=1 residual=1 tails=2\n");
+    tu_puts("TU U49 CHECK shared=1 barrier=1 lengths=8 epsilon=2 flags=0\n");
     result = 0;
 done:
     if (result) {
         tu_puts("TU U49 DIAG card="); tu_print_dec(count);
-        tu_puts(" shape="); tu_print_dec(shape);
+        tu_puts(" length-index="); tu_print_dec(length_index);
+        tu_puts(" epsilon="); tu_print_dec(epsilon);
         tu_puts("\n");
     }
     return tu_unit_reset_all(rings, count, &page) ? -1 : result;

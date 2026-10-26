@@ -1,4 +1,4 @@
-/* U15: separate CTA output slots, five distinct GPU virtual pages. */
+/* U24: separate CTA output slots, five distinct GPU virtual pages. */
     .option norvc
     .option norelax
     .section .text

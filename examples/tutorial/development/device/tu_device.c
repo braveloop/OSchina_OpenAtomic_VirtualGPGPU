@@ -1,50 +1,384 @@
-/* Development endpoint: stage work remains explicit and incomplete. */
+/* Cumulative endpoint: only the stage-selected subset is implemented. */
 #include "qemu/osdep.h"
 #include "qemu/module.h"
+#include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qapi/error.h"
 #include "hw/pci/pci_device.h"
 #include "hw/pci/pci_ids.h"
 #include "qom/object.h"
 #include "../../../shared/gpgpu_abi.h"
-#if TU_STAGE >= 17
-#include "tu_engine_abi.h"
-#endif
+#include "../../../shared/riscv_iommu_abi.h"
 
-#ifndef TU_STAGE
-#error "TU_STAGE is required"
-#endif
 
 #define TYPE_TU_DEVICE "tu-device"
+#define TU_BAR0_SIZE (1U << 20)
+#define TU_BAR2_SIZE (4ULL << 30)
+#define TU_BAR4_SIZE (1U << 16)
+#define TU_STAGE_VERSION (0x54550000U | TU_STAGE)
+#define TU_GUEST_RAM_BASE 0x80200000ULL
+#define TU_GUEST_RAM_END (TU_GUEST_RAM_BASE + 128ULL * 1024 * 1024)
+#define TU_DMA_PAGE 4096U
 
 OBJECT_DECLARE_SIMPLE_TYPE(TuDeviceState, TU_DEVICE)
 
 struct TuDeviceState {
     PCIDevice parent_obj;
-    /* TODO S01: add control, VRAM and doorbell MemoryRegion objects. */
+    MemoryRegion control;
+    MemoryRegion vram;
+    MemoryRegion doorbell;
+    uint32_t unsupported_writes;
+    QEMUBH *ring_bh;
+    uint8_t *vram_ptr;
+    uint64_t ring_base;
+    uint64_t completed_seq;
+    uint64_t fault_seq;
+    uint64_t last_seq;
+    uint32_t ring_size;
+    uint32_t ring_head;
+    uint32_t ring_tail;
+    uint32_t ring_ctrl;
+    uint32_t irq_enable;
+    uint32_t irq_status;
+    uint32_t error_status;
+    uint32_t reset_generation;
+    bool ring_faulted;
+    uint8_t dma_page[TU_DMA_PAGE];
+};
+
+static void tu_update_intx(TuDeviceState *card)
+{
+    if(card->irq_status & card->irq_enable)
+    {
+        pci_irq_assert(PCI_DEVICE(card));
+    } else {
+        pci_irq_deassert(PCI_DEVICE(card));
+    }
+}
+
+static void tu_fault(TuDeviceState *card, uint32_t error, uint64_t seqno)
+{
+    card->error_status |= error;
+    card->fault_seq = seqno;
+    card->ring_faulted = true;
+    card->irq_status |= GPGPU_IRQ_ERROR;
+    tu_update_intx(card);
+}
+
+static bool tu_ring_configured(const TuDeviceState *card)
+{
+    uint64_t bytes = (uint64_t)card->ring_size * GPGPU_CMD_SIZE;
+
+    return (card->ring_ctrl & GPGPU_RING_ENABLE) &&
+           card->ring_size >= GPGPU_RING_MIN_ENTRIES &&
+           card->ring_size <= GPGPU_RING_MAX_ENTRIES &&
+           !(card->ring_size & (card->ring_size - 1U)) &&
+           !(card->ring_base & (GPGPU_CMD_SIZE - 1U)) &&
+           card->ring_base <= TU_BAR2_SIZE &&
+           bytes <= TU_BAR2_SIZE - card->ring_base;
+}
+
+static bool tu_dma_command(TuDeviceState *card, const GPGPUCommand *command)
+{
+    uint64_t guest = command->kernel_addr;
+    uint64_t offset = command->kernel_args;
+    uint32_t bytes = command->grid_dim[0];
+    uint32_t flags = command->flags;
+    MemTxResult result;
+
+    if (command->version != GPGPU_CMD_VERSION ||
+        command->opcode != GPGPU_CMD_DMA ||
+        command->seqno <= card->last_seq ||
+        (flags & ~GPGPU_CMD_FLAG_DMA_FROM_VRAM) ||
+        command->grid_dim[1] || command->grid_dim[2] ||
+        command->block_dim[0] || command->block_dim[1] ||
+        command->block_dim[2] || command->shared_mem_size ||
+        !bytes || bytes > TU_DMA_PAGE ||
+#if TU_IOMMU
+        guest < RV_IOMMU_IOVA_BASE ||
+        guest >= RV_IOMMU_IOVA_BASE + RV_IOMMU_IOVA_SIZE ||
+        bytes > RV_IOMMU_IOVA_BASE + RV_IOMMU_IOVA_SIZE - guest ||
+#else
+        guest < TU_GUEST_RAM_BASE || guest >= TU_GUEST_RAM_END ||
+        bytes > TU_GUEST_RAM_END - guest ||
+#endif
+        bytes > TU_DMA_PAGE - (guest & (TU_DMA_PAGE - 1U)) ||
+        offset > TU_BAR2_SIZE || bytes > TU_BAR2_SIZE - offset ||
+        (offset < card->ring_base +
+                  (uint64_t)card->ring_size * GPGPU_CMD_SIZE &&
+         offset + bytes > card->ring_base) ||
+        !(pci_get_word(PCI_DEVICE(card)->config + PCI_COMMAND) &
+          PCI_COMMAND_MASTER)) {
+        return false;
+    }
+    if (flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM) {
+        memcpy(card->dma_page, card->vram_ptr + offset, bytes);
+        result = pci_dma_write(PCI_DEVICE(card), guest, card->dma_page, bytes);
+    } else {
+        result = pci_dma_read(PCI_DEVICE(card), guest, card->dma_page, bytes);
+        if (result == MEMTX_OK) {
+            memcpy(card->vram_ptr + offset, card->dma_page, bytes);
+        }
+    }
+    return result == MEMTX_OK;
+}
+
+static void tu_ring_tick(void *opaque)
+{
+    TuDeviceState *card = opaque;
+
+    if (card->ring_faulted || !tu_ring_configured(card) ||
+        (uint32_t)(card->ring_tail - card->ring_head) >
+            card->ring_size) {
+        if (!card->ring_faulted) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+        }
+        return;
+    }
+    while (card->ring_head != card->ring_tail) {
+        GPGPUCommand command;
+        uint64_t at = card->ring_base +
+                      (card->ring_head & (card->ring_size - 1U)) *
+                      GPGPU_CMD_SIZE;
+
+        memcpy(&command, card->vram_ptr + at, sizeof(command));
+        card->ring_head++;
+        if (command.opcode == GPGPU_CMD_DMA) {
+            if (!tu_dma_command(card, &command)) {
+                tu_fault(card, GPGPU_ERR_DMA_FAULT, command.seqno);
+                return;
+            }
+            card->irq_status |= GPGPU_IRQ_DMA_DONE;
+        } else {
+            tu_fault(card, GPGPU_ERR_INVALID_CMD, command.seqno);
+            return;
+        }
+        card->last_seq = command.seqno;
+        card->completed_seq = command.seqno;
+        tu_update_intx(card);
+    }
+}
+
+static void tu_reset(TuDeviceState *card)
+{
+    qemu_bh_cancel(card->ring_bh);
+    card->ring_base = 0;
+    card->ring_size = 0;
+    card->ring_head = 0;
+    card->ring_tail = 0;
+    card->ring_ctrl = 0;
+    card->completed_seq = 0;
+    card->fault_seq = 0;
+    card->last_seq = 0;
+    card->irq_status = 0;
+    card->irq_enable = 0;
+    card->error_status = 0;
+    card->ring_faulted = false;
+    card->reset_generation++;
+    tu_update_intx(card);
+}
+
+static uint64_t tu_control_read(void *opaque, hwaddr address, unsigned size)
+{
+    TuDeviceState *card = opaque;
+
+    (void)size;
+    switch (address) {
+    case GPGPU_REG_DEV_ID:
+        return GPGPU_DEV_ID_VALUE;
+    case GPGPU_REG_DEV_VERSION:
+        return TU_STAGE_VERSION;
+    case GPGPU_REG_DEV_CAPS:
+        return 0; /* No extension capability bits are defined for these stages. */
+    case GPGPU_REG_VRAM_SIZE_LO:
+        return (uint32_t)TU_BAR2_SIZE;
+    case GPGPU_REG_VRAM_SIZE_HI:
+        return (uint32_t)(TU_BAR2_SIZE >> 32);
+    case GPGPU_REG_ERROR_STATUS:
+        return card->error_status;
+    case GPGPU_REG_GLOBAL_STATUS:
+        return card->ring_faulted ? GPGPU_STATUS_ERROR : GPGPU_STATUS_READY;
+    case GPGPU_REG_IRQ_ENABLE:
+        return card->irq_enable;
+    case GPGPU_REG_IRQ_STATUS:
+        return card->irq_status;
+    case GPGPU_REG_RING_BASE_LO:
+        return (uint32_t)card->ring_base;
+    case GPGPU_REG_RING_BASE_HI:
+        return (uint32_t)(card->ring_base >> 32);
+    case GPGPU_REG_RING_SIZE:
+        return card->ring_size;
+    case GPGPU_REG_RING_HEAD:
+        return card->ring_head;
+    case GPGPU_REG_RING_TAIL:
+        return card->ring_tail;
+    case GPGPU_REG_RING_CTRL:
+        return card->ring_ctrl;
+    case GPGPU_REG_COMPLETED_SEQ_LO:
+        return (uint32_t)card->completed_seq;
+    case GPGPU_REG_COMPLETED_SEQ_HI:
+        return (uint32_t)(card->completed_seq >> 32);
+    case GPGPU_REG_FAULT_SEQ_LO:
+        return (uint32_t)card->fault_seq;
+    case GPGPU_REG_FAULT_SEQ_HI:
+        return (uint32_t)(card->fault_seq >> 32);
+         case GPGPU_REG_RESET_GENERATION:
+        return card->reset_generation;
+    default:
+        return 0;
+    }
+}
+
+static void tu_control_write(void *opaque, hwaddr address,
+                             uint64_t value, unsigned size)
+{
+    TuDeviceState *card = opaque;
+    uint32_t word = value;
+
+    (void)size;
+    switch (address) {
+    case GPGPU_REG_GLOBAL_CTRL:
+        if (word & GPGPU_CTRL_RESET) {
+            tu_reset(card);
+        }
+        break;
+    case GPGPU_REG_IRQ_ENABLE:
+        card->irq_enable = word & (GPGPU_IRQ_DMA_DONE | GPGPU_IRQ_ERROR
+                                   );
+        tu_update_intx(card);
+        break;
+    case GPGPU_REG_IRQ_ACK:
+        card->irq_status &= ~word;
+        tu_update_intx(card);
+        break;
+    case GPGPU_REG_RING_BASE_LO:
+        if ((card->ring_ctrl & GPGPU_RING_ENABLE) &&
+            (uint32_t)card->ring_base != word) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+            break;
+        }
+        card->ring_base = (card->ring_base & 0xffffffff00000000ULL) | word;
+        break;
+    case GPGPU_REG_RING_BASE_HI:
+        if ((card->ring_ctrl & GPGPU_RING_ENABLE) &&
+            (uint32_t)(card->ring_base >> 32) != word) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+            break;
+        }
+                card->ring_base = (card->ring_base & 0xffffffffULL) |
+                          ((uint64_t)word << 32);
+        break;
+    case GPGPU_REG_RING_SIZE:
+        if ((card->ring_ctrl & GPGPU_RING_ENABLE) &&
+            card->ring_size != word) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+            break;
+        }
+        card->ring_size = word;
+        break;
+    case GPGPU_REG_RING_TAIL:
+        if (!tu_ring_configured(card) ||
+            (uint32_t)(card->ring_tail - card->ring_head) >
+                card->ring_size ||
+            (uint32_t)(word - card->ring_tail) > 0x7fffffffU ||
+            (uint32_t)(word - card->ring_tail) >
+                card->ring_size -
+                (uint32_t)(card->ring_tail - card->ring_head)) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+            break;
+        }
+        card->ring_tail = word;
+        break;
+    case GPGPU_REG_RING_CTRL:
+        if ((card->ring_ctrl & GPGPU_RING_ENABLE) &&
+            word != card->ring_ctrl) {
+            tu_fault(card, GPGPU_ERR_RING_FAULT, 0);
+            break;
+        }
+        card->ring_ctrl = word & GPGPU_RING_ENABLE;
+        break;
+    default:
+        tu_fault(card, GPGPU_ERR_INVALID_CMD, 0);
+        break;
+    }
+}
+
+static void tu_doorbell_write(void *opaque, hwaddr address,
+                              uint64_t value, unsigned size)
+{
+    TuDeviceState *card = opaque;
+
+    if (address || size != 4 || value != 1 ||
+        !tu_ring_configured(card) || card->ring_faulted ||
+        (uint32_t)(card->ring_tail - card->ring_head) > card->ring_size) {
+        tu_fault(card, GPGPU_ERR_RING_FAULT | GPGPU_ERR_INVALID_CMD, 0);
+        return;
+    }
+    qemu_bh_schedule(card->ring_bh);
+}
+
+
+static const MemoryRegionOps tu_control_ops = {
+    .read = tu_control_read,
+    .write = tu_control_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static uint64_t tu_unbacked_read(void *opaque, hwaddr address, unsigned size)
+{
+    (void)opaque;
+    (void)address;
+    (void)size;
+    return 0;
+}
+
+static const MemoryRegionOps tu_doorbell_ops = {
+    .read = tu_unbacked_read,
+    .write = tu_doorbell_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
 static void tu_device_realize(PCIDevice *pdev, Error **errp)
 {
-    (void)pdev;
-    /* TODO S01: register BAR0/BAR2/BAR4 using the current PCI identity.
-     * TODO S02: back BAR2 with sparse 4 GiB RAM and expose limited MMIO.
-     * TODO S03: consume 64-byte descriptors, validate physical DMA, and
-     * publish fence plus INTx only after actual transfer completion.
-     * TODO S04: execute the uploaded RV32 program across one 32-lane warp.
-     * TODO U05: group active lanes by PC and retire split paths.
-     * TODO U06: maintain per-CTA shared state and warp barrier generations.
-     * TODO U26: translate both ends of D2D before touching the VRAM span.
-     * TODO U27: admit into a bounded dual-engine window and retire the
-     * contiguous global prefix without erasing per-engine timelines; retain
-     * the actual window high-water and strict completed trace overlap for
-     * each Reset generation without replacing direct BUSY checks.
-     * TODO U34: keep each CTA/Warp state across Managed WAITING, publish a
-     * generation/seq/context/page/access token, and resume only after a
-     * fault-owned leaf invalidate; reset/abort must wake sleepers.
-     * TODO U35: provide bounded 4 KiB token-owned H2D DMA outside the
-     * command Ring; reject stale, foreign and non-Managed targets. */
-    error_setg(errp, "TU TODO S01/S02/S03/S04/U05/U06 device BAR and ring registration");
+    TuDeviceState *card = TU_DEVICE(pdev);
+
+    memory_region_init_io(&card->control, OBJECT(card), &tu_control_ops,
+                          card, "tu-control", TU_BAR0_SIZE);
+    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64, &card->control);
+
+    /* QEMU allocates sparse/lazy RAM; do not memset the 4 GiB BAR. */
+    if (!memory_region_init_ram(&card->vram, OBJECT(card), "tu-vram",
+                                TU_BAR2_SIZE, errp)) {
+        return;
+    }
+    card->vram_ptr = memory_region_get_ram_ptr(&card->vram);
+    card->ring_bh = qemu_bh_new(tu_ring_tick, card);
+    pci_register_bar(pdev, 2, PCI_BASE_ADDRESS_SPACE_MEMORY |
+                     PCI_BASE_ADDRESS_MEM_TYPE_64 |
+                     PCI_BASE_ADDRESS_MEM_PREFETCH, &card->vram);
+
+    memory_region_init_io(&card->doorbell, OBJECT(card), &tu_doorbell_ops,
+                          card, "tu-doorbell", TU_BAR4_SIZE);
+    pci_register_bar(pdev, 4, PCI_BASE_ADDRESS_SPACE_MEMORY,
+                     &card->doorbell);
+    pdev->config[PCI_INTERRUPT_PIN] = 1;
 }
+
+static void tu_device_exit(PCIDevice *pdev)
+{
+    TuDeviceState *card = TU_DEVICE(pdev);
+
+    qemu_bh_cancel(card->ring_bh);
+    qemu_bh_delete(card->ring_bh);
+    card->ring_bh = NULL;
+    pci_irq_deassert(pdev);
+}
+
 
 static void tu_device_class_init(ObjectClass *klass, const void *data)
 {
@@ -53,11 +387,12 @@ static void tu_device_class_init(ObjectClass *klass, const void *data)
 
     (void)data;
     pci->realize = tu_device_realize;
+    pci->exit = tu_device_exit;
     pci->vendor_id = GPGPU_VENDOR_ID;
     pci->device_id = GPGPU_DEVICE_ID;
     pci->revision = 1;
     pci->class_id = PCI_CLASS_DISPLAY_3D;
-    device->desc = "RVOS staged development endpoint (unfinished)";
+    device->desc = "RVOS staged development GPGPU endpoint";
 }
 
 static const TypeInfo tu_device_type = {

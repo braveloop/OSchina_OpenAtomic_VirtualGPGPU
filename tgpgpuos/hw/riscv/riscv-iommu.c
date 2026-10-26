@@ -441,6 +441,11 @@ static int riscv_iommu_spa_fetch(RISCVIOMMUState *s, RISCVIOMMUContext *ctx,
             break;                /* Invalid PTE */
         } else if (!(pte & (PTE_R | PTE_W | PTE_X))) {
             base = PPN_PHYS(ppn); /* Inner PTE, continue walking */
+        } else if (pass == S_STAGE &&
+                   !(ctx->tc & RISCV_IOMMU_DC_TC_PDTV) &&
+                   ctx->process_id == RISCV_IOMMU_NOPROCID &&
+                   !(pte & PTE_U)) {
+            break; /* Device-context-only DMA uses User privilege. */
         } else if ((pte & (PTE_R | PTE_W | PTE_X)) == PTE_W) {
             break;                /* Reserved leaf PTE flags: PTE_W */
         } else if ((pte & (PTE_R | PTE_W | PTE_X)) == (PTE_W | PTE_X)) {
@@ -1646,7 +1651,7 @@ done:
     if (fault) {
         unsigned ttype = RISCV_IOMMU_FQ_TTYPE_PCIE_ATS_REQ;
 
-        if (iotlb->perm & IOMMU_RW) {
+        if (iotlb->perm & IOMMU_WO) {
             ttype = RISCV_IOMMU_FQ_TTYPE_UADDR_WR;
         } else if (iotlb->perm & IOMMU_RO) {
             ttype = RISCV_IOMMU_FQ_TTYPE_UADDR_RD;

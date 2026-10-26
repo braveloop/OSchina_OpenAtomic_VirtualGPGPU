@@ -52,7 +52,7 @@ int tu_pool_drop_owner(TuTask *owner)
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 30
+#if TU_UNIT >= 18
 int tu_pool_free_async_prepare(TuTask *owner, u64 context_handle,
                                 u64 pool_handle, u64 block_handle,
                                 TuPoolFreeToken *token)

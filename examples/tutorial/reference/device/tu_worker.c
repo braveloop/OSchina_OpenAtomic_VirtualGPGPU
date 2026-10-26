@@ -69,7 +69,7 @@ void tu_worker_fault_stop(TuWorkerPool *pool)
 }
 #endif
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
 typedef struct TuWorkerWaitContext {
     TuWorkerPool *pool;
     uint32_t worker;
@@ -170,7 +170,9 @@ bool tu_worker_wait_resume(TuWorkerPool *pool, uint32_t token, bool abort)
         } else {
             TuVmRun probe = {.vram = pool->vram,
                              .vram_size = pool->vram_size,
+#if TU_HAS_LOCKED_VRAM
                              .memory = pool->memory,
+#endif
                              .snapshot = &pool->vm_snapshot};
             uint64_t physical;
 
@@ -221,7 +223,7 @@ static void *tu_worker_thread(void *opaque)
         TuVmFault vm_fault = {0};
         TuVmCounts vm_counts = {0};
         TuVmRun vm;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
         TuWorkerWaitContext wait_context = {.pool = pool, .worker = id};
 #endif
 #endif
@@ -256,7 +258,7 @@ static void *tu_worker_thread(void *opaque)
         vm = (TuVmRun) {
             .vram = pool->vram,
             .vram_size = pool->vram_size,
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
             .memory = pool->memory,
 #endif
             .snapshot = &snapshot,
@@ -267,7 +269,7 @@ static void *tu_worker_thread(void *opaque)
             .fast_cache = &pool->fast_cache[id],
             .reset_generation = pool->reset_generation,
 #endif
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
             .wait_opaque = &wait_context,
             .wait_fault = tu_worker_wait_fault,
 #endif
@@ -365,7 +367,7 @@ static void *tu_worker_thread(void *opaque)
 
 void tu_worker_init(TuWorkerPool *pool, uint8_t *vram, uint64_t vram_size,
                     QEMUBH *done_bh
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
                     , TuMemory *memory
 #endif
 #if TU_STAGE >= 22
@@ -377,7 +379,7 @@ void tu_worker_init(TuWorkerPool *pool, uint8_t *vram, uint64_t vram_size,
     pool->vram = vram;
     pool->vram_size = vram_size;
     pool->done_bh = done_bh;
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     pool->memory = memory;
 #endif
 #if TU_STAGE >= 22
@@ -403,8 +405,11 @@ bool tu_worker_submit(TuWorkerPool *pool, const GPGPUCommand *command
 #if TU_STAGE >= 14
                       , const TuVmSnapshot *snapshot
 #endif
+#if TU_STAGE >= 17 || TU_HAS_UNIT_22
+                      , uint32_t reset_generation
+#endif
 #if TU_STAGE >= 17
-                      , uint32_t reset_generation, uint64_t engine_seq
+                      , uint64_t engine_seq
 #endif
                       )
 {
@@ -447,7 +452,7 @@ bool tu_worker_submit(TuWorkerPool *pool, const GPGPUCommand *command
         pool->reset_cancel_observed = false;
         memset(&pool->stats, 0, sizeof(pool->stats));
         pool->dispatch_generation = qatomic_read(&pool->work_generation);
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
         pool->reset_generation = reset_generation;
         pool->wait_fault = (TuWorkerWaitFault){0};
         pool->wait_resumed = false;
@@ -515,7 +520,7 @@ void tu_worker_reset(TuWorkerPool *pool)
 #if TU_STAGE >= 14
     memset(&pool->vm_fault, 0, sizeof(pool->vm_fault));
     memset(&pool->vm_counts, 0, sizeof(pool->vm_counts));
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     pool->wait_fault = (TuWorkerWaitFault){0};
     pool->wait_resumed = false;
     pool->wait_invalidated = false;

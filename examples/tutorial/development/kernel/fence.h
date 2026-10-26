@@ -17,7 +17,7 @@ int tu_fence_input_acquire(TuTask *owner, u64 handle,
 void tu_fence_input_put(TuFence *token);
 void tu_fence_abort_reserved(TuFence *token);
 void tu_fence_arm_ring(TuFence *token, TuRing *ring, u64 seqno);
-#if TU_UNIT >= 27
+#if TU_UNIT >= 36
 void tu_fence_arm_engine(TuFence *token, TuRing *ring,
                           const TuEngineTicket *ticket);
 #endif

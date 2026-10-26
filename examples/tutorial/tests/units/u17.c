@@ -1,722 +1,984 @@
+#include "bo.h"
+#include "context.h"
+#include "gpuva.h"
 #include "gpu_vm.h"
-#include "fence.h"
-#include "uapi.h"
+#include "module.h"
+#include "pin.h"
+#include "pool.h"
+#include "primary.h"
+#include "stream.h"
+#include "task.h"
 #include "tu_contract.h"
+#include "uapi.h"
 #include <rvos/mmio.h>
 
-extern const u8 tu_gpu_bind_dependency_start[];
-extern const u8 tu_gpu_bind_dependency_end[];
+#define U17_PAGE 65536ULL
+#define U17_REQUEST_RO 0x900000ULL
+#define U17_REQUEST_RW 0x901000ULL
+#define U17_PROGRESS_LIMIT 20000000U
 
-#define U17_WORDS 512U
-#define U17_PAGE64K 65536ULL
+typedef struct TuU29Block {
+    u64 handle;
+    u64 bo;
+    u64 offset;
+    u64 va;
+} TuU29Block;
 
-typedef struct TuU17Fixture {
+typedef struct TuU29Fixture {
     TuTask owner;
+    TuTask foreign;
     DmaBuffer bounce;
+    u64 request_ro_page;
+    u64 request_rw_page;
     u64 context;
-    u64 bo[5];
-    u64 va[4];
-    u32 card;
-} TuU17Fixture;
+    u64 stream;
+    u32 generation;
+} TuU29Fixture;
 
-/* One hart runs fixed units serially; keep the 2 KiB DMA image off its stack. */
-static u32 tu_u17_words[U17_WORDS];
+static TuU29Fixture tu_u29_fixture;
 
-static int fail(const char *phase, u32 card, int status)
+typedef struct TuU29Peer {
+    TuTask owner;
+    u64 context;
+    u64 bo;
+    u32 generation;
+} TuU29Peer;
+
+static TuU29Peer tu_u29_peers[6];
+
+extern const u8 tu_gpu_stream_add_start[], tu_gpu_stream_add_end[];
+
+static int fail(const char *phase, int status)
 {
     tu_puts("TU U17 FAIL phase=");
     tu_puts(phase);
-    tu_puts(" card/status=");
-    tu_print_dec(card);
-    tu_puts("/");
+    tu_puts(" status=");
     tu_print_hex((u64)(long)status);
     tu_puts("\n");
     return -1;
 }
 
-static int copy(TuU17Fixture *fixture, u32 object, void *buffer,
-                u32 bytes, bool from_vram)
+static void header(TuUapiHeader *value, u32 bytes)
+{
+    value->version = TU_UAPI_VERSION;
+    value->size = bytes;
+    value->reserved[0] = value->reserved[1] = 0;
+}
+
+static u8 pattern(u32 block, u32 byte, u32 round)
+{
+    return (u8)(0x27U + block * 17U + round * 31U +
+                byte * 7U + (byte >> 8));
+}
+
+static u32 generation(u32 card)
+{
+    volatile u32 *mmio = (volatile u32 *)tu_devices[card].bar[0].addr;
+
+    return mmio[GPGPU_REG_RESET_GENERATION / sizeof(u32)];
+}
+
+static int setup(TuU29Fixture *fixture)
+{
+    u64 root = 0;
+
+    memset(fixture, 0, sizeof(*fixture));
+    fixture->owner.slot = 0U;
+    fixture->owner.generation = 0x2700U;
+    fixture->foreign.slot = 1U;
+    fixture->foreign.generation = 0x2701U;
+    if (tu_task_allocate_page(&fixture->owner, TU_PAGE_TABLE,
+                              &root) != 0)
+        return fail("root", -1);
+    fixture->owner.user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
+    if (tu_task_allocate_page(&fixture->owner, TU_PAGE_USER,
+                              &fixture->request_ro_page) != 0 ||
+        tu_task_allocate_page(&fixture->owner, TU_PAGE_USER,
+                              &fixture->request_rw_page) != 0 ||
+        tu_task_map_page(&fixture->owner, U17_REQUEST_RO,
+                         fixture->request_ro_page, PTE_U | PTE_R) != 0 ||
+        tu_task_map_page(&fixture->owner, U17_REQUEST_RW,
+                         fixture->request_rw_page,
+                         PTE_U | PTE_R | PTE_W) != 0 ||
+        tu_context_create(&fixture->owner, 0U,
+                           &fixture->context) != TU_UAPI_OK ||
+        dma_alloc_pages(0, &fixture->bounce) != 0)
+        return fail("fixture", -1);
+    fixture->generation = generation(0U);
+    return 0;
+}
+
+static int transfer_owner(TuU29Fixture *fixture, TuTask *owner,
+                          u64 context, u64 bo, u64 offset,
+                          bool from_vram)
 {
     TuBoTransfer transfer = {0};
-    u8 *page = fixture->bounce.cpu_addr;
-    u8 *data = buffer;
-    int status;
+    int status = tu_bo_transfer_begin(owner, context,
+                                      bo, offset,
+                                      fixture->bounce.phys_addr, 4096U,
+                                      from_vram, &transfer);
 
-    if (object >= 5U || !page || !buffer || !bytes ||
-        bytes > TU_DMA_PAGE_BYTES)
-        return fail("copy-args", fixture->card, -1);
-    if (!from_vram)
-        for (u32 i = 0; i < bytes; ++i)
-            page[i] = data[i];
-    status = tu_bo_transfer_begin(&fixture->owner, fixture->context,
-                                  fixture->bo[object], 0U,
-                                  fixture->bounce.phys_addr, bytes,
-                                  from_vram, &transfer);
     if (status != TU_UAPI_OK)
-        return fail("copy-begin", fixture->card, status);
-    status = tu_bo_transfer_wait(&transfer);
-    if (!transfer.quiet)
-        panic("tutorial U17 DMA page not quiet");
-    tu_bo_transfer_end(&transfer);
-    if (status != TU_UAPI_OK)
-        return fail("copy-wait", fixture->card, status);
-    if (from_vram)
-        for (u32 i = 0; i < bytes; ++i)
-            data[i] = page[i];
-    return 0;
-}
-
-static int setup(TuU17Fixture *fixture, u32 card)
-{
-    static const u32 permissions[4] = {
-        TU_VM_ACCESS_X, TU_VM_ACCESS_R, TU_VM_ACCESS_W,
-        TU_VM_ACCESS_R,
-    };
-    u32 code_bytes = (u32)(tu_gpu_bind_dependency_end -
-                            tu_gpu_bind_dependency_start);
-    int status;
-
-    fixture->card = card;
-    fixture->owner.slot = 0U;
-    fixture->owner.generation = 0x1700U + card;
-    status = tu_context_create(&fixture->owner, card,
-                                &fixture->context);
-    if (status != TU_UAPI_OK)
-        return fail("context", card, status);
-    if (dma_alloc_pages(0, &fixture->bounce) != 0)
-        return fail("bounce", card, -1);
-    for (u32 i = 0; i < 5U; ++i) {
-        status = tu_bo_create(&fixture->owner, fixture->context,
-                              U17_PAGE64K, &fixture->bo[i]);
-        if (status != TU_UAPI_OK)
-            return fail("bo", card, status);
-        if (i == 4U)
-            continue; /* Unmapped BO proves execution hold blocks BO DMA. */
-        status = tu_gpuva_reserve(&fixture->owner, fixture->context,
-                                  (u64)(i + 1U) << 16, U17_PAGE64K,
-                                  &fixture->va[i]);
-        if (status != TU_UAPI_OK ||
-            fixture->va[i] != ((u64)(i + 1U) << 16))
-            return fail("va", card, status);
-        if (i == 3U)
-            continue; /* The asynchronous batch will install this mapping. */
-        status = tu_gpu_vm_map(&fixture->owner, fixture->context,
-                               fixture->va[i], fixture->bo[i], 0,
-                               U17_PAGE64K, permissions[i]);
-        if (status != TU_UAPI_OK)
-            return fail("map", card, status);
-    }
-    if (!code_bytes || code_bytes > TU_DMA_PAGE_BYTES ||
-        (code_bytes & 3U) ||
-        copy(fixture, 0U, (void *)tu_gpu_bind_dependency_start,
-              code_bytes, false) != 0)
-        return fail("blob", card, -1);
-    return 0;
-}
-
-static int cleanup(TuU17Fixture *fixture)
-{
-    if (tu_gpu_vm_async_cancel_owner(&fixture->owner) != TU_UAPI_OK ||
-        tu_fence_drop_owner(&fixture->owner) != TU_UAPI_OK ||
-        tu_gpu_vm_drop_owner(&fixture->owner) != TU_UAPI_OK ||
-        tu_gpuva_drop_owner(&fixture->owner) != TU_UAPI_OK ||
-        tu_bo_drop_owner(&fixture->owner) != TU_UAPI_OK)
-        return fail("cleanup-objects", fixture->card, -1);
-    if (fixture->context &&
-        tu_context_destroy(&fixture->owner,
-                            fixture->context) != TU_UAPI_OK)
-        return fail("cleanup-context", fixture->card, -1);
-    if (fixture->bounce.cpu_addr)
-        dma_free_pages(&fixture->bounce);
-    return 0;
-}
-
-static u32 data_value(u32 card, u32 index)
-{
-    return card * 10000U + index * 7U + 31U;
-}
-
-static int upload(TuU17Fixture *fixture, u32 round, u32 mode)
-{
-    u32 args[4] = {(u32)fixture->va[2], (u32)fixture->va[3],
-                   round, mode};
-
-    for (u32 i = 0; i < U17_WORDS; ++i)
-        tu_u17_words[i] = data_value(fixture->card, i);
-    if (copy(fixture, 1U, args, sizeof(args), false) != 0 ||
-        copy(fixture, 3U, tu_u17_words, sizeof(tu_u17_words), false) != 0)
-        return fail("upload", fixture->card, -1);
-    for (u32 i = 0; i < U17_WORDS; ++i)
-        tu_u17_words[i] = 0xdeadbeefU;
-    if (copy(fixture, 2U, tu_u17_words,
-              sizeof(tu_u17_words), false) != 0)
-        return fail("upload-sentinel", fixture->card, -1);
-    return 0;
-}
-
-static int values(TuU17Fixture *fixture, u32 round, u32 mode)
-{
-    if (copy(fixture, 2U, tu_u17_words,
-              sizeof(tu_u17_words), true) != 0)
-        return fail("readback", fixture->card, -1);
-    for (u32 i = 0; i < U17_WORDS; ++i) {
-        u32 cta = i >> 5;
-        u32 lane = i & 31U;
-        u32 expected = mode == 0U ?
-            512U * (lane + cta + round + 1U) + i :
-            data_value(fixture->card, i) + i + round;
-
-        if (tu_u17_words[i] == expected)
-            continue;
-        tu_puts("TU U17 VALUE index/actual/expected=");
-        tu_print_dec(i);
-        tu_puts("/");
-        tu_print_hex(tu_u17_words[i]);
-        tu_puts("/");
-        tu_print_hex(expected);
-        tu_puts("\n");
-        return fail("value", fixture->card, -1);
-    }
-    return 0;
-}
-
-typedef struct TuU17Peer {
-    TuTask owner;
-    u64 context;
-    u64 bo;
-    u64 va;
-    u32 slot;
-    bool live;
-} TuU17Peer;
-
-static int peer_setup(TuU17Peer *peer, u32 card)
-{
-    TuContext *context;
-    int status;
-
-    peer->owner.slot = 1U;
-    peer->owner.generation = 0x1780U + card;
-    status = tu_context_create(&peer->owner, card, &peer->context);
-    if (status != TU_UAPI_OK)
-        return fail("peer-context", card, status);
-    peer->live = true;
-    status = tu_context_resolve(&peer->owner, peer->context, &context);
-    if (status != TU_UAPI_OK)
-        return fail("peer-resolve", card, status);
-    peer->slot = tu_context_slot(context);
-    status = tu_bo_create(&peer->owner, peer->context,
-                          U17_PAGE64K, &peer->bo);
-    if (status != TU_UAPI_OK)
-        return fail("peer-bo", card, status);
-    status = tu_gpuva_reserve(&peer->owner, peer->context,
-                              0x80000ULL, U17_PAGE64K, &peer->va);
-    if (status != TU_UAPI_OK)
-        return fail("peer-va", card, status);
-    status = tu_gpu_vm_map(&peer->owner, peer->context,
-                           peer->va, peer->bo, 0, U17_PAGE64K,
-                           TU_VM_ACCESS_R);
-    return status == TU_UAPI_OK ? 0 : fail("peer-map", card, status);
-}
-
-static int peer_drop(TuU17Peer *peer, u32 card)
-{
-    if (!peer->live)
-        return 0;
-    if (tu_gpu_vm_drop_owner(&peer->owner) != TU_UAPI_OK ||
-        tu_gpuva_drop_owner(&peer->owner) != TU_UAPI_OK ||
-        tu_bo_drop_owner(&peer->owner) != TU_UAPI_OK ||
-        tu_context_destroy(&peer->owner,
-                            peer->context) != TU_UAPI_OK)
-        return fail("peer-drop", card, -1);
-    peer->live = false;
-    return 0;
-}
-
-static u64 read_seq(volatile u32 *regs, u32 low, u32 high)
-{
-    u32 first, lo, last;
-
-    do {
-        first = regs[high / sizeof(u32)];
-        lo = regs[low / sizeof(u32)];
-        last = regs[high / sizeof(u32)];
-    } while (first != last);
-    return ((u64)last << 32) | lo;
-}
-
-/* Trusted primitive witness, not a fabricated U-mode copyout failure. */
-static int rollback_before_arm(TuU17Fixture *fixture,
-                               const TuVmBindOp *operation)
-{
-    volatile u32 *regs = (volatile u32 *)tu_devices[fixture->card].bar[0].addr;
-    TuFence *ticket = NULL;
-    TuRing *ring = tu_bo_device_ring(fixture->card);
-    u64 handle = 0;
-    u64 free_before = tu_bo_free_bytes(fixture->card);
-    u32 tail_before = regs[GPGPU_REG_RING_TAIL / sizeof(u32)];
-    u32 root_before = regs[TU_REG_VM_ROOT_LO / sizeof(u32)];
-    u32 generation_before = regs[TU_REG_VM_GENERATION / sizeof(u32)];
-    u32 control_before = regs[TU_REG_VM_CONTROL / sizeof(u32)];
-    u32 state;
-    int result;
-
-    if (!ring || tu_gpu_vm_async_prepare(&fixture->owner,
-                                          fixture->context, operation, 1U,
-                                          0, &ticket, &handle) !=
-                     TU_UAPI_OK || !ticket || !handle)
-        return fail("rollback-prepare", fixture->card, -1);
-    if (tu_bo_free_bytes(fixture->card) >= free_before ||
-        regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before ||
-        ring->tail != tail_before ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != root_before ||
-        regs[TU_REG_VM_GENERATION / sizeof(u32)] != generation_before ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] != control_before) {
-        tu_gpu_vm_async_rollback(ticket);
-        return fail("rollback-no-dma", fixture->card, -1);
-    }
-    tu_gpu_vm_async_rollback(ticket);
-    if (tu_bo_free_bytes(fixture->card) != free_before ||
-        regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before ||
-        ring->tail != tail_before ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != root_before ||
-        regs[TU_REG_VM_GENERATION / sizeof(u32)] != generation_before ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] != control_before ||
-        tu_fence_query(&fixture->owner, handle, &state, &result) !=
-            TU_UAPI_STALE)
-        return fail("rollback-resources", fixture->card, -1);
-    return 0;
-}
-
-/* Real RO PTE and live owner objects, exercised through the UAPI dispatcher. */
-static int readonly_outer_request(u32 card)
-{
-    static TuTask owner;
-    volatile u32 *regs = (volatile u32 *)tu_devices[card].bar[0].addr;
-    TuVmBindAsync *request;
-    TuVmBindOp *operation;
-    u8 before[sizeof(TuVmBindAsync)];
-    u64 root = 0, readonly = 0, context = 0, bo = 0, va = 0;
-    u64 free_before;
-    u32 tail_before, root_before, gen_before, control_before;
-    int result = -1;
-
-    memset(&owner, 0, sizeof(owner));
-    owner.slot = 1U;
-    owner.generation = 0x17c0U + card;
-    if (tu_context_create(&owner, card, &context) != TU_UAPI_OK ||
-        tu_bo_create(&owner, context, U17_PAGE64K, &bo) != TU_UAPI_OK ||
-        tu_gpuva_reserve(&owner, context, 0x90000ULL,
-                          U17_PAGE64K, &va) != TU_UAPI_OK ||
-        tu_task_allocate_page(&owner, TU_PAGE_TABLE, &root) != 0)
-        goto done;
-    owner.user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
-    if (tu_task_allocate_page(&owner, TU_PAGE_USER, &readonly) != 0 ||
-        tu_task_map_page(&owner, 0x500000ULL, readonly,
-                         PTE_U | PTE_R) != 0)
-        goto done;
-    memset((void *)readonly, 0, PAGE_SIZE);
-    request = (TuVmBindAsync *)readonly;
-    operation = (TuVmBindOp *)(readonly + 0x100U);
-    request->header.version = TU_UAPI_VERSION;
-    request->header.size = sizeof(*request);
-    request->context = context;
-    request->operations = 0x500100ULL;
-    request->count = 1U;
-    operation->operation = TU_VM_BIND_MAP;
-    operation->permissions = TU_VM_ACCESS_R;
-    operation->address = va;
-    operation->bytes = U17_PAGE64K;
-    operation->bo_handle = bo;
-    for (u32 i = 0; i < sizeof(before); ++i)
-        before[i] = ((u8 *)request)[i];
-    free_before = tu_bo_free_bytes(card);
-    tail_before = regs[GPGPU_REG_RING_TAIL / sizeof(u32)];
-    root_before = regs[TU_REG_VM_ROOT_LO / sizeof(u32)];
-    gen_before = regs[TU_REG_VM_GENERATION / sizeof(u32)];
-    control_before = regs[TU_REG_VM_CONTROL / sizeof(u32)];
-    if (tu_uapi_dispatch(&owner, TU_UAPI_ASYNC_VM_BIND,
-                          0x500000ULL, sizeof(*request)) !=
-            TU_UAPI_FAULT ||
-        tu_bo_free_bytes(card) != free_before ||
-        regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != root_before ||
-        regs[TU_REG_VM_GENERATION / sizeof(u32)] != gen_before ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] != control_before)
-        goto done;
-    for (u32 i = 0; i < sizeof(before); ++i)
-        if (((u8 *)request)[i] != before[i])
-            goto done;
-    result = 0;
-done:
-    tu_task_release(&owner);
-    return result == 0 ? 0 : fail("readonly-outer", card, -1);
-}
-
-static int run_card(u32 card)
-{
-    static TuU17Fixture fixture;
-    static TuU17Peer peer;
-    TuVmBindOp op = {0};
-    volatile u32 *regs = (volatile u32 *)tu_devices[card].bar[0].addr;
-    TuRing *ring = tu_bo_device_ring(card);
-    TuContext *context;
-    TuFence *output = NULL;
-    u64 input_handle = 0, output_handle = 0, seqno = 0;
-    u64 old_completed;
-    u32 old_root = 0, old_gen = 0, old_control = 0;
-    u32 accepted_round = 0;
-    u32 state;
-    int fence_result, status = -1, result = -1;
-    bool observed = false;
-
-    memset(&fixture, 0, sizeof(fixture));
-    memset(&peer, 0, sizeof(peer));
-    if (!ring || readonly_outer_request(card) != 0 ||
-        setup(&fixture, card) != 0 ||
-        peer_setup(&peer, card) != 0)
-        goto done;
-    status = tu_context_resolve(&fixture.owner, fixture.context,
-                                &context);
-    if (status != TU_UAPI_OK)
-        goto done;
-    regs[TU_REG_VM_SELECT / sizeof(u32)] = tu_context_slot(context);
-    mmio_mb();
-    if (regs[TU_REG_VM_SELECT / sizeof(u32)] != tu_context_slot(context))
-        goto done;
-    op.operation = TU_VM_BIND_MAP;
-    op.permissions = TU_VM_ACCESS_R;
-    op.address = fixture.va[3];
-    op.bytes = U17_PAGE64K;
-    op.bo_handle = fixture.bo[3];
-    if (rollback_before_arm(&fixture, &op) != 0)
-        goto done;
-    for (u32 round = 0; round < 16U; ++round) {
-        if (upload(&fixture, round, 0U) != 0)
-            goto done;
-        old_root = regs[TU_REG_VM_ROOT_LO / sizeof(u32)];
-        old_gen = regs[TU_REG_VM_GENERATION / sizeof(u32)];
-        old_control = regs[TU_REG_VM_CONTROL / sizeof(u32)];
-        status = tu_gpu_vm_submit_fenced(&fixture.owner,
-                                         fixture.context,
-                                         fixture.va[0], fixture.va[1],
-                                         16U, 32U, 0U,
-                                         &input_handle);
-        if (status != TU_UAPI_OK)
-            goto done;
-        status = tu_fence_observe_ring(&fixture.owner, input_handle);
-        if (status == TU_UAPI_OK) {
-            if (values(&fixture, round, 0U) != 0 ||
-                tu_fence_destroy(&fixture.owner,
-                                  input_handle) != TU_UAPI_OK)
-                goto done;
-            input_handle = 0;
-            continue; /* A real job completed before this attempt's accept. */
-        }
+        return fail("transfer-submit", status);
+    status = TU_UAPI_NOT_READY;
+    for (u32 attempt = 0; attempt < U17_PROGRESS_LIMIT; ++attempt) {
+        status = tu_ring_poll(transfer.ring, transfer.seqno);
         if (status != TU_UAPI_NOT_READY)
-            goto done;
-        status = tu_gpu_vm_async_prepare(&fixture.owner,
-                                         fixture.context, &op, 1U,
-                                         input_handle, &output,
-                                         &output_handle);
-        if (status != TU_UAPI_OK)
-            goto done;
-        tu_gpu_vm_async_arm(output);
-        if (tu_fence_query(&fixture.owner, output_handle, &state,
-                            &fence_result) != TU_UAPI_OK ||
-            state != TU_FENCE_PENDING ||
-            fence_result != TU_UAPI_NOT_READY ||
-            regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != old_root ||
-            regs[TU_REG_VM_GENERATION / sizeof(u32)] != old_gen ||
-            regs[TU_REG_VM_CONTROL / sizeof(u32)] != old_control ||
-            tu_context_destroy(&fixture.owner,
-                                fixture.context) != TU_UAPI_BUSY)
-            goto done;
-        {
-            TuBoTransfer rejected = {0};
-
-            status = tu_bo_transfer_begin(&fixture.owner, fixture.context,
-                                           fixture.bo[4], 0,
-                                           fixture.bounce.phys_addr, 4U,
-                                           false, &rejected);
-            if (status != TU_UAPI_BUSY) {
-                if (rejected.submitted) {
-                    if (tu_bo_transfer_wait(&rejected) != TU_UAPI_OK ||
-                        !rejected.quiet)
-                        panic("tutorial unexpected BO transfer not quiet");
-                    tu_bo_transfer_end(&rejected);
-                }
-                goto done;
-            }
-        }
-        status = tu_fence_observe_ring(&fixture.owner, input_handle);
-        if (status == TU_UAPI_NOT_READY) {
-            observed = true;
-            accepted_round = round;
-            break; /* Return-before is backed by a real post-accept poll. */
-        }
-        if (status != TU_UAPI_OK ||
-            tu_fence_progress() != TU_UAPI_OK ||
-            tu_fence_query(&fixture.owner, output_handle, &state,
-                            &fence_result) != TU_UAPI_OK ||
-            state != TU_FENCE_SUCCEEDED ||
-            values(&fixture, round, 0U) != 0 ||
-            tu_fence_destroy(&fixture.owner,
-                              output_handle) != TU_UAPI_OK ||
-            tu_fence_destroy(&fixture.owner,
-                              input_handle) != TU_UAPI_OK ||
-            tu_gpu_vm_unmap(&fixture.owner, fixture.context,
-                             fixture.va[3], U17_PAGE64K) != TU_UAPI_OK)
-            goto done;
-        output_handle = input_handle = 0;
+            break;
     }
-    if (!observed) {
-        fail("return-before-not-observed", card, -1);
-        goto done;
-    }
-    if (tu_fence_drain_ring(&fixture.owner, input_handle) != TU_UAPI_OK ||
-        tu_fence_query(&fixture.owner, output_handle, &state,
-                        &fence_result) != TU_UAPI_OK ||
-        state != TU_FENCE_PENDING ||
-        peer_drop(&peer, card) != 0)
-        goto done;
-    /* Reuse the retired peer Context slot before A commits its snapshot. */
-    status = tu_context_create(&peer.owner, card, &peer.context);
     if (status != TU_UAPI_OK)
-        goto done;
-    peer.live = true;
-    status = tu_context_resolve(&peer.owner, peer.context, &context);
-    if (status != TU_UAPI_OK || tu_context_slot(context) != peer.slot)
-        goto done;
-    if (tu_fence_progress() != TU_UAPI_OK ||
-        tu_fence_query(&fixture.owner, output_handle, &state,
-                        &fence_result) != TU_UAPI_OK ||
-        state != TU_FENCE_SUCCEEDED ||
-        fence_result != TU_UAPI_OK ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] == old_root ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] !=
-            TU_VM_CONTROL_ENABLE ||
-        tu_gpu_vm_unmap(&peer.owner, peer.context,
-                         0x80000ULL, U17_PAGE64K) != TU_UAPI_INVALID ||
-        tu_gpuva_release(&fixture.owner, fixture.context,
-                          fixture.va[3], U17_PAGE64K) != TU_UAPI_BUSY)
-        goto done;
-    if (values(&fixture, accepted_round, 0U) != 0) {
-        goto done;
-    }
-    if (tu_fence_destroy(&fixture.owner, output_handle) != TU_UAPI_OK ||
-        tu_fence_destroy(&fixture.owner, input_handle) != TU_UAPI_OK)
-        goto done;
-    output_handle = input_handle = 0;
-    if (peer_drop(&peer, card) != 0 ||
-        upload(&fixture, 71U, 1U) != 0)
-        goto done;
-    status = tu_gpu_vm_submit(&fixture.owner, fixture.context,
-                              fixture.va[0], fixture.va[1],
-                              16U, 32U, 0U, &seqno);
-    if (status != TU_UAPI_OK || tu_ring_wait(ring, seqno) != 0 ||
-        values(&fixture, 71U, 1U) != 0)
-        goto done;
-    if (upload(&fixture, 72U, 2U) != 0)
-        goto done;
-    old_completed = read_seq(regs, GPGPU_REG_COMPLETED_SEQ_LO,
-                             GPGPU_REG_COMPLETED_SEQ_HI);
-    status = tu_gpu_vm_submit(&fixture.owner, fixture.context,
-                              fixture.va[0], fixture.va[1],
-                              1U, 32U, 0U, &seqno);
-    if (status != TU_UAPI_OK || tu_ring_wait(ring, seqno) == 0 ||
-        regs[GPGPU_REG_ERROR_STATUS / sizeof(u32)] !=
-            (GPGPU_ERR_KERNEL_FAULT | GPGPU_ERR_PAGE_FAULT) ||
-        regs[TU_REG_VM_FAULT_VA / sizeof(u32)] != fixture.va[3] ||
-        regs[TU_REG_VM_FAULT_ACCESS / sizeof(u32)] != TU_VM_ACCESS_W ||
-        regs[TU_REG_VM_FAULT_REASON / sizeof(u32)] !=
-            TU_VM_REASON_PERMISSION ||
-        read_seq(regs, GPGPU_REG_FAULT_SEQ_LO,
-                  GPGPU_REG_FAULT_SEQ_HI) != seqno ||
-        read_seq(regs, GPGPU_REG_COMPLETED_SEQ_LO,
-                  GPGPU_REG_COMPLETED_SEQ_HI) != old_completed ||
-        tu_ring_init(ring, &tu_devices[card],
-                      TU_RING_OFFSET, TU_RING_ENTRIES) != 0)
-        goto done;
-    result = 0;
-done:
-    if (cleanup(&fixture) != 0 || peer_drop(&peer, card) != 0)
-        result = -1;
-    return result == 0 ? 0 : fail("card", card, status);
+        return fail("transfer-fence", status);
+    transfer.quiet = true;
+    tu_bo_transfer_end(&transfer);
+    return 0;
 }
 
-static int error_busy_attempt(u32 card, u32 round, bool *observed)
+static int transfer(TuU29Fixture *fixture, const TuU29Block *block,
+                    bool from_vram)
 {
-    static TuU17Fixture fixture;
-    volatile u32 *regs = (volatile u32 *)tu_devices[card].bar[0].addr;
-    TuVmBindOp op = {0};
-    TuFence *output = NULL;
-    u64 input_handle = 0, output_handle = 0;
-    u64 free_before = 0;
-    u64 completed_before = 0;
-    u32 root_before = 0, gen_before = 0, control_before = 0;
-    u32 tail_before = 0, state = 0;
-    int fence_result = 0, result = -1, status = -1;
-    bool active_fault = false;
-
-    memset(&fixture, 0, sizeof(fixture));
-    if (setup(&fixture, card) != 0 || upload(&fixture, round, 0U) != 0)
-        goto done;
-    op.operation = TU_VM_BIND_MAP;
-    op.permissions = TU_VM_ACCESS_R;
-    op.address = fixture.va[3];
-    op.bytes = U17_PAGE64K;
-    op.bo_handle = fixture.bo[3];
-    status = tu_gpu_vm_submit_fenced(&fixture.owner, fixture.context,
-                                     fixture.va[0], fixture.va[1],
-                                     16U, 32U, 0U, &input_handle);
-    if (status != TU_UAPI_OK)
-        goto done;
-    status = tu_fence_observe_ring(&fixture.owner, input_handle);
-    if (status == TU_UAPI_OK) {
-        result = values(&fixture, round, 0U);
-        goto done; /* Job was already terminal: not a BUSY witness. */
-    }
-    if (status != TU_UAPI_NOT_READY)
-        goto done;
-    root_before = regs[TU_REG_VM_ROOT_LO / sizeof(u32)];
-    gen_before = regs[TU_REG_VM_GENERATION / sizeof(u32)];
-    control_before = regs[TU_REG_VM_CONTROL / sizeof(u32)];
-    tail_before = regs[GPGPU_REG_RING_TAIL / sizeof(u32)];
-    completed_before = read_seq(regs, GPGPU_REG_COMPLETED_SEQ_LO,
-                                GPGPU_REG_COMPLETED_SEQ_HI);
-    free_before = tu_bo_free_bytes(card);
-    status = tu_gpu_vm_async_prepare(&fixture.owner, fixture.context,
-                                     &op, 1U, input_handle,
-                                     &output, &output_handle);
-    if (status != TU_UAPI_OK)
-        goto done;
-    tu_gpu_vm_async_arm(output);
-    if (regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != root_before ||
-        regs[TU_REG_VM_GENERATION / sizeof(u32)] != gen_before ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] != control_before)
-        goto done;
-    if (!(regs[GPGPU_REG_GLOBAL_STATUS / sizeof(u32)] &
-          GPGPU_STATUS_BUSY)) {
-        /* No fault injected into an already quiet successful dispatch. */
-        if (tu_gpu_vm_async_cancel_owner(&fixture.owner) != TU_UAPI_OK ||
-            tu_fence_drain_ring(&fixture.owner, input_handle) !=
-                TU_UAPI_OK ||
-            values(&fixture, round, 0U) != 0)
-            goto done;
-        result = 0;
-        goto done;
-    }
-    /* The invalid register write is a real device fault, never a fake Fence. */
-    regs[TU_REG_VM_SELECT / sizeof(u32)] = TU_VM_MAX_CONTEXTS;
-    mmio_mb();
-    if (regs[GPGPU_REG_ERROR_STATUS / sizeof(u32)] !=
-            GPGPU_ERR_INVALID_CMD ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != root_before ||
-        regs[TU_REG_VM_GENERATION / sizeof(u32)] != gen_before ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] != control_before ||
-        regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before)
-        goto done;
-    active_fault = (regs[GPGPU_REG_GLOBAL_STATUS / sizeof(u32)] &
-                    (GPGPU_STATUS_ERROR | GPGPU_STATUS_BUSY)) ==
-                   (GPGPU_STATUS_ERROR | GPGPU_STATUS_BUSY);
-    if (active_fault) {
-        TuBoTransfer rejected = {0};
-        int observed_status = tu_fence_observe_ring(&fixture.owner,
-                                                    input_handle);
-        u32 after_status = regs[GPGPU_REG_GLOBAL_STATUS / sizeof(u32)];
-
-        if (observed_status != TU_UAPI_NOT_READY &&
-            observed_status != TU_UAPI_EXECUTION)
-            goto done;
-        if (observed_status == TU_UAPI_EXECUTION &&
-            (after_status & GPGPU_STATUS_BUSY))
-            goto done; /* Terminal while a worker is active releases hold. */
-        if (observed_status == TU_UAPI_EXECUTION ||
-            !(after_status & GPGPU_STATUS_BUSY))
-            active_fault = false; /* Worker quiet won this observation race. */
-        if (active_fault) {
-            if (read_seq(regs, GPGPU_REG_FAULT_SEQ_LO,
-                          GPGPU_REG_FAULT_SEQ_HI) != 0 ||
-                read_seq(regs, GPGPU_REG_COMPLETED_SEQ_LO,
-                          GPGPU_REG_COMPLETED_SEQ_HI) != completed_before ||
-                tu_fence_query(&fixture.owner, output_handle, &state,
-                                &fence_result) != TU_UAPI_OK ||
-                state != TU_FENCE_PENDING ||
-                tu_gpu_vm_unmap(&fixture.owner, fixture.context,
-                                 fixture.va[0], U17_PAGE64K) != TU_UAPI_BUSY)
-                goto done;
-            status = tu_bo_transfer_begin(&fixture.owner, fixture.context,
-                                          fixture.bo[4], 0,
-                                          fixture.bounce.phys_addr, 4U,
-                                          false, &rejected);
-            if (status != TU_UAPI_BUSY || rejected.submitted)
-                goto done;
-        }
-    }
-    if (!active_fault &&
-        tu_gpu_vm_async_cancel_owner(&fixture.owner) != TU_UAPI_OK)
-        goto done;
-    if (tu_ring_init(tu_bo_device_ring(card), &tu_devices[card],
-                      TU_RING_OFFSET, TU_RING_ENTRIES) != 0)
-        goto done;
-    status = tu_fence_observe_ring(&fixture.owner, input_handle);
-    if ((active_fault && status != TU_UAPI_STALE) ||
-        (!active_fault && status == TU_UAPI_NOT_READY) ||
-        (active_fault &&
-         (tu_fence_query(&fixture.owner, input_handle, &state,
-                          &fence_result) != TU_UAPI_OK ||
-          state != TU_FENCE_FAILED || fence_result != TU_UAPI_STALE)) ||
-        tu_fence_progress() != TU_UAPI_OK ||
-        tu_fence_query(&fixture.owner, output_handle, &state,
-                        &fence_result) != TU_UAPI_OK ||
-        state != TU_FENCE_FAILED ||
-        (active_fault && fence_result != TU_UAPI_STALE) ||
-        (!active_fault && fence_result == TU_UAPI_OK) ||
-        regs[TU_REG_VM_ROOT_LO / sizeof(u32)] != 0 ||
-        regs[TU_REG_VM_ROOT_HI / sizeof(u32)] != 0 ||
-        regs[TU_REG_VM_CONTROL / sizeof(u32)] != 0 ||
-        regs[GPGPU_REG_RING_TAIL / sizeof(u32)] != 0 ||
-        tu_bo_free_bytes(card) != free_before)
-        goto done;
-    {
-        TuContext *stale = NULL;
-
-        status = tu_context_acquire(&fixture.owner, fixture.context,
-                                    &stale);
-        if (status == TU_UAPI_OK)
-            tu_context_put(stale);
-        if (status != TU_UAPI_STALE)
-            goto done;
-    }
-    *observed = active_fault;
-    result = 0;
-done:
-    if (cleanup(&fixture) != 0)
-        result = -1;
-    return result == 0 ? 0 : fail("busy-fault", card, status);
+    return transfer_owner(fixture, &fixture->owner, fixture->context,
+                           block->bo, block->offset, from_vram);
 }
 
-static int error_busy_window(u32 card)
+static int fill_block(TuU29Fixture *fixture, const TuU29Block *block,
+                      u32 index, u32 round)
 {
-    bool observed = false;
+    for (u32 byte = 0; byte < 4096U; ++byte)
+        ((u8 *)fixture->bounce.cpu_addr)[byte] = pattern(index, byte, round);
+    return transfer(fixture, block, false);
+}
 
-    for (u32 attempt = 0; attempt < 16U; ++attempt) {
-        if (error_busy_attempt(card, attempt + 101U, &observed) != 0)
+static int check_block(TuU29Fixture *fixture, const TuU29Block *block,
+                       u32 index, u32 round)
+{
+    memset(fixture->bounce.cpu_addr, 0, 4096U);
+    if (transfer(fixture, block, true))
+        return -1;
+    for (u32 byte = 0; byte < 4096U; ++byte)
+        if (((u8 *)fixture->bounce.cpu_addr)[byte] !=
+            pattern(index, byte, round))
+            return fail("block-data", (int)(index * 4096U + byte));
+    return 0;
+}
+
+static int check_copy_destination(TuU29Fixture *fixture,
+                                  const TuU29Block *block)
+{
+    memset(fixture->bounce.cpu_addr, 0, 4096U);
+    if (transfer(fixture, block, true))
+        return -1;
+    for (u32 byte = 0; byte < 4096U; ++byte) {
+        u8 expected = byte < 128U ? pattern(0U, byte, 0U) :
+                       pattern(1U, byte, 0U);
+
+        if (((u8 *)fixture->bounce.cpu_addr)[byte] != expected)
+            return fail("copy-bytes", (int)byte);
+    }
+    return 0;
+}
+
+static int alloc_block(TuU29Fixture *fixture, u64 pool,
+                       TuU29Block *block)
+{
+    int status = tu_pool_alloc(&fixture->owner, pool, U17_PAGE,
+                               &block->handle, &block->bo,
+                               &block->offset, &block->va);
+
+    return status == TU_UAPI_OK ? 0 : fail("block-alloc", status);
+}
+
+static int capacity_blocks(TuU29Fixture *fixture)
+{
+    TuU29Block blocks[TU_POOL_BLOCK_CAPACITY] = {{0}};
+    TuU29Block old, replacement = {0};
+    u64 pool = 0, baseline;
+
+    /* Establish the Context VM/PT before taking the backing baseline. */
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pool) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK)
+        return fail("warm-vm", -1);
+    baseline = tu_bo_free_bytes(0U);
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       TU_POOL_BLOCK_CAPACITY * U17_PAGE,
+                       &pool) != TU_UAPI_OK)
+        return fail("pool-1m", -1);
+    for (u32 i = 0; i < TU_POOL_BLOCK_CAPACITY; ++i)
+        if (alloc_block(fixture, pool, &blocks[i]) ||
+            fill_block(fixture, &blocks[i], i, 0U))
             return -1;
-        if (observed)
-            return 0;
+    {
+        TuU29Block unused = {0};
+
+        if (tu_pool_alloc(&fixture->owner, pool, U17_PAGE,
+                           &unused.handle, &unused.bo, &unused.offset,
+                           &unused.va) != TU_UAPI_NO_MEMORY ||
+            tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_BUSY)
+            return fail("block-17", -1);
     }
-    return fail("error-busy-not-observed", card, -1);
+    old = blocks[7];
+    if (tu_pool_free(&fixture->owner, pool, old.handle) != TU_UAPI_OK ||
+        alloc_block(fixture, pool, &replacement) ||
+        replacement.bo != old.bo || replacement.offset != old.offset ||
+        replacement.va != old.va || replacement.handle == old.handle ||
+        tu_pool_free(&fixture->owner, pool, old.handle) != TU_UAPI_STALE ||
+        check_block(fixture, &replacement, 7U, 0U) ||
+        fill_block(fixture, &replacement, 7U, 1U))
+        return fail("block-reuse", -1);
+    blocks[7] = replacement;
+    for (u32 i = 0; i < TU_POOL_BLOCK_CAPACITY; ++i)
+        if (check_block(fixture, &blocks[i], i, i == 7U ? 1U : 0U))
+            return -1;
+    for (u32 i = 0; i < TU_POOL_BLOCK_CAPACITY; ++i)
+        if (tu_pool_free(&fixture->owner, pool,
+                          blocks[i].handle) != TU_UAPI_OK)
+            return fail("block-free", (int)i);
+    if (tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_STALE ||
+        tu_bo_free_bytes(0U) != baseline ||
+        generation(0U) != fixture->generation)
+        return fail("pool-backend", -1);
+    return 0;
+}
+
+static int capacity_pools(TuU29Fixture *fixture)
+{
+    u64 pools[TU_POOL_CAPACITY] = {0};
+    u64 replacement = 0;
+    u64 baseline = tu_bo_free_bytes(0U);
+
+    for (u32 i = 0; i < TU_POOL_CAPACITY; ++i)
+        if (tu_pool_create(&fixture->owner, fixture->context,
+                           U17_PAGE, &pools[i]) != TU_UAPI_OK)
+            return fail("pool-eight", (int)i);
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &replacement) != TU_UAPI_NO_MEMORY ||
+        tu_pool_destroy(&fixture->owner, pools[3]) != TU_UAPI_OK ||
+        tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &replacement) != TU_UAPI_OK ||
+        replacement == pools[3])
+        return fail("pool-nine", -1);
+    pools[3] = replacement;
+    for (u32 i = 0; i < TU_POOL_CAPACITY; ++i)
+        if (tu_pool_destroy(&fixture->owner, pools[i]) != TU_UAPI_OK)
+            return fail("pool-destroy", (int)i);
+    if (tu_bo_free_bytes(0U) != baseline ||
+        generation(0U) != fixture->generation)
+        return fail("pool-capacity-baseline", -1);
+    return 0;
+}
+
+static int stream_tail(TuU29Fixture *fixture, u64 stream, u64 *tail);
+
+static int syntax_and_roles(TuU29Fixture *fixture)
+{
+    TuU29Block live = {0};
+    TuVmBindOp bind = {0};
+    TuFence *ticket = NULL;
+    u64 pool = 0, private_va = 0;
+    u64 extra_va = 0, stream = 0, ticket_handle = 0;
+    u64 accepted_before = 0, accepted_after = 0;
+    volatile u32 *mmio = (volatile u32 *)tu_devices[0].bar[0].addr;
+    u32 tail_before;
+    u32 before = generation(0U);
+
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       0U, &pool) != TU_UAPI_INVALID ||
+        tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE + 1U, &pool) != TU_UAPI_INVALID ||
+        tu_pool_create(&fixture->owner, fixture->context,
+                       (TU_POOL_BLOCK_CAPACITY + 1U) * U17_PAGE,
+                       &pool) != TU_UAPI_INVALID ||
+        tu_pool_create(&fixture->foreign, fixture->context,
+                       U17_PAGE, &pool) != TU_UAPI_STALE ||
+        tu_pool_create(&fixture->owner, fixture->context,
+                       2U * U17_PAGE, &pool) != TU_UAPI_OK)
+        return fail("syntax-create", -1);
+    if (tu_pool_alloc(&fixture->owner, pool, 0U,
+                       &live.handle, &live.bo,
+                       &live.offset, &live.va) != TU_UAPI_INVALID ||
+        tu_pool_alloc(&fixture->owner, pool, U17_PAGE - 1U,
+                       &live.handle, &live.bo,
+                       &live.offset, &live.va) != TU_UAPI_INVALID ||
+        tu_pool_alloc(&fixture->owner, pool, 2U * U17_PAGE,
+                       &live.handle, &live.bo,
+                       &live.offset, &live.va) != TU_UAPI_INVALID ||
+        tu_pool_alloc(&fixture->foreign, pool, U17_PAGE,
+                       &live.handle, &live.bo,
+                       &live.offset, &live.va) != TU_UAPI_STALE ||
+        alloc_block(fixture, pool, &live) ||
+        fill_block(fixture, &live, 2U, 0U) ||
+        tu_stream_create(&fixture->owner, fixture->context,
+                          &stream) != TU_UAPI_OK ||
+        stream_tail(fixture, stream, &accepted_before))
+        return fail("syntax-alloc", -1);
+    private_va = live.va - live.offset;
+    tail_before = mmio[GPGPU_REG_RING_TAIL / sizeof(u32)];
+    if (tu_bo_destroy(&fixture->owner, fixture->context,
+                       live.bo) != TU_UAPI_BUSY ||
+        tu_bo_module_mark(&fixture->owner, fixture->context,
+                           live.bo, TU_BO_ROLE_MODULE_CODE) != TU_UAPI_BUSY ||
+        tu_gpuva_release(&fixture->owner, fixture->context,
+                          private_va, 2U * U17_PAGE) != TU_UAPI_BUSY ||
+        tu_gpuva_module_mark(&fixture->owner, fixture->context,
+                              private_va, 2U * U17_PAGE) != TU_UAPI_BUSY ||
+        tu_gpu_vm_unmap(&fixture->owner, fixture->context,
+                         private_va, 2U * U17_PAGE) != TU_UAPI_BUSY ||
+        tu_context_destroy(&fixture->owner,
+                            fixture->context) != TU_UAPI_BUSY ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_BUSY ||
+        tu_pool_destroy(&fixture->foreign, pool) != TU_UAPI_STALE ||
+        tu_pool_free(&fixture->foreign, pool,
+                      live.handle) != TU_UAPI_STALE)
+        return fail("private-owner", -1);
+    bind.address = private_va;
+    bind.bytes = 2U * U17_PAGE;
+    bind.operation = TU_VM_BIND_UNMAP;
+    if (tu_gpu_vm_bind(&fixture->owner, fixture->context,
+                       &bind, 1U) != TU_UAPI_BUSY ||
+        tu_gpu_vm_async_prepare(&fixture->owner, fixture->context,
+                                 &bind, 1U, 0U, &ticket,
+                                 &ticket_handle) != TU_UAPI_BUSY)
+        return fail("private-bind-unmap", -1);
+    bind.operation = TU_VM_BIND_PROTECT;
+    bind.permissions = TU_VM_ACCESS_R;
+    if (tu_gpu_vm_bind(&fixture->owner, fixture->context,
+                       &bind, 1U) != TU_UAPI_BUSY ||
+        tu_gpu_vm_async_prepare(&fixture->owner, fixture->context,
+                                 &bind, 1U, 0U, &ticket,
+                                 &ticket_handle) != TU_UAPI_BUSY ||
+        ticket || ticket_handle ||
+        stream_tail(fixture, stream, &accepted_after) ||
+        accepted_after != accepted_before ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before ||
+        check_block(fixture, &live, 2U, 0U))
+        return fail("private-bind-protect", -1);
+    tail_before = mmio[GPGPU_REG_RING_TAIL / sizeof(u32)];
+    if (tu_gpuva_reserve(&fixture->owner, fixture->context,
+                         0x8000000ULL, U17_PAGE,
+                         &extra_va) != TU_UAPI_OK ||
+        extra_va != 0x8000000ULL ||
+        tu_gpu_vm_map(&fixture->owner, fixture->context,
+                       extra_va, live.bo, 0U, U17_PAGE,
+                       TU_VM_ACCESS_R | TU_VM_ACCESS_W) != TU_UAPI_BUSY)
+        return fail("private-map", -1);
+    bind = (TuVmBindOp){0};
+    bind.operation = TU_VM_BIND_MAP;
+    bind.address = extra_va;
+    bind.bytes = U17_PAGE;
+    bind.bo_handle = live.bo;
+    bind.permissions = TU_VM_ACCESS_R | TU_VM_ACCESS_W;
+    if (tu_gpu_vm_bind(&fixture->owner, fixture->context,
+                       &bind, 1U) != TU_UAPI_BUSY ||
+        tu_gpu_vm_async_prepare(&fixture->owner, fixture->context,
+                                 &bind, 1U, 0U, &ticket,
+                                 &ticket_handle) != TU_UAPI_BUSY ||
+        stream_tail(fixture, stream, &accepted_after) ||
+        accepted_after != accepted_before ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail_before ||
+        tu_gpuva_release(&fixture->owner, fixture->context,
+                          extra_va, U17_PAGE) != TU_UAPI_OK ||
+        tu_stream_destroy(&fixture->owner, stream) != TU_UAPI_OK ||
+        tu_pool_free(&fixture->owner, pool,
+                      live.handle) != TU_UAPI_OK ||
+        tu_pool_free(&fixture->owner, pool,
+                      live.handle) != TU_UAPI_STALE ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK ||
+        generation(0U) != before)
+        return fail("private-release", -1);
+    return 0;
+}
+
+static int cross_pool_handle(TuU29Fixture *fixture)
+{
+    TuU29Block left = {0}, right = {0}, replacement = {0};
+    volatile u32 *mmio = (volatile u32 *)tu_devices[0].bar[0].addr;
+    u64 pools[2] = {0};
+    u64 new_pool = 0;
+    u32 tail;
+
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pools[0]) != TU_UAPI_OK ||
+        tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pools[1]) != TU_UAPI_OK ||
+        alloc_block(fixture, pools[0], &left) ||
+        alloc_block(fixture, pools[1], &right) ||
+        left.handle == right.handle ||
+        fill_block(fixture, &left, 0U, 0U) ||
+        fill_block(fixture, &right, 1U, 0U))
+        return fail("cross-pool-setup", -1);
+    tail = mmio[GPGPU_REG_RING_TAIL / sizeof(u32)];
+    if (tu_pool_free(&fixture->owner, pools[1],
+                      left.handle) != TU_UAPI_STALE ||
+        tu_pool_free(&fixture->owner, pools[0],
+                      right.handle) != TU_UAPI_STALE ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail ||
+        check_block(fixture, &left, 0U, 0U) ||
+        check_block(fixture, &right, 1U, 0U) ||
+        tu_pool_free(&fixture->owner, pools[0],
+                      left.handle) != TU_UAPI_OK ||
+        tu_pool_free(&fixture->owner, pools[1],
+                      right.handle) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pools[0]) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pools[1]) != TU_UAPI_OK)
+        return fail("cross-pool-stale", -1);
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &new_pool) != TU_UAPI_OK ||
+        (u32)new_pool != (u32)pools[0] ||
+        alloc_block(fixture, new_pool, &replacement) ||
+        replacement.handle == left.handle ||
+        fill_block(fixture, &replacement, 2U, 0U))
+        return fail("pool-slot-reuse", -1);
+    tail = mmio[GPGPU_REG_RING_TAIL / sizeof(u32)];
+    if (tu_pool_free(&fixture->owner, new_pool,
+                      left.handle) != TU_UAPI_STALE ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != tail ||
+        check_block(fixture, &replacement, 2U, 0U) ||
+        tu_pool_free(&fixture->owner, new_pool,
+                      replacement.handle) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, new_pool) != TU_UAPI_OK)
+        return fail("old-block-new-pool", -1);
+    return 0;
+}
+
+static int uapi_permissions(TuU29Fixture *fixture)
+{
+    TuPoolCreate create = {0};
+    TuPoolAlloc alloc = {0};
+    TuPoolFree free_request = {0};
+    TuPoolDestroy destroy = {0};
+    u64 baseline = tu_bo_free_bytes(0U);
+    int status;
+
+    header(&create.header, sizeof(create));
+    create.context = fixture->context;
+    create.capacity_bytes = 2U * U17_PAGE;
+    *((TuPoolCreate *)fixture->request_ro_page) = create;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_CREATE,
+                          U17_REQUEST_RO, sizeof(create)) !=
+            TU_UAPI_FAULT ||
+        tu_bo_free_bytes(0U) != baseline)
+        return fail("create-ro", -1);
+    create.flags = 1U;
+    *((TuPoolCreate *)fixture->request_rw_page) = create;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_CREATE,
+                          U17_REQUEST_RW, sizeof(create)) !=
+        TU_UAPI_INVALID)
+        return fail("create-flags", -1);
+    create.flags = 0U;
+    create.reserved = 1U;
+    *((TuPoolCreate *)fixture->request_rw_page) = create;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_CREATE,
+                          U17_REQUEST_RW, sizeof(create)) !=
+        TU_UAPI_INVALID)
+        return fail("create-reserved", -1);
+    create.reserved = 0U;
+    *((TuPoolCreate *)fixture->request_rw_page) = create;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_CREATE,
+                          U17_REQUEST_RW, sizeof(create)) != TU_UAPI_OK)
+        return fail("create-rw", -1);
+    create = *((TuPoolCreate *)fixture->request_rw_page);
+    if (!create.pool)
+        return fail("create-output", -1);
+    header(&alloc.header, sizeof(alloc));
+    alloc.pool = create.pool;
+    alloc.bytes = U17_PAGE;
+    *((TuPoolAlloc *)fixture->request_ro_page) = alloc;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_ALLOC,
+                          U17_REQUEST_RO, sizeof(alloc)) !=
+        TU_UAPI_FAULT)
+        return fail("alloc-ro", -1);
+    alloc.flags = 1U;
+    *((TuPoolAlloc *)fixture->request_rw_page) = alloc;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_ALLOC,
+                          U17_REQUEST_RW, sizeof(alloc)) !=
+        TU_UAPI_INVALID)
+        return fail("alloc-flags", -1);
+    alloc.flags = 0U;
+    alloc.reserved = 1U;
+    *((TuPoolAlloc *)fixture->request_rw_page) = alloc;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_ALLOC,
+                          U17_REQUEST_RW, sizeof(alloc)) !=
+        TU_UAPI_INVALID)
+        return fail("alloc-reserved", -1);
+    alloc.reserved = 0U;
+    *((TuPoolAlloc *)fixture->request_rw_page) = alloc;
+    status = tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_ALLOC,
+                              U17_REQUEST_RW, sizeof(alloc));
+    alloc = *((TuPoolAlloc *)fixture->request_rw_page);
+    if (status != TU_UAPI_OK || !alloc.block || !alloc.bo ||
+        !alloc.gpu_va || alloc.bo_offset ||
+        (alloc.gpu_va & (U17_PAGE - 1U)))
+        return fail("alloc-rw", status);
+    header(&free_request.header, sizeof(free_request));
+    free_request.pool = create.pool;
+    free_request.block = alloc.block;
+    *((TuPoolFree *)fixture->request_ro_page) = free_request;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_FREE,
+                          U17_REQUEST_RO, sizeof(free_request)) !=
+        TU_UAPI_OK)
+        return fail("free-ro", -1);
+    header(&destroy.header, sizeof(destroy));
+    destroy.pool = create.pool;
+    *((TuPoolDestroy *)fixture->request_ro_page) = destroy;
+    if (tu_uapi_dispatch(&fixture->owner, TU_UAPI_POOL_DESTROY,
+                          U17_REQUEST_RO, sizeof(destroy)) !=
+            TU_UAPI_OK ||
+        tu_bo_free_bytes(0U) != baseline ||
+        generation(0U) != fixture->generation)
+        return fail("destroy-ro", -1);
+    return 0;
+}
+
+static int exhausted_bo_slots(TuU29Fixture *fixture)
+{
+    u64 objects[TU_BO_CAPACITY] = {0};
+    u64 pool = ~0ULL, baseline = tu_bo_free_bytes(0U);
+    u32 before = generation(0U);
+
+    for (u32 i = 0; i < TU_BO_CAPACITY; ++i)
+        if (tu_bo_create(&fixture->owner, fixture->context,
+                          U17_PAGE, &objects[i]) != TU_UAPI_OK)
+            return fail("bo64-fill", (int)i);
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pool) != TU_UAPI_NO_MEMORY || pool)
+        return fail("bo64-rollback", -1);
+    if (tu_bo_destroy(&fixture->owner, fixture->context,
+                       objects[17]) != TU_UAPI_OK)
+        return fail("bo64-free17", -1);
+    objects[17] = 0;
+    if (tu_bo_destroy(&fixture->owner, fixture->context,
+                       objects[18]) != TU_UAPI_OK)
+        return fail("bo64-free18", -1);
+    objects[18] = 0;
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pool) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK)
+        return fail("bo64-retry", -1);
+    for (u32 i = 0; i < TU_BO_CAPACITY; ++i)
+        if (objects[i] &&
+            tu_bo_destroy(&fixture->owner, fixture->context,
+                           objects[i]) != TU_UAPI_OK)
+            return fail("bo64-drop", (int)i);
+    if (tu_context_destroy(&fixture->owner,
+                            fixture->context) != TU_UAPI_OK)
+        return fail("bo64-context-drop", -1);
+    fixture->context = 0;
+    if (tu_context_create(&fixture->owner, 0U,
+                           &fixture->context) != TU_UAPI_OK)
+        return fail("bo64-context-new", -1);
+    if (tu_bo_free_bytes(0U) != baseline || generation(0U) != before)
+        return fail("bo64-baseline", -1);
+    return 0;
+}
+
+static int exhausted_va_slots(TuU29Fixture *fixture)
+{
+    u64 addresses[TU_GPUVA_CAPACITY] = {0};
+    u64 pool = 0, baseline = tu_bo_free_bytes(0U);
+    u32 before = generation(0U);
+
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
+        u64 requested = 0x1000000ULL + (u64)i * U17_PAGE;
+
+        if (tu_gpuva_reserve(&fixture->owner, fixture->context,
+                             requested, U17_PAGE,
+                             &addresses[i]) != TU_UAPI_OK ||
+            addresses[i] != requested)
+            return fail("va64-fill", (int)i);
+    }
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pool) != TU_UAPI_NO_MEMORY ||
+        tu_bo_free_bytes(0U) != baseline ||
+        tu_gpuva_release(&fixture->owner, fixture->context,
+                          addresses[17], U17_PAGE) != TU_UAPI_OK ||
+        tu_pool_create(&fixture->owner, fixture->context,
+                       U17_PAGE, &pool) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK)
+        return fail("va64-rollback", -1);
+    addresses[17] = 0;
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i)
+        if (addresses[i] &&
+            tu_gpuva_release(&fixture->owner, fixture->context,
+                              addresses[i], U17_PAGE) != TU_UAPI_OK)
+            return fail("va64-drop", (int)i);
+    if (tu_bo_free_bytes(0U) != baseline || generation(0U) != before)
+        return fail("va64-baseline", -1);
+    return 0;
+}
+
+static int stream_tail(TuU29Fixture *fixture, u64 stream, u64 *tail)
+{
+    TuContext *context = NULL;
+    TuStreamPrefix prefix = {0};
+
+    if (tu_context_acquire(&fixture->owner, fixture->context,
+                            &context) != TU_UAPI_OK)
+        return fail("stream-prefix", -1);
+    if (tu_stream_prefix_capture(&fixture->owner, stream, context,
+                                  &prefix) != TU_UAPI_OK) {
+        tu_context_put(context);
+        return fail("stream-prefix", -1);
+    }
+    *tail = prefix.tail;
+    tu_stream_prefix_put(&prefix);
+    tu_context_put(context);
+    return 0;
+}
+
+static int pool_copy_lifetime(TuU29Fixture *fixture)
+{
+    TuU29Block blocks[2] = {{0}};
+    TuCopyD2DAsync copy = {0};
+    TuCopy2DAsync rectangle = {0};
+    volatile u32 *mmio = (volatile u32 *)tu_devices[0].bar[0].addr;
+    u64 pool = 0, stream = 0, pin_handle = 0;
+    u64 before_tail = 0, after_tail = 0;
+    u32 ring_tail;
+    int status;
+
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       2U * U17_PAGE, &pool) != TU_UAPI_OK ||
+        alloc_block(fixture, pool, &blocks[0]) ||
+        alloc_block(fixture, pool, &blocks[1]) ||
+        fill_block(fixture, &blocks[0], 0U, 0U) ||
+        fill_block(fixture, &blocks[1], 1U, 0U) ||
+        tu_stream_create(&fixture->owner, fixture->context,
+                          &stream) != TU_UAPI_OK ||
+        tu_pin_register(&fixture->owner, U17_REQUEST_RW, 4096U,
+                         TU_HOST_ACCESS_READ, &pin_handle) != TU_UAPI_OK)
+        return fail("copy-setup", -1);
+    header(&copy.header, sizeof(copy));
+    copy.context = fixture->context;
+    copy.stream = stream;
+    copy.src_va = blocks[0].va + U17_PAGE - 16U;
+    copy.dst_va = blocks[1].va;
+    copy.bytes = 64U;
+    if (stream_tail(fixture, stream, &before_tail))
+        return -1;
+    ring_tail = mmio[GPGPU_REG_RING_TAIL / sizeof(u32)];
+    if (tu_stream_copy_d2d_async(&fixture->owner,
+                                  &copy) != TU_UAPI_INVALID ||
+        stream_tail(fixture, stream, &after_tail) ||
+        after_tail != before_tail ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail)
+        return fail("d2d-cross-block", -1);
+    header(&rectangle.header, sizeof(rectangle));
+    rectangle.context = fixture->context;
+    rectangle.stream = stream;
+    rectangle.pin = pin_handle;
+    rectangle.bo = blocks[0].bo;
+    rectangle.bo_offset = blocks[0].offset + U17_PAGE - 16U;
+    rectangle.width_bytes = 16U;
+    rectangle.height = 2U;
+    rectangle.host_pitch = 16U;
+    rectangle.bo_pitch = 16U;
+    rectangle.direction = TU_BO_COPY_H2D;
+    if (tu_stream_copy_2d_async(&fixture->owner,
+                                 &rectangle) != TU_UAPI_INVALID ||
+        stream_tail(fixture, stream, &after_tail) ||
+        after_tail != before_tail ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail)
+        return fail("pitch-cross-block", -1);
+    copy.src_va = blocks[0].va;
+    copy.bytes = 128U;
+    if (tu_stream_copy_d2d_async(&fixture->owner,
+                                  &copy) != TU_UAPI_OK ||
+        stream_tail(fixture, stream, &after_tail) ||
+        after_tail != before_tail + 1U ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail ||
+        tu_pool_free(&fixture->owner, pool,
+                      blocks[0].handle) != TU_UAPI_BUSY ||
+        tu_pool_free(&fixture->owner, pool,
+                      blocks[1].handle) != TU_UAPI_BUSY ||
+        tu_stream_cancel_queued(&fixture->owner,
+                                 stream) != TU_UAPI_OK ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail ||
+        tu_stream_query(&fixture->owner,
+                         stream) != TU_UAPI_CANCELLED ||
+        check_block(fixture, &blocks[1], 1U, 0U))
+        return fail("queued-copy", -1);
+    if (tu_stream_destroy(&fixture->owner, stream) != TU_UAPI_OK ||
+        tu_stream_create(&fixture->owner, fixture->context,
+                          &stream) != TU_UAPI_OK)
+        return fail("queued-reuse", -1);
+    copy.stream = stream;
+    if (tu_stream_copy_d2d_async(&fixture->owner,
+                                  &copy) != TU_UAPI_OK ||
+        tu_stream_progress() != TU_UAPI_OK ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] == ring_tail ||
+        tu_stream_cancel_queued(&fixture->owner,
+                                 stream) != TU_UAPI_OK ||
+        tu_pool_free(&fixture->owner, pool,
+                      blocks[0].handle) != TU_UAPI_BUSY)
+        return fail("started-copy", -1);
+    status = TU_UAPI_NOT_READY;
+    for (u32 attempt = 0; attempt < U17_PROGRESS_LIMIT; ++attempt) {
+        if (tu_stream_progress() != TU_UAPI_OK)
+            return fail("copy-progress", -1);
+        status = tu_stream_query(&fixture->owner, stream);
+        if (status != TU_UAPI_NOT_READY)
+            break;
+    }
+    if (status != TU_UAPI_OK ||
+        check_copy_destination(fixture, &blocks[1]) ||
+        tu_stream_destroy(&fixture->owner, stream) != TU_UAPI_OK ||
+        tu_pin_unregister(&fixture->owner,
+                           pin_handle) != TU_UAPI_OK ||
+        tu_pool_free(&fixture->owner, pool,
+                      blocks[0].handle) != TU_UAPI_OK ||
+        tu_stream_create(&fixture->owner, fixture->context,
+                          &stream) != TU_UAPI_OK)
+        return fail("copy-quiet", status);
+    copy.stream = stream;
+    if (stream_tail(fixture, stream, &before_tail))
+        return -1;
+    ring_tail = mmio[GPGPU_REG_RING_TAIL / sizeof(u32)];
+    if (tu_stream_copy_d2d_async(&fixture->owner,
+                                  &copy) != TU_UAPI_INVALID ||
+        stream_tail(fixture, stream, &after_tail) ||
+        after_tail != before_tail ||
+        mmio[GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail ||
+        tu_stream_destroy(&fixture->owner, stream) != TU_UAPI_OK ||
+        tu_pool_free(&fixture->owner, pool,
+                      blocks[1].handle) != TU_UAPI_OK ||
+        tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK ||
+        generation(0U) != fixture->generation)
+        return fail("freed-span", -1);
+    return 0;
+}
+
+static int opaque_kernel_hold(TuU29Fixture *fixture)
+{
+    static const char main_name[8] = {'m', 'a', 'i', 'n'};
+    TuU29Block blocks[4] = {{0}};
+    u64 pool = 0, stream = 0, module = 0, function = 0;
+    u64 before_tail = 0, after_tail = 0;
+    u32 ring_tail;
+    u32 args[3];
+
+    if (tu_pool_create(&fixture->owner, fixture->context,
+                       4U * U17_PAGE, &pool) != TU_UAPI_OK)
+        return fail("opaque-pool", -1);
+    for (u32 i = 0; i < 3U; ++i)
+        if (alloc_block(fixture, pool, &blocks[i]))
+            return -1;
+    if (tu_module_load(&fixture->owner, fixture->context,
+                       tu_gpu_stream_add_start,
+                       (u32)(tu_gpu_stream_add_end -
+                             tu_gpu_stream_add_start),
+                       sizeof(args), 0U, &module) != TU_UAPI_OK ||
+        tu_module_function_get(&fixture->owner, module,
+                                main_name, &function) != TU_UAPI_OK ||
+        tu_stream_create(&fixture->owner, fixture->context,
+                          &stream) != TU_UAPI_OK)
+        return fail("opaque-setup", -1);
+    args[0] = (u32)blocks[0].va;
+    args[1] = (u32)blocks[1].va;
+    args[2] = (u32)blocks[2].va;
+    if (stream_tail(fixture, stream, &before_tail))
+        return -1;
+    ring_tail = ((volatile u32 *)tu_devices[0].bar[0].addr)
+        [GPGPU_REG_RING_TAIL / sizeof(u32)];
+    for (u32 i = 0; i < TU_STREAM_FIFO_CAPACITY; ++i)
+        if (tu_stream_launch_async(&fixture->owner, fixture->context,
+                                    stream, function, args,
+                                    sizeof(args), 1U, 32U, 0U) !=
+            TU_UAPI_OK)
+            return fail("opaque-accept", (int)i);
+    if (stream_tail(fixture, stream, &after_tail) ||
+        after_tail != before_tail + TU_STREAM_FIFO_CAPACITY ||
+        ((volatile u32 *)tu_devices[0].bar[0].addr)
+            [GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail ||
+        tu_pool_alloc(&fixture->owner, pool, U17_PAGE,
+                       &blocks[3].handle, &blocks[3].bo,
+                       &blocks[3].offset, &blocks[3].va) != TU_UAPI_BUSY ||
+        tu_pool_free(&fixture->owner, pool,
+                      blocks[0].handle) != TU_UAPI_BUSY ||
+        tu_stream_launch_async(&fixture->owner, fixture->context,
+                                stream, function, args,
+                                sizeof(args), 1U, 32U, 0U) !=
+            TU_UAPI_BUSY ||
+        tu_stream_cancel_queued(&fixture->owner,
+                                 stream) != TU_UAPI_OK ||
+        ((volatile u32 *)tu_devices[0].bar[0].addr)
+            [GPGPU_REG_RING_TAIL / sizeof(u32)] != ring_tail ||
+        tu_stream_query(&fixture->owner,
+                         stream) != TU_UAPI_CANCELLED)
+        return fail("opaque-hold", -1);
+    if (tu_stream_destroy(&fixture->owner, stream) != TU_UAPI_OK ||
+        tu_module_unload(&fixture->owner, module) != TU_UAPI_OK ||
+        alloc_block(fixture, pool, &blocks[3]))
+        return fail("opaque-rollback", -1);
+    for (u32 i = 0; i < 4U; ++i)
+        if (tu_pool_free(&fixture->owner, pool,
+                          blocks[i].handle) != TU_UAPI_OK)
+            return fail("opaque-free", (int)i);
+    if (tu_pool_destroy(&fixture->owner, pool) != TU_UAPI_OK ||
+        generation(0U) != fixture->generation)
+        return fail("opaque-cleanup", -1);
+    return 0;
+}
+
+static int setup_peers(TuU29Fixture *fixture)
+{
+    for (u32 card = 1U; card < tu_device_count; ++card) {
+        TuU29Peer *peer = &tu_u29_peers[card];
+
+        memset(peer, 0, sizeof(*peer));
+        peer->owner.slot = 1U;
+        peer->owner.generation = 0x2740U + card;
+        if (tu_context_create(&peer->owner, card,
+                               &peer->context) != TU_UAPI_OK ||
+            tu_bo_create(&peer->owner, peer->context,
+                          U17_PAGE, &peer->bo) != TU_UAPI_OK)
+            return fail("peer-create", (int)card);
+        for (u32 byte = 0; byte < 4096U; ++byte)
+            ((u8 *)fixture->bounce.cpu_addr)[byte] =
+                (u8)(0xa0U + card * 11U + byte);
+        if (transfer_owner(fixture, &peer->owner, peer->context,
+                            peer->bo, 0U, false))
+            return -1;
+        peer->generation = generation(card);
+    }
+    return 0;
+}
+
+static int check_peers(TuU29Fixture *fixture)
+{
+    for (u32 card = 1U; card < tu_device_count; ++card) {
+        TuU29Peer *peer = &tu_u29_peers[card];
+
+        if (generation(card) != peer->generation ||
+            transfer_owner(fixture, &peer->owner, peer->context,
+                            peer->bo, 0U, true))
+            return fail("peer-generation", (int)card);
+        for (u32 byte = 0; byte < 4096U; ++byte)
+            if (((u8 *)fixture->bounce.cpu_addr)[byte] !=
+                (u8)(0xa0U + card * 11U + byte))
+                return fail("peer-data", (int)card);
+    }
+    return 0;
+}
+
+static int release_peers(void)
+{
+    for (u32 card = 1U; card < tu_device_count; ++card) {
+        TuU29Peer *peer = &tu_u29_peers[card];
+
+        if (tu_bo_destroy(&peer->owner, peer->context,
+                           peer->bo) != TU_UAPI_OK ||
+            tu_context_destroy(&peer->owner,
+                                peer->context) != TU_UAPI_OK)
+            return fail("peer-drop", (int)card);
+    }
+    return 0;
+}
+
+static int primary_and_reset(TuU29Fixture *fixture)
+{
+    TuTask primary_owner = {.slot = 1U, .generation = 0x2770U};
+    TuTask reset_owner = {.slot = 1U, .generation = 0x2771U};
+    TuPrimaryUndo undo = {0};
+    TuU29Block block = {0};
+    TuBoTransfer held = {0};
+    TuRing *ring = tu_bo_device_ring(0U);
+    u64 primary = 0, pool = 0, reset_context = 0;
+    u64 state_handle = 0, state_epoch = 0;
+    u32 state_active = 0, state_count = 0;
+    u32 before = generation(0U);
+
+    if (setup_peers(fixture) || !ring ||
+        tu_primary_retain(&primary_owner, 0U,
+                           &primary, &undo) != TU_UAPI_OK ||
+        tu_pool_create(&primary_owner, primary,
+                        U17_PAGE, &pool) != TU_UAPI_OK ||
+        tu_pool_alloc(&primary_owner, pool, U17_PAGE,
+                       &block.handle, &block.bo,
+                       &block.offset, &block.va) != TU_UAPI_OK)
+        return fail("primary-setup", -1);
+    memset(fixture->bounce.cpu_addr, 0x27, 4096U);
+    if (tu_bo_transfer_begin(&primary_owner, primary, block.bo,
+                              block.offset, fixture->bounce.phys_addr,
+                              4096U, false, &held) != TU_UAPI_OK ||
+        tu_bo_transfer_wait(&held) != TU_UAPI_OK || !held.quiet ||
+        tu_primary_reset(&primary_owner, 0U) != TU_UAPI_BUSY ||
+        generation(0U) != before)
+        return fail("primary-held", -1);
+    tu_bo_transfer_end(&held);
+    held = (TuBoTransfer){0};
+    if (tu_primary_reset(&primary_owner, 0U) != TU_UAPI_OK ||
+        tu_pool_free(&primary_owner, pool,
+                      block.handle) != TU_UAPI_STALE ||
+        tu_pool_destroy(&primary_owner, pool) != TU_UAPI_STALE ||
+        tu_primary_release(&primary_owner, 0U) != TU_UAPI_OK ||
+        generation(0U) != before || check_peers(fixture))
+        return fail("primary-reset", -1);
+    tu_task_release(&primary_owner);
+    if (tu_primary_state(&reset_owner, 0U, &state_active, &state_count,
+                         &state_handle, &state_epoch) != TU_UAPI_OK ||
+        state_active || state_count || state_handle || state_epoch)
+        return fail("primary-owner-drop", -1);
+    if (tu_context_create(&reset_owner, 0U,
+                           &reset_context) != TU_UAPI_OK ||
+        tu_pool_create(&reset_owner, reset_context,
+                        U17_PAGE, &pool) != TU_UAPI_OK ||
+        tu_pool_alloc(&reset_owner, pool, U17_PAGE,
+                       &block.handle, &block.bo,
+                       &block.offset, &block.va) != TU_UAPI_OK)
+        return fail("explicit-setup", -1);
+    memset(fixture->bounce.cpu_addr, 0x72, 4096U);
+    if (transfer_owner(fixture, &reset_owner, reset_context,
+                        block.bo, block.offset, false) ||
+        tu_ring_init(ring, ring->card,
+                      ring->offset, ring->entries) != 0 ||
+        generation(0U) != before + 1U ||
+        tu_pool_free(&reset_owner, pool,
+                      block.handle) != TU_UAPI_STALE ||
+        tu_pool_destroy(&reset_owner, pool) != TU_UAPI_STALE ||
+        tu_pool_drop_owner(&reset_owner) != TU_UAPI_OK ||
+        tu_context_destroy(&reset_owner,
+                            reset_context) != TU_UAPI_OK ||
+        generation(0U) != before + 1U || check_peers(fixture) ||
+        release_peers())
+        return fail("explicit-reset", -1);
+    fixture->generation = before + 1U;
+    return 0;
 }
 
 int tu_test_unit17(void)
 {
-    for (u32 card = 0; card < tu_device_count; ++card)
-        if (run_card(card) != 0 || error_busy_window(card) != 0)
-            return -1;
+    TuU29Fixture *fixture = &tu_u29_fixture;
+    u64 before_bytes[6] = {0};
+    u32 before_generation[6] = {0};
+
+    if (!tu_device_count || tu_device_count > 6U)
+        return fail("device-count", (int)tu_device_count);
+    for (u32 card = 0; card < tu_device_count; ++card) {
+        before_bytes[card] = tu_bo_free_bytes(card);
+        before_generation[card] = generation(card);
+    }
+
     if (tu_run_user_unit(17U) != 0)
+        return fail("user", -1);
+    for (u32 card = 0; card < tu_device_count; ++card)
+        if (tu_bo_free_bytes(card) != before_bytes[card] ||
+            generation(card) != before_generation[card])
+            return fail("task-exit-backend", (int)card);
+    if (setup(fixture) || exhausted_bo_slots(fixture) ||
+        capacity_blocks(fixture) ||
+        uapi_permissions(fixture) || capacity_pools(fixture) ||
+        syntax_and_roles(fixture) || cross_pool_handle(fixture) ||
+        exhausted_va_slots(fixture) || pool_copy_lifetime(fixture) ||
+        opaque_kernel_hold(fixture) || primary_and_reset(fixture))
         return -1;
-    tu_puts("TU U17 CHECK opaque fences, deferred bind and mapped GPU work\n");
+    if (tu_context_destroy(&fixture->owner,
+                            fixture->context) != TU_UAPI_OK)
+        return fail("context-destroy", -1);
+    dma_free_pages(&fixture->bounce);
+    tu_task_release(&fixture->owner);
+    tu_puts("TU U17 CHECK pools=8 blocks=16 BOslots=64 VAslots=64 peers=");
+    tu_print_dec(tu_device_count - 1U);
+    tu_puts(" cross-pool, whole-block, Copy/Kernel holds, Reset quiet\n");
     return 0;
 }

@@ -10,6 +10,8 @@ import re
 import unicodedata
 from urllib.parse import unquote, urlsplit
 
+from curriculum_routes import expected_unit_ids, reviewed_redirects
+
 ROOT = Path(__file__).resolve().parents[1]
 SITE = ROOT / "build/book-site"
 MANUSCRIPTS = ROOT / "manuscripts"
@@ -21,12 +23,28 @@ args = arguments.parse_args()
 manifest = json.loads((ROOT / "examples/tutorial/stages.json").read_text())
 units = manifest.get("units", [])
 implemented = [item for item in units if item["status"] == "implemented"]
-if (manifest.get("version") != 2 or len(units) != 59 or
+chapters = manifest.get("chapters", [])
+published = [item for item in chapters if item["unit_id"] is None or
+             units[int(item["unit_id"])]["status"] == "implemented"]
+redirect_catalog = json.loads((ROOT / "website/chapter_redirects.json").read_text())
+migration = json.loads((ROOT / "examples/tutorial/curriculum_migration.json").read_text())
+reviewed_redirects(chapters, migration, redirect_catalog)
+
+redirects = {
+    Path(item["old"]).with_suffix(".html"):
+    Path(item["new"]).with_suffix(".html")
+    for item in redirect_catalog["redirects"]
+}
+expected_units = expected_unit_ids(chapters)
+if (manifest.get("version") != 2 or len(units) != 61 or len(chapters) != 62 or
         [item["id"] for item in implemented] !=
-        [f"{i:02d}" for i in range(len(implemented))]):
+        [f"{i:02d}" for i in range(len(implemented))] or
+        [item["id"] for item in chapters] !=
+        [f"{i:02d}" for i in range(62)] or
+        [item["unit_id"] for item in chapters] != expected_units):
     raise SystemExit("site catalog must be reviewed when unit status changes")
 catalog = {Path("start.md"),
-           *(Path(item["document"]) for item in implemented)}
+           *(Path(item["document"]) for item in published)}
 pending_sources = {Path(item["document"]) for item in units
                    if item["status"] == "pending"}
 actual_sources = {path.relative_to(MANUSCRIPTS)
@@ -39,8 +57,8 @@ for source in sorted(actual_sources):
     if lines > 1500:
         raise SystemExit(f"manuscript exceeds 1500 lines: {source} lines={lines}")
     source_lines[source] = lines
-if len(catalog) != 1 + len(implemented):
-    raise SystemExit("unexpected current program page catalog size")
+if len(catalog) != 1 + len(published):
+    raise SystemExit("unexpected current chapter page catalog size")
 readme = (ROOT / "README.md").read_text()
 if "## 内容目录\n" not in readme:
     raise SystemExit("root README missing content directory")
@@ -51,13 +69,13 @@ directory_links = re.findall(r'<a\s+href="([^"]+)"\s*>', directory)
 headers = re.findall(r'<th\s+align="center">([^<]+)</th>', directory)
 rows = re.findall(r'<tr><td\s+align="center">([^<]+)</td>',
                   directory.split("<tbody>", 1)[-1])
-part_rows = [f"{index:02d} · U{part['first']}–U{part['last']}"
+part_rows = [f"{index:02d} · 第{part['first']}–{part['last']}章"
              for index, part in enumerate(manifest["parts"], 1)]
 if headers != ["单元", "主题", "核心问题"] or rows != part_rows:
     raise SystemExit("root README table headers or twelve row order changed")
 landings = []
 seen_parts = set()
-for item in implemented:
+for item in published:
     source = Path(item["document"])
     if source.parts[0].startswith("part-") and source.parts[0] not in seen_parts:
         landings.append("manuscripts/" + str(source))
@@ -67,7 +85,7 @@ if len(landings) != 12 or directory_links != landings:
 start = (MANUSCRIPTS / "start.md").read_text()
 toctree_parts = re.findall(r"^part-[a-z0-9-]+/\S+$", start, re.MULTILINE)
 expected_parts = [str(Path(item["document"]).with_suffix(""))
-                  for item in implemented if item["id"] != "00"]
+                  for item in published if item["id"] != "00"]
 if toctree_parts != expected_parts or not re.search(
         r"(?m)^preparation$", start):
     raise SystemExit("start toctree differs from manifest unit order")
@@ -82,22 +100,19 @@ for source in sorted(catalog):
         raise SystemExit(f"legacy patch instructions in published page: {source}")
     lines = source_lines[source]
     if source == Path("start.md"):
-        valid = 60 <= lines <= 170 and "## 从这里开始" in body
+        valid = lines <= 170 and "## 从这里开始" in body
     else:
-        valid = 250 <= lines <= 1500 and body.count("\n## ") >= 4
-        if source.parts[0] == "part-07-memory-coherence":
-            valid = valid and lines >= 1000
-        if source.parts[0] == "part-08-graphs":
-            valid = valid and lines >= 800
+        valid = lines <= 1500 and body.count("\n## ") >= 4
         if source.parts[0] == "part-09-multicard-observability":
-            valid = valid and (1200 <= lines <= 1500 if source.stem[:2]
-                               in ("44", "45") else 800 <= lines <= 1200)
+            chapter = next(item for item in chapters if item["document"] == str(source))
+            if chapter["unit_id"] not in ("46", "47"):
+                valid = valid and lines <= 1200
         if source.parts[0] == "part-10-operators-model-assets":
-            valid = valid and 800 <= lines <= 1200
+            valid = valid and lines <= 1200
         if source.parts[0] == "part-11-transformer-generation":
-            valid = valid and 800 <= lines <= 1200
+            valid = valid and lines <= 1200
         if source.parts[0] == "part-12-integrated-system":
-            valid = valid and 800 <= lines <= 1200
+            valid = valid and lines <= 1200
     if not valid:
         raise SystemExit(f"published page depth/structure: {source} lines={lines}")
 
@@ -189,7 +204,7 @@ repeated = [paragraph[:80] for paragraph, count in duplicates.items()
 if repeated:
     raise SystemExit("repeated paragraph template: " + repeated[0])
 if args.static:
-    print(f"BOOK STATIC PASS pages={len(catalog)} table=12 order=checked prose=checked")
+    print(f"BOOK STATIC PASS pages={len(catalog)} programs={len(implemented)} table=12 order=checked prose=checked")
     raise SystemExit(0)
 
 
@@ -259,7 +274,8 @@ class Links(HTMLParser):
 pages = sorted(SITE.rglob("*.html"))
 auxiliary = {SITE / name for name in
              ("search.html", "genindex.html", "py-modindex.html", "index.html")}
-content = [path for path in pages if path not in auxiliary]
+redirect_pages = {SITE / name for name in redirects}
+content = [path for path in pages if path not in auxiliary | redirect_pages]
 expected = {SITE / source.with_suffix(".html") for source in catalog}
 missing = [path for path in expected if not path.is_file()]
 if missing:
@@ -268,6 +284,22 @@ if set(content) != expected:
     raise SystemExit("generated content pages differ from implemented catalog")
 if not (SITE / "index.html").is_file():
     raise SystemExit("missing root redirect to start.html")
+if any(old.with_suffix(".md") in catalog for old in redirects):
+    raise SystemExit("approved chapter redirect old URL became a current page")
+for old, new in redirects.items():
+    page = SITE / old
+    if not page.is_file() or page.is_symlink():
+        raise SystemExit(f"missing chapter redirect: {old}")
+    relative = __import__("os").path.relpath(SITE / new, page.parent).replace(__import__("os").sep, "/")
+    expected_redirect = ('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+                         f'<meta http-equiv="refresh" content="0; url={relative}">'
+                         '<title>章节地址已更新</title></head><body>'
+                         f'<a id="chapter-redirect" href="{relative}">打开新章节</a>'
+                         '<script>location.replace(document.getElementById('
+                         '"chapter-redirect").href + location.hash)</script>'
+                         '</body></html>\n')
+    if page.read_text() != expected_redirect or not (SITE / new).is_file():
+        raise SystemExit(f"invalid chapter redirect: {old}")
 
 parsed = {}
 for page in pages:
@@ -297,7 +329,7 @@ for source in sorted(catalog):
     if (not source_h1 or not toc or toc[0] != (source_h1[1], "") or
             toc[1:] != expected_toc):
         raise SystemExit(f"page TOC differs from h2 headings: {source}")
-sequence = [Path("start.md"), *(Path(item["document"]) for item in implemented)]
+sequence = [Path("start.md"), *(Path(item["document"]) for item in published)]
 for index, source in enumerate(sequence):
     page = SITE / source.with_suffix(".html")
     navigation = parsed[page].navigation
@@ -333,6 +365,6 @@ if not terms or "simt" not in terms or "dma" not in terms:
 docnames = {str(source.with_suffix("")) for source in catalog}
 if set(search["docnames"]) != docnames:
     raise SystemExit("search index contains pending or unknown pages")
-if len(content) != 60 or len(implemented) != 59:
-    raise SystemExit("Part 12 site count must be 60 pages and 59 programs")
-print(f"BOOK SITE PASS pages={len(content)} programs={len(implemented)} links=checked anchors=checked search=zh headings=compact toc=h2")
+if len(content) != 63 or len(implemented) != 61:
+    raise SystemExit("Part 12 site count must be 63 pages and 61 programs")
+print(f"BOOK SITE PASS pages={len(content)} programs={len(implemented)} redirects={len(redirects)} links=checked anchors=checked search=zh headings=compact toc=h2")

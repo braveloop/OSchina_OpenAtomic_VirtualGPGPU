@@ -1,4 +1,4 @@
-/* U07 P1: six body LW per lane, RAW/WAW/capacity and BAR/EBREAK drain. */
+/* U09 P1: six body LW per lane, RAW/WAW/capacity and BAR/EBREAK drain. */
     .option norvc
     .option norelax
     .section .text

@@ -28,7 +28,7 @@ typedef struct TuWarp {
 #endif
     uint32_t pc[TU_LANES];
     uint32_t live_mask;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     bool waiting_fault;
     TuVmFault parked_fault;
 #endif
@@ -37,7 +37,7 @@ typedef struct TuWarp {
 #endif
 } TuWarp;
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
 static bool tu_warp_park_fault(TuVmRun *vm, TuWarp *warp)
 {
     if (!vm || !vm->fault || !vm->fault->valid ||
@@ -52,19 +52,19 @@ static bool tu_warp_park_fault(TuVmRun *vm, TuWarp *warp)
 }
 #endif
 
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
 #define TU_MEMORY_ARG , memory
 #else
 #define TU_MEMORY_ARG
 #endif
 
 static uint32_t tu_read_word(const uint8_t *vram, uint32_t at
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
                              , TuMemory *memory
 #endif
                              )
 {
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     uint32_t word = 0;
 
     (void)vram;
@@ -78,12 +78,12 @@ static uint32_t tu_read_word(const uint8_t *vram, uint32_t at
 }
 
 static void tu_write_word(uint8_t *vram, uint32_t at, uint32_t word
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
                           , TuMemory *memory
 #endif
                           )
 {
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     (void)vram;
     tu_memory_store32(memory, at, word);
 #else
@@ -243,7 +243,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
     uint32_t pending_pc[TU_WARPS] = {0};
     uint32_t pending_insn[TU_WARPS] = {0};
 #endif
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     TuMemory *memory = vm ? vm->memory : NULL;
 #endif
 
@@ -307,7 +307,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
         uint32_t imm = 0;
         uint32_t selected = warp_count, ready_mask = 0;
         TuWarp *warp;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
         uint32_t memory_at[TU_LANES] = {0};
         uint32_t memory_value[TU_LANES] = {0};
 #endif
@@ -346,7 +346,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
         for (uint32_t attempt = 0; attempt < warp_count; ++attempt) {
             uint32_t candidate = (next_warp + attempt) % warp_count;
             uint32_t ready = warps[candidate].live_mask;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
             if (warps[candidate].waiting_fault)
                 continue;
 #endif
@@ -424,7 +424,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
                 continue;
             }
 #endif
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
             for (uint32_t peer = 0; peer < warp_count; ++peer) {
                 TuVmFault parked;
 
@@ -474,7 +474,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
         uint32_t physical_pc;
 #if TU_STAGE >= 14
         if (!tu_word_address(vm, pc, TU_VM_ACCESS_X, true, &physical_pc)) {
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
             if (tu_warp_park_fault(vm, warp))
                 continue;
 #endif
@@ -550,7 +550,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             if (funct3 != 0U || (funct7 != 0U && funct7 != 0x20U))
                 return false;
             break;
-        case 0x2bU: /* U06 CTA-local custom-1 subset. */
+        case 0x2bU: /* U08 CTA-local custom-1 subset. */
 #if TU_STAGE >= 6
             if (funct3 == TU_GPU_FUNCT3_BARRIER) {
                 if (ins != TU_GPU_OPCODE_CUSTOM1)
@@ -567,7 +567,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
 #else
             return false;
 #endif
-        case 0x63U: /* U05 conditional branch. */
+        case 0x63U: /* U07 conditional branch. */
             if (TU_STAGE < 5 || (funct3 != 0U && funct3 != 1U &&
                                   funct3 != 4U && funct3 != 5U &&
                                   funct3 != 6U && funct3 != 7U))
@@ -597,7 +597,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             return false;
         }
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
         if (opcode == TU_GPU_OPCODE_CUSTOM1 &&
             (funct3 == TU_GPU_FUNCT3_LDS_W ||
              funct3 == TU_GPU_FUNCT3_STS_W)) {
@@ -678,13 +678,13 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             /* Check each lane before sampling its local value; only a fully
              * valid group publishes pending architectural load state. */
             for (uint32_t lane = 0; lane < TU_LANES; ++lane) {
-#if TU_STAGE < 19
+#if !TU_HAS_UNIT_22
                 uint32_t at;
 #endif
 
                 if (!(issue_mask & (1U << lane)))
                     continue;
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
                 values[lane] = memory_value[lane];
 #else
                 at = warp->regs[lane][rs1] + imm;
@@ -746,7 +746,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             case 0x23U: { /* SW */
                 uint32_t at = r[rs1] + imm;
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
                 at = memory_at[lane];
 #elif TU_STAGE >= 14
                 if (!tu_word_address(vm, at, TU_VM_ACCESS_W, true, &at))
@@ -756,7 +756,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
                     return false;
 #endif
                 tu_write_word(vram, at,
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
                               memory_value[lane]
 #else
                               r[rs2]
@@ -766,7 +766,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             }
 #if TU_STAGE >= 8
             case 0x07U: { /* FLW: synchronous raw-bit FP load. */
-#if TU_STAGE < 19
+#if !TU_HAS_UNIT_22
                 uint32_t at = r[rs1] + imm;
 
 #if TU_STAGE >= 14
@@ -778,7 +778,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
 #endif
 #endif
                 warp->fp_regs[lane][rd] =
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
                     memory_value[lane];
 #else
                     tu_read_word(vram, at TU_MEMORY_ARG);
@@ -789,7 +789,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             case 0x27U: { /* FSW: synchronous raw-bit FP store. */
                 uint32_t at = r[rs1] + imm;
 
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
                 at = memory_at[lane];
 #elif TU_STAGE >= 14
                 if (!tu_word_address(vm, at, TU_VM_ACCESS_W, true, &at))
@@ -799,7 +799,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
                     return false;
 #endif
                 tu_write_word(vram, at,
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
                               memory_value[lane]
 #else
                               warp->fp_regs[lane][rs2]
@@ -911,7 +911,7 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
             stats->splits++;
             split_seen[selected] = true;
         }
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
 issue_done:
 #endif
         ;

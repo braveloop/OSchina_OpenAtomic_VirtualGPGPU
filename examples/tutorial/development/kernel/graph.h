@@ -17,7 +17,7 @@ int tu_graph_exec_destroy(TuTask *owner, u64 exec);
 int tu_graph_drop_owner(TuTask *owner);
 int tu_graph_scope_preflight(TuContext *context);
 int tu_graph_scope_drop(TuContext *context);
-#if TU_UNIT >= 37
+#if TU_UNIT >= 39
 int tu_graph_test_set_edge(TuTask *owner, u64 graph, u32 node, u32 dep);
 #endif
 bool tu_graph_capturing(TuTask *owner);

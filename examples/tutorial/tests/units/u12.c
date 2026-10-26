@@ -1,178 +1,64 @@
-#include "bo.h"
 #include "tu_contract.h"
-#include "uapi.h"
+#include "user_loader.h"
+#include "task.h"
+#include "usercopy.h"
+
+extern u8 tu_user_u12_start[];
+extern u8 tu_user_u12_end[];
+
+static int tu_check_copyout_preflight(void)
+{
+    static TuTask fixture;
+    u8 payload[40];
+    u64 root, writable, read_only;
+    int result = -1;
+
+    memset(&fixture, 0, sizeof(fixture));
+    memset(payload, 0x29, sizeof(payload));
+    if (tu_task_allocate_page(&fixture, TU_PAGE_TABLE, &root) != 0)
+        goto done;
+    fixture.user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
+    if (tu_task_allocate_page(&fixture, TU_PAGE_USER, &writable) != 0 ||
+        tu_task_allocate_page(&fixture, TU_PAGE_USER, &read_only) != 0 ||
+        tu_task_map_page(&fixture, 0x400000U, writable,
+                         PTE_U | PTE_R | PTE_W) != 0 ||
+        tu_task_map_page(&fixture, 0x401000U, read_only,
+                         PTE_U | PTE_R) != 0)
+        goto done;
+    memset((void *)(writable + PAGE_SIZE - 24U), 0xa5, 24U);
+    if (tu_copy_to_user(&fixture.user_table, 0x401000U - 24U,
+                        payload, sizeof(payload)) == 0)
+        goto done;
+    for (u32 index = 0; index < 24U; ++index) {
+        if (((u8 *)writable)[PAGE_SIZE - 24U + index] != 0xa5U)
+            goto done;
+    }
+    result = 0;
+done:
+    tu_task_release(&fixture);
+    return result;
+}
 
 int tu_test_unit12(void)
 {
-    TuTask owner = {0};
-    TuTask foreign = {0};
-    DmaBuffer page = {0};
-    TuBoTransfer transfer = {0};
-    u64 context = 0, first = 0;
-    u64 root = 0, readonly = 0;
-    u64 handles[TU_BO_CAPACITY] = {0};
-    u32 created = 0;
-    int result = -1;
+    static TuTask rejected;
+    _Alignas(8) u8 header_bytes[520U];
+    elf64_ehdr_t *header = (elf64_ehdr_t *)header_bytes;
 
-    if (tu_bo_init() != TU_UAPI_OK)
+    if (tu_user_u12_end - tu_user_u12_start < 512U)
         return -1;
-    owner.slot = 1U;
-    owner.generation = 0x1234U;
-    foreign.slot = 0U;
-    foreign.generation = 0x4321U;
-    if (tu_context_create(&owner, 0, &context) != TU_UAPI_OK ||
-        tu_bo_create(&owner, context, TU_BO_GRANULARITY,
-                     &first) != TU_UAPI_OK ||
-        dma_alloc_pages(0, &page) != 0)
-        goto done;
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        ((u8 *)page.cpu_addr)[i] = (u8)(i * 3U + 7U);
-    if (tu_bo_transfer_begin(&owner, context, first, 0,
-                             page.phys_addr, TU_DMA_PAGE_BYTES, false,
-                             &transfer) != TU_UAPI_OK)
-        goto done;
-    if (tu_bo_destroy(&owner, context, first) != TU_UAPI_BUSY)
-        goto done;
-    if (tu_bo_transfer_wait(&transfer) != TU_UAPI_OK ||
-        !transfer.quiet)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        ((u8 *)page.cpu_addr)[i] = 0;
-    if (tu_bo_transfer_begin(&owner, context, first, 0,
-                             page.phys_addr, TU_DMA_PAGE_BYTES, true,
-                             &transfer) != TU_UAPI_OK ||
-        tu_bo_transfer_wait(&transfer) != TU_UAPI_OK ||
-        !transfer.quiet)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        if (((u8 *)page.cpu_addr)[i] != (u8)(i * 3U + 7U))
-            goto done;
-    if (tu_bo_destroy(&foreign, context, first) != TU_UAPI_STALE)
-        goto done;
-    if (tu_bo_transfer_begin(&owner, context, first, 0,
-                             page.phys_addr, TU_DMA_PAGE_BYTES, false,
-                             &transfer) != TU_UAPI_OK ||
-        tu_ring_reset(transfer.ring) != 0 ||
-        tu_bo_transfer_wait(&transfer) != TU_UAPI_EXECUTION ||
-        !transfer.quiet)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    if (tu_bo_create(&owner, context, TU_BO_GRANULARITY,
-                     &handles[0]) != TU_UAPI_STALE ||
-        tu_bo_transfer_begin(&owner, context, first, 0,
-                             page.phys_addr, TU_DMA_PAGE_BYTES, false,
-                             &transfer) != TU_UAPI_STALE)
-        goto done;
-    if (tu_bo_destroy(&owner, context, first) != TU_UAPI_OK)
-        goto done;
-    first = 0;
-    if (tu_context_destroy(&owner, context) != TU_UAPI_OK)
-        goto done;
-    context = 0;
-    if (tu_context_create(&owner, 0, &context) != TU_UAPI_OK ||
-        tu_bo_create(&owner, context, TU_BO_GRANULARITY,
-                     &first) != TU_UAPI_OK)
-        goto done;
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        ((u8 *)page.cpu_addr)[i] = (u8)(i * 5U + 11U);
-    if (tu_bo_transfer_begin(&owner, context, first, 0,
-                             page.phys_addr, TU_DMA_PAGE_BYTES, false,
-                             &transfer) != TU_UAPI_OK ||
-        tu_bo_transfer_wait(&transfer) != TU_UAPI_OK ||
-        !transfer.quiet)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        ((u8 *)page.cpu_addr)[i] = 0;
-    if (tu_bo_transfer_begin(&owner, context, first, 0,
-                             page.phys_addr, TU_DMA_PAGE_BYTES, true,
-                             &transfer) != TU_UAPI_OK ||
-        tu_bo_transfer_wait(&transfer) != TU_UAPI_OK ||
-        !transfer.quiet)
-        goto done;
-    tu_bo_transfer_end(&transfer);
-    for (u32 i = 0; i < TU_DMA_PAGE_BYTES; ++i)
-        if (((u8 *)page.cpu_addr)[i] != (u8)(i * 5U + 11U))
-            goto done;
-    if (tu_task_allocate_page(&owner, TU_PAGE_TABLE, &root) != 0)
-        goto done;
-    owner.user_table.root_ppn.value = root >> PAGE_SIZE_BITS;
-    if (tu_task_allocate_page(&owner, TU_PAGE_USER, &readonly) != 0 ||
-        tu_task_map_page(&owner, 0x400000ULL, readonly,
-                         PTE_U | PTE_R) != 0)
-        goto done;
-    memset((void *)readonly, 0, PAGE_SIZE);
-    TuBoCopy *read_copy = (TuBoCopy *)readonly;
-    read_copy->header.version = TU_UAPI_VERSION;
-    read_copy->header.size = sizeof(*read_copy);
-    read_copy->context = context;
-    read_copy->handle = first;
-    read_copy->user_va = 0x400100ULL;
-    read_copy->bytes = 16;
-    read_copy->direction = TU_BO_COPY_H2D;
-    for (u32 i = 0; i < 16; ++i)
-        ((u8 *)readonly)[0x100U + i] = (u8)(i + 13U);
-    if (tu_uapi_dispatch(&owner, TU_UAPI_BO_COPY, 0x400000ULL,
-                          sizeof(*read_copy)) != TU_UAPI_OK)
-        goto done;
-    TuBoDestroy *read_destroy = (TuBoDestroy *)readonly;
-    memset((void *)readonly, 0, sizeof(*read_destroy));
-    read_destroy->header.version = TU_UAPI_VERSION;
-    read_destroy->header.size = sizeof(*read_destroy);
-    read_destroy->context = context;
-    read_destroy->handle = first;
-    if (tu_uapi_dispatch(&owner, TU_UAPI_BO_DESTROY, 0x400000ULL,
-                          sizeof(*read_destroy)) != TU_UAPI_OK)
-        goto done;
-    first = 0;
-    dma_free_pages(&page);
-    page = (DmaBuffer){0};
-    if (tu_context_destroy(&owner, context) != TU_UAPI_OK)
-        goto done;
-    context = 0;
+    memcpy(header_bytes + 1U, tu_user_u12_start, 512U);
+    if (tu_user_load_elf(&rejected, header_bytes + 1U,
+                         512U) == 0)
+        return -1;
+    memcpy(header_bytes, tu_user_u12_start, 512U);
+    header->e_phoff = 1U;
+    if (tu_user_load_elf(&rejected, header_bytes, 512U) == 0)
+        return -1;
+    if (tu_check_copyout_preflight() != 0)
+        return -1;
     if (tu_run_user_unit(12U) != 0)
-        goto done;
-
-    /* One user Task exited with a live BO.  All 64 slots must be reusable. */
-    if (tu_context_create(&owner, 0, &context) != TU_UAPI_OK)
-        goto done;
-    for (; created < TU_BO_CAPACITY; ++created)
-        if (tu_bo_create(&owner, context, TU_BO_GRANULARITY,
-                         &handles[created]) != TU_UAPI_OK)
-            goto done;
-    if (tu_bo_create(&owner, context, TU_BO_GRANULARITY,
-                     &first) != TU_UAPI_NO_MEMORY)
-        goto done;
-    for (u32 i = 0; i < created; ++i) {
-        if (tu_bo_destroy(&owner, context, handles[i]) != TU_UAPI_OK)
-            goto done;
-        handles[i] = 0;
-    }
-    created = 0;
-    if (tu_context_destroy(&owner, context) != TU_UAPI_OK)
-        goto done;
-    context = 0;
-    tu_puts("TU U12 CHECK U-mode BO DMA, owner, busy and cleanup\n");
-    result = 0;
-done:
-    if (transfer.submitted) {
-        if (!transfer.quiet && tu_bo_transfer_wait(&transfer) !=
-                               TU_UAPI_OK && !transfer.quiet)
-            tu_puts("TU U12 CLEANUP FAIL: DMA still active\n");
-        if (transfer.quiet)
-            tu_bo_transfer_end(&transfer);
-    }
-    if (page.cpu_addr && !transfer.submitted)
-        dma_free_pages(&page);
-    if (first)
-        tu_bo_destroy(&owner, context, first);
-    for (u32 i = 0; i < created; ++i)
-        if (handles[i])
-            tu_bo_destroy(&owner, context, handles[i]);
-    if (context)
-        tu_context_destroy(&owner, context);
-    tu_task_release(&owner);
-    return result;
+        return -1;
+    tu_puts("TU U12 CHECK two U-mode Tasks, yield, ELF and query\n");
+    return 0;
 }

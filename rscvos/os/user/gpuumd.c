@@ -490,45 +490,81 @@ static int run_transport_fault_case(u32 device_count)
     u64 source_va, target_va, args_va, completed = 0;
     u32 original = 0x5a5aa5a5U;
     u32 received = 0;
+    u32 attempts = 0;
     int status = TGPU_ERROR_NOT_READY;
 
-    if (tgpuContextCreateOnDevice(&source, device_count - 1) !=
-            TGPU_SUCCESS ||
-        tgpuContextCreateOnDevice(&target, device_count - 2) !=
-            TGPU_SUCCESS ||
-        tgpuMalloc(source, &source_memory, &source_va, sizeof(original)) !=
-            TGPU_SUCCESS ||
-        tgpuMalloc(target, &target_memory, &target_va, sizeof(original)) !=
-            TGPU_SUCCESS ||
-        tgpuMalloc(source, &args_memory, &args_va, sizeof(args)) !=
-            TGPU_SUCCESS ||
-        tgpuMemcpy(source, source_memory, 0, &original, sizeof(original),
-                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
-        tgpuMemcpy(target, target_memory, 0, &original, sizeof(original),
-                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
-        tgpuMemcpy(source, args_memory, 0, &args, sizeof(args),
-                   TGPU_MEMCPY_HOST_TO_DEVICE) != TGPU_SUCCESS ||
-        tgpuLaunchKernel(source, 0, GPU_KERNEL_VEC_ADD, args_memory, 0,
-                         grid, block, 0) != TGPU_SUCCESS ||
-        tgpuTransportConnect(&transport, source, target) != TGPU_SUCCESS ||
-        tgpuTransportRegisterWindow(&transport, source_memory, source_va,
-                                    target_memory, target_va,
-                                    sizeof(original)) != TGPU_SUCCESS ||
-        tgpuTransportPost(&transport, 6000, 0, 0) != TGPU_SUCCESS) {
-        return -1;
-    }
+#define FAULT_EXPECT(call, phase) do { \
+    int call_status = (call); \
+    if (call_status != TGPU_SUCCESS) { \
+        printf("TGPU TRANSPORT FAULT FAIL phase=%s status=%d expected=%d " \
+               "source=%u target=%u\n", phase, call_status, TGPU_SUCCESS, \
+               device_count - 1, device_count - 2); \
+        return -1; \
+    } \
+} while (0)
+    FAULT_EXPECT(tgpuContextCreateOnDevice(&source, device_count - 1),
+                 "source-context");
+    FAULT_EXPECT(tgpuContextCreateOnDevice(&target, device_count - 2),
+                 "target-context");
+    FAULT_EXPECT(tgpuMalloc(source, &source_memory, &source_va,
+                            sizeof(original)), "source-malloc");
+    FAULT_EXPECT(tgpuMalloc(target, &target_memory, &target_va,
+                            sizeof(original)), "target-malloc");
+    FAULT_EXPECT(tgpuMalloc(source, &args_memory, &args_va, sizeof(args)),
+                 "args-malloc");
+    FAULT_EXPECT(tgpuMemcpy(source, source_memory, 0, &original,
+                            sizeof(original), TGPU_MEMCPY_HOST_TO_DEVICE),
+                 "source-h2d");
+    FAULT_EXPECT(tgpuMemcpy(target, target_memory, 0, &original,
+                            sizeof(original), TGPU_MEMCPY_HOST_TO_DEVICE),
+                 "target-h2d");
+    FAULT_EXPECT(tgpuMemcpy(source, args_memory, 0, &args, sizeof(args),
+                            TGPU_MEMCPY_HOST_TO_DEVICE), "args-h2d");
+    FAULT_EXPECT(tgpuLaunchKernel(source, 0, GPU_KERNEL_VEC_ADD, args_memory,
+                                  0, grid, block, 0), "fault-launch");
+    FAULT_EXPECT(tgpuTransportConnect(&transport, source, target), "connect");
+    FAULT_EXPECT(tgpuTransportRegisterWindow(&transport, source_memory,
+                                              source_va, target_memory,
+                                              target_va, sizeof(original)),
+                 "register");
+    FAULT_EXPECT(tgpuTransportPost(&transport, 6000, 0, 0), "post");
+#undef FAULT_EXPECT
     for (u32 attempt = 0; attempt < 1000000U; attempt++) {
         status = tgpuTransportCompletion(&transport, &completed);
+        attempts = attempt + 1;
         if (status != TGPU_ERROR_NOT_READY) {
             break;
         }
     }
-    if (status != TGPU_ERROR_EXECUTION || completed != 0 ||
-        tgpuMemcpy(target, target_memory, 0, &received, sizeof(received),
-                   TGPU_MEMCPY_DEVICE_TO_HOST) != TGPU_SUCCESS ||
-        received != original ||
-        tgpuFree(target, target_memory) != TGPU_SUCCESS ||
-        tgpuContextDestroy(target) != TGPU_SUCCESS) {
+    if (status != TGPU_ERROR_EXECUTION || completed != 0) {
+        printf("TGPU TRANSPORT FAULT FAIL phase=completion status=%d "
+               "expected=%d completed=%llu attempts=%u state=%u\n",
+               status, TGPU_ERROR_EXECUTION, (unsigned long long)completed,
+               attempts, transport.state);
+        return -2;
+    }
+    status = tgpuMemcpy(target, target_memory, 0, &received, sizeof(received),
+                        TGPU_MEMCPY_DEVICE_TO_HOST);
+    if (status != TGPU_SUCCESS) {
+        printf("TGPU TRANSPORT FAULT FAIL phase=target-d2h status=%d "
+               "expected=%d\n", status, TGPU_SUCCESS);
+        return -2;
+    }
+    if (received != original) {
+        printf("TGPU TRANSPORT FAULT FAIL phase=target-canary "
+               "received=%x expected=%x\n", received, original);
+        return -2;
+    }
+    status = tgpuFree(target, target_memory);
+    if (status != TGPU_SUCCESS) {
+        printf("TGPU TRANSPORT FAULT FAIL phase=target-free status=%d "
+               "expected=%d\n", status, TGPU_SUCCESS);
+        return -2;
+    }
+    status = tgpuContextDestroy(target);
+    if (status != TGPU_SUCCESS) {
+        printf("TGPU TRANSPORT FAULT FAIL phase=target-destroy status=%d "
+               "expected=%d\n", status, TGPU_SUCCESS);
         return -2;
     }
     (void)tgpuContextDestroy(source);
@@ -908,8 +944,13 @@ static int run_host_staged_test(void)
             }
         }
     }
-    if (run_transport_fault_case(properties.device_count) != 0) {
-        return -220;
+    {
+        int fault_case_status = run_transport_fault_case(properties.device_count);
+        if (fault_case_status != 0) {
+            printf("TGPU TRANSPORT FAULT FAIL result=%d\n",
+                   fault_case_status);
+            return -220;
+        }
     }
     printf("TGPU HOST STAGED PASS pairs=%d transport=pinned-d2h-h2d "
            "reuse=4b-3x,65537-3x invalid=connected-allpairs "

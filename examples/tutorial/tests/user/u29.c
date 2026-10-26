@@ -1,25 +1,16 @@
 #include "tu_userlib.h"
 #include "tu_device_abi.h"
 
-#define U29_BLOCK 65536U
-#define U29_WORDS 32U
-#define U29_BYTES (U29_WORDS * sizeof(TuU32))
+#define PAGE64K 65536ULL
+#define WORDS 32U
 
-typedef struct PoolBlock {
-    TuU64 block;
-    TuU64 bo;
-    TuU64 bo_offset;
-    TuU64 gpu_va;
-} PoolBlock;
+extern const unsigned char tu_user_gpu_module_add_start[];
+extern const unsigned char tu_user_gpu_module_add_end[];
+extern const unsigned char tu_user_gpu_module_xor_start[];
+extern const unsigned char tu_user_gpu_module_xor_end[];
 
-extern const unsigned char tu_user_gpu_stream_add_start[];
-extern const unsigned char tu_user_gpu_stream_add_end[];
-
-_Alignas(4096) static unsigned char seed[U29_BLOCK];
-_Alignas(4096) static unsigned char readback[U29_BLOCK];
-_Alignas(4096) static TuU32 input[U29_WORDS];
-_Alignas(4096) static TuU32 output[U29_WORDS];
-static TuU32 parameters[3];
+static TuU32 input_a[WORDS], input_b[WORDS], output[WORDS];
+static TuU32 arguments[3];
 
 static void header(TuUapiHeader *value, TuU32 bytes)
 {
@@ -28,364 +19,261 @@ static void header(TuUapiHeader *value, TuU32 bytes)
     value->reserved[0] = value->reserved[1] = 0;
 }
 
-static TuS64 request(TuU32 operation, void *argument, TuU32 bytes)
+static TuS64 copy(TuU64 context, TuU64 bo, void *data, TuU32 direction)
 {
-    for (TuU32 attempt = 0; attempt < 8192U; ++attempt) {
-        TuS64 status = tu_gpu_request(operation, argument, bytes);
+    TuBoCopy request = {0};
 
-        if (status != TU_UAPI_BUSY)
-            return status;
-        if (tu_user_yield() != TU_UAPI_OK)
-            return TU_UAPI_EXECUTION;
-    }
-    return TU_UAPI_TIMEOUT;
+    header(&request.header, sizeof(request));
+    request.context = context;
+    request.handle = bo;
+    request.user_va = (TuU64)data;
+    request.bytes = WORDS * sizeof(TuU32);
+    request.direction = direction;
+    return tu_gpu_request(TU_UAPI_BO_COPY, &request, sizeof(request));
 }
 
-static TuS64 pool_create(TuU64 context, TuU64 *pool)
+static TuS64 load(TuU64 context, const unsigned char *start,
+                  const unsigned char *end, TuU64 *module)
 {
-    TuPoolCreate value = {0};
+    TuModuleLoad request = {0};
     TuS64 status;
 
-    header(&value.header, sizeof(value));
-    value.context = context;
-    value.capacity_bytes = 4U * U29_BLOCK;
-    status = request(TU_UAPI_POOL_CREATE, &value, sizeof(value));
+    header(&request.header, sizeof(request));
+    request.context = context;
+    request.image_uva = (TuU64)start;
+    request.image_bytes = (TuU32)((TuU64)end - (TuU64)start);
+    request.param_bytes = sizeof(arguments);
+    status = tu_gpu_request(TU_UAPI_MODULE_LOAD, &request, sizeof(request));
     if (status == TU_UAPI_OK)
-        *pool = value.pool;
+        *module = request.module;
     return status;
 }
 
-static TuS64 pool_alloc(TuU64 pool, PoolBlock *block)
+static TuS64 function(TuU64 module, TuU64 *handle)
 {
-    TuPoolAlloc value = {0};
+    TuFunctionGet request = {0};
     TuS64 status;
 
-    header(&value.header, sizeof(value));
-    value.pool = pool;
-    value.bytes = U29_BLOCK;
-    status = request(TU_UAPI_POOL_ALLOC, &value, sizeof(value));
+    header(&request.header, sizeof(request));
+    request.module = module;
+    request.name[0] = 'm';
+    request.name[1] = 'a';
+    request.name[2] = 'i';
+    request.name[3] = 'n';
+    status = tu_gpu_request(TU_UAPI_FUNCTION_GET, &request, sizeof(request));
     if (status == TU_UAPI_OK)
-        *block = (PoolBlock){value.block, value.bo, value.bo_offset,
-                             value.gpu_va};
+        *handle = request.function;
     return status;
 }
 
-static TuS64 pool_free(TuU64 pool, TuU64 block)
+static TuS64 launch(TuU64 context, TuU64 function_handle)
 {
-    TuPoolFree value = {0};
+    TuLaunchSync request = {0};
 
-    header(&value.header, sizeof(value));
-    value.pool = pool;
-    value.block = block;
-    return request(TU_UAPI_POOL_FREE, &value, sizeof(value));
+    header(&request.header, sizeof(request));
+    request.context = context;
+    request.function = function_handle;
+    request.params_uva = (TuU64)arguments;
+    request.param_bytes = sizeof(arguments);
+    request.grid = 1U;
+    request.block = WORDS;
+    return tu_gpu_request(TU_UAPI_LAUNCH_SYNC, &request, sizeof(request));
 }
 
-static TuS64 pool_destroy(TuU64 pool)
+static int public_negatives(TuU64 context, TuU64 module,
+                            TuU64 function_handle, TuU32 card)
 {
-    TuPoolDestroy value = {0};
+    TuModuleLoad bad_image = {0};
+    TuFunctionGet bad_name = {0};
+    TuLaunchSync bad_launch = {0};
+    TuContextCreate other = {0};
+    TuContextDestroy destroy = {0};
 
-    header(&value.header, sizeof(value));
-    value.pool = pool;
-    return request(TU_UAPI_POOL_DESTROY, &value, sizeof(value));
-}
-
-static TuS64 bo_copy(TuU64 context, const PoolBlock *block,
-                     void *host, TuU32 bytes, TuU32 direction)
-{
-    TuBoCopy copy = {0};
-
-    header(&copy.header, sizeof(copy));
-    copy.context = context;
-    copy.handle = block->bo;
-    copy.offset = block->bo_offset;
-    copy.user_va = (TuU64)host;
-    copy.bytes = bytes;
-    copy.direction = direction;
-    return request(TU_UAPI_BO_COPY, &copy, sizeof(copy));
-}
-
-static TuS64 pin(void *host, TuU32 access, TuU64 *handle)
-{
-    TuHostRegister value = {0};
-    TuS64 status;
-
-    header(&value.header, sizeof(value));
-    value.user_va = (TuU64)host;
-    value.bytes = U29_BYTES;
-    value.access = access;
-    status = request(TU_UAPI_HOST_REGISTER, &value, sizeof(value));
-    if (status == TU_UAPI_OK)
-        *handle = value.pin;
-    return status;
-}
-
-static TuS64 unpin(TuU64 handle)
-{
-    TuHostUnregister value = {0};
-
-    header(&value.header, sizeof(value));
-    value.pin = handle;
-    return request(TU_UAPI_HOST_UNREGISTER, &value, sizeof(value));
-}
-
-static TuS64 stream_call(TuU32 operation, TuU64 stream)
-{
-    TuStreamHandle value = {0};
-
-    header(&value.header, sizeof(value));
-    value.stream = stream;
-    return request(operation, &value, sizeof(value));
-}
-
-static TuS64 load_kernel(TuU64 context, TuU64 *module, TuU64 *function)
-{
-    TuModuleLoad load = {0};
-    TuFunctionGet get = {0};
-    TuS64 status;
-
-    header(&load.header, sizeof(load));
-    load.context = context;
-    load.image_uva = (TuU64)tu_user_gpu_stream_add_start;
-    load.image_bytes = (TuU32)((TuU64)tu_user_gpu_stream_add_end -
-                                (TuU64)tu_user_gpu_stream_add_start);
-    load.param_bytes = sizeof(parameters);
-    status = request(TU_UAPI_MODULE_LOAD, &load, sizeof(load));
-    if (status != TU_UAPI_OK)
-        return status;
-    *module = load.module;
-    header(&get.header, sizeof(get));
-    get.module = *module;
-    get.name[0] = 'm'; get.name[1] = 'a';
-    get.name[2] = 'i'; get.name[3] = 'n';
-    status = request(TU_UAPI_FUNCTION_GET, &get, sizeof(get));
-    if (status == TU_UAPI_OK)
-        *function = get.function;
-    return status;
-}
-
-static TuS64 copy_host(TuU64 context, TuU64 stream, TuU64 pin_handle,
-                       const PoolBlock *block, TuU32 direction)
-{
-    TuCopyAsync copy = {0};
-
-    header(&copy.header, sizeof(copy));
-    copy.context = context;
-    copy.stream = stream;
-    copy.pin = pin_handle;
-    copy.bo = block->bo;
-    copy.bo_offset = block->bo_offset;
-    copy.bytes = U29_BYTES;
-    copy.direction = direction;
-    return request(TU_UAPI_COPY_ASYNC, &copy, sizeof(copy));
-}
-
-static TuS64 copy_d2d(TuU64 context, TuU64 stream,
-                      const PoolBlock *source, const PoolBlock *target)
-{
-    TuCopyD2DAsync copy = {0};
-
-    header(&copy.header, sizeof(copy));
-    copy.context = context;
-    copy.stream = stream;
-    copy.src_va = source->gpu_va;
-    copy.dst_va = target->gpu_va;
-    copy.bytes = U29_BYTES;
-    return request(TU_UAPI_COPY_D2D_ASYNC, &copy, sizeof(copy));
-}
-
-static TuU32 word(TuU32 card, TuU32 slot, TuU32 round, TuU32 lane)
-{
-    return 2700U + card * 1009U + slot * 107U + round * 37U + lane * 3U;
-}
-
-static int seed_block(TuU64 context, const PoolBlock *block,
-                      TuU32 card, TuU32 slot, TuU32 round, TuU32 index)
-{
-    for (TuU32 byte = 0; byte < U29_BLOCK; ++byte)
-        seed[byte] = (unsigned char)(0x27U + card * 13U + slot * 17U +
-                                     round * 23U + index * 29U + byte);
-    return bo_copy(context, block, seed, U29_BLOCK, TU_BO_COPY_H2D) ==
-           TU_UAPI_OK ? 0 : -1;
-}
-
-static int check_block(TuU64 context, const PoolBlock *block,
-                       TuU32 card, TuU32 slot, TuU32 round, TuU32 index)
-{
-    if (bo_copy(context, block, readback, U29_BLOCK,
-                TU_BO_COPY_D2H) != TU_UAPI_OK)
+    header(&bad_image.header, sizeof(bad_image));
+    bad_image.context = context;
+    bad_image.image_uva = ~0ULL;
+    bad_image.image_bytes = (TuU32)((TuU64)tu_user_gpu_module_add_end -
+                                     (TuU64)tu_user_gpu_module_add_start);
+    bad_image.param_bytes = sizeof(arguments);
+    if (tu_gpu_request(TU_UAPI_MODULE_LOAD, &bad_image,
+                       sizeof(bad_image)) != TU_UAPI_FAULT ||
+        bad_image.module)
         return -1;
-    for (TuU32 byte = 0; byte < U29_BLOCK; ++byte)
-        if (readback[byte] != (unsigned char)(0x27U + card * 13U +
-            slot * 17U + round * 23U + index * 29U + byte))
-            return -1;
-    return 0;
-}
-
-static int check_work_block(TuU64 context, const PoolBlock *block,
-                            TuU32 card, TuU32 slot, TuU32 round,
-                            TuU32 index)
-{
-    if (bo_copy(context, block, readback, U29_BLOCK,
-                TU_BO_COPY_D2H) != TU_UAPI_OK)
+    header(&bad_name.header, sizeof(bad_name));
+    bad_name.module = module;
+    bad_name.name[0] = 'n';
+    bad_name.name[1] = 'o';
+    bad_name.name[2] = 'p';
+    if (tu_gpu_request(TU_UAPI_FUNCTION_GET, &bad_name,
+                       sizeof(bad_name)) != TU_UAPI_INVALID ||
+        bad_name.function)
         return -1;
-    for (TuU32 byte = 0; byte < U29_BLOCK; ++byte) {
-        unsigned char expected = (unsigned char)(0x27U + card * 13U +
-            slot * 17U + round * 23U + index * 29U + byte);
-
-        if (byte < U29_BYTES) {
-            TuU32 value = word(card, slot, round, byte / sizeof(TuU32));
-
-            if (index == 2U)
-                value *= 2U;
-            expected = (unsigned char)(value >> (8U *
-                       (byte & (sizeof(TuU32) - 1U))));
-        }
-        if (readback[byte] != expected)
-            return -1;
-    }
-    return 0;
-}
-
-static int kernel_round(TuU32 card, TuU32 slot, TuU32 round,
-                        TuU64 context, TuU64 stream, TuU64 function,
-                        const PoolBlock *source, const PoolBlock *target,
-                        const PoolBlock *result, TuU64 input_pin,
-                        TuU64 output_pin)
-{
-    TuLaunchAsync launch = {0};
-
-    for (TuU32 lane = 0; lane < U29_WORDS; ++lane) {
-        input[lane] = word(card, slot, round, lane);
-        output[lane] = 0xeeeeeeeeU;
-    }
-    parameters[0] = (TuU32)target->gpu_va;
-    parameters[1] = (TuU32)target->gpu_va;
-    parameters[2] = (TuU32)result->gpu_va;
-    header(&launch.header, sizeof(launch));
-    launch.context = context;
-    launch.stream = stream;
-    launch.function = function;
-    launch.params_uva = (TuU64)parameters;
-    launch.param_bytes = sizeof(parameters);
-    launch.grid = 1U;
-    launch.block = 32U;
-    if (copy_host(context, stream, input_pin, source,
-                  TU_BO_COPY_H2D) != TU_UAPI_OK ||
-        copy_d2d(context, stream, source, target) != TU_UAPI_OK ||
-        request(TU_UAPI_LAUNCH_ASYNC, &launch,
-                sizeof(launch)) != TU_UAPI_OK ||
-        copy_host(context, stream, output_pin, result,
-                  TU_BO_COPY_D2H) != TU_UAPI_OK ||
-        stream_call(TU_UAPI_STREAM_SYNC, stream) != TU_UAPI_OK)
+    header(&bad_launch.header, sizeof(bad_launch));
+    bad_launch.context = context;
+    bad_launch.function = function_handle;
+    bad_launch.params_uva = ~0ULL;
+    bad_launch.param_bytes = sizeof(arguments);
+    bad_launch.grid = 1U;
+    bad_launch.block = WORDS;
+    if (tu_gpu_request(TU_UAPI_LAUNCH_SYNC, &bad_launch,
+                       sizeof(bad_launch)) != TU_UAPI_FAULT)
         return -1;
-    for (TuU32 lane = 0; lane < U29_WORDS; ++lane)
-        if (output[lane] != 2U * word(card, slot, round, lane))
-            return -1;
-    return 0;
+    bad_launch.params_uva = (TuU64)arguments;
+    bad_launch.param_bytes -= sizeof(TuU32);
+    if (tu_gpu_request(TU_UAPI_LAUNCH_SYNC, &bad_launch,
+                       sizeof(bad_launch)) != TU_UAPI_INVALID)
+        return -1;
+    bad_launch.param_bytes = sizeof(arguments);
+    bad_launch.block = WORDS - 1U;
+    if (tu_gpu_request(TU_UAPI_LAUNCH_SYNC, &bad_launch,
+                       sizeof(bad_launch)) != TU_UAPI_INVALID)
+        return -1;
+    header(&other.header, sizeof(other));
+    other.device = card;
+    if (tu_gpu_request(TU_UAPI_CONTEXT_CREATE, &other,
+                       sizeof(other)) != TU_UAPI_OK)
+        return -1;
+    bad_launch.context = other.handle;
+    bad_launch.block = WORDS;
+    if (tu_gpu_request(TU_UAPI_LAUNCH_SYNC, &bad_launch,
+                       sizeof(bad_launch)) != TU_UAPI_STALE)
+        return -1;
+    header(&destroy.header, sizeof(destroy));
+    destroy.handle = other.handle;
+    return tu_gpu_request(TU_UAPI_CONTEXT_DESTROY, &destroy,
+                          sizeof(destroy)) == TU_UAPI_OK ? 0 : -1;
 }
 
-static int one_card(TuU32 card, TuU32 slot, int keep_live)
+static TuS64 unload(TuU64 module)
+{
+    TuModuleUnload request = {0};
+
+    header(&request.header, sizeof(request));
+    request.module = module;
+    return tu_gpu_request(TU_UAPI_MODULE_UNLOAD, &request, sizeof(request));
+}
+
+static int mapped_buffer(TuU64 context, TuU32 index, TuU64 *bo, TuU64 *va)
+{
+    TuBoCreate create = {0};
+    TuVaReserve reserve = {0};
+    TuVmMap map = {0};
+
+    header(&create.header, sizeof(create));
+    create.context = context;
+    create.bytes = PAGE64K;
+    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
+                       sizeof(create)) != TU_UAPI_OK)
+        return -1;
+    *bo = create.handle;
+    header(&reserve.header, sizeof(reserve));
+    reserve.context = context;
+    reserve.address = 0x40000ULL + (TuU64)index * PAGE64K;
+    reserve.bytes = PAGE64K;
+    if (tu_gpu_request(TU_UAPI_VA_RESERVE, &reserve,
+                       sizeof(reserve)) != TU_UAPI_OK)
+        return -1;
+    *va = reserve.address;
+    header(&map.header, sizeof(map));
+    map.context = context;
+    map.address = *va;
+    map.bo_handle = *bo;
+    map.bytes = PAGE64K;
+    map.permissions = TU_VM_ACCESS_R | TU_VM_ACCESS_W;
+    return tu_gpu_request(TU_UAPI_VM_MAP, &map, sizeof(map)) == TU_UAPI_OK ?
+           0 : -1;
+}
+
+static int one_card(TuU32 card, TuU32 slot)
 {
     TuContextCreate create = {0};
     TuContextDestroy destroy = {0};
-    TuStreamCreate stream_create = {0};
-    TuModuleUnload unload = {0};
-    PoolBlock block[2][3];
-    PoolBlock previous;
-    TuU64 context, stream, pool[2] = {0};
-    TuU64 input_pin = 0, output_pin = 0, module = 0, function = 0;
+    TuU64 bo[3] = {0}, va[3] = {0};
+    TuU64 module[2] = {0}, function_handle[2] = {0};
+    const unsigned char *start[2] = {
+        tu_user_gpu_module_add_start, tu_user_gpu_module_xor_start};
+    const unsigned char *end[2] = {
+        tu_user_gpu_module_add_end, tu_user_gpu_module_xor_end};
 
     header(&create.header, sizeof(create));
     create.device = card;
-    if (request(TU_UAPI_CONTEXT_CREATE, &create,
-                sizeof(create)) != TU_UAPI_OK)
+    if (tu_gpu_request(TU_UAPI_CONTEXT_CREATE, &create,
+                       sizeof(create)) != TU_UAPI_OK)
         return 1;
-    context = create.handle;
-    if (pool_create(context, &pool[0]) != TU_UAPI_OK ||
-        pool_create(context, &pool[1]) != TU_UAPI_OK)
-        return 2;
-    for (TuU32 group = 0; group < 2U; ++group)
-        for (TuU32 index = 0; index < 3U; ++index)
-            if (pool_alloc(pool[group], &block[group][index]) != TU_UAPI_OK ||
-                (block[group][index].bo_offset & (U29_BLOCK - 1U)) ||
-                (block[group][index].gpu_va & (U29_BLOCK - 1U)))
-                return 3;
-    header(&stream_create.header, sizeof(stream_create));
-    stream_create.context = context;
-    if (request(TU_UAPI_STREAM_CREATE, &stream_create,
-                sizeof(stream_create)) != TU_UAPI_OK)
+    for (TuU32 index = 0; index < 3; ++index)
+        if (mapped_buffer(create.handle, index, &bo[index], &va[index]))
+            return 2;
+    for (TuU32 index = 0; index < 3; ++index)
+        arguments[index] = (TuU32)va[index];
+    for (TuU32 image = 0; image < 2; ++image)
+        if (load(create.handle, start[image], end[image],
+                 &module[image]) != TU_UAPI_OK ||
+            function(module[image], &function_handle[image]) != TU_UAPI_OK)
+            return 3;
+    if (!module[0] || !module[1] || module[0] == module[1] ||
+        !function_handle[0] || !function_handle[1] ||
+        function_handle[0] == function_handle[1] ||
+        public_negatives(create.handle, module[0],
+                         function_handle[0], card) ||
+        tu_user_yield() != TU_UAPI_OK)
         return 4;
-    stream = stream_create.stream;
-    if (pin(input, TU_HOST_ACCESS_READ, &input_pin) != TU_UAPI_OK ||
-        pin(output, TU_HOST_ACCESS_READ | TU_HOST_ACCESS_WRITE,
-            &output_pin) != TU_UAPI_OK ||
-        load_kernel(context, &module, &function) != TU_UAPI_OK)
-        return 5;
-    if (card == 0U && tu_user_yield() != TU_UAPI_OK)
-        return 6;
-    for (TuU32 index = 0; index < 3U; ++index)
-        if (seed_block(context, &block[1][index], card, slot, 0U,
-                       index + 3U))
-            return 7;
-    for (TuU32 round = 0; round < 2U; ++round) {
-        for (TuU32 index = 0; index < 3U; ++index)
-            if (seed_block(context, &block[0][index], card, slot,
-                           round, index))
-                return 8;
-        if (kernel_round(card, slot, round, context, stream, function,
-                         &block[0][0], &block[0][1], &block[0][2],
-                         input_pin, output_pin))
-            return 9;
-        for (TuU32 index = 0; index < 3U; ++index)
-            if (check_work_block(context, &block[0][index], card, slot,
-                                 round, index))
-                return 16;
-        for (TuU32 index = 0; index < 3U; ++index)
-            if (check_block(context, &block[1][index], card, slot,
-                            index == 1U && round == 1U ? 1U : 0U,
-                            index + 3U))
-                return 10;
-        if (round == 0U) {
-            previous = block[1][1];
-            if (pool_free(pool[1], previous.block) != TU_UAPI_OK ||
-                pool_alloc(pool[1], &block[1][1]) != TU_UAPI_OK ||
-                block[1][1].bo != previous.bo ||
-                block[1][1].bo_offset != previous.bo_offset ||
-                block[1][1].gpu_va != previous.gpu_va ||
-                block[1][1].block == previous.block ||
-                pool_free(pool[1], previous.block) != TU_UAPI_STALE ||
-                seed_block(context, &block[1][1], card, slot, 1U, 4U))
-                return 11;
+    for (TuU32 round = 0; round < 2; ++round) {
+        for (TuU32 lane = 0; lane < WORDS; ++lane) {
+            input_a[lane] = 2000U * card + 257U * slot +
+                            31U * round + 3U * lane;
+            input_b[lane] = 17U * card + 11U * slot +
+                            13U * round + 5U * lane;
+        }
+        if (copy(create.handle, bo[0], input_a, TU_BO_COPY_H2D) != TU_UAPI_OK ||
+            copy(create.handle, bo[1], input_b, TU_BO_COPY_H2D) != TU_UAPI_OK)
+            return 5;
+        for (TuU32 image = 0; image < 2; ++image) {
+            if (launch(create.handle, function_handle[image]) != TU_UAPI_OK ||
+                copy(create.handle, bo[2], output,
+                     TU_BO_COPY_D2H) != TU_UAPI_OK)
+                return 6;
+            for (TuU32 lane = 0; lane < WORDS; ++lane) {
+                TuU32 expected = input_a[lane] + input_b[lane];
+                if (image)
+                    expected ^= 0x5a5U;
+                if (output[lane] != expected)
+                    return 7;
+            }
         }
     }
-    if (unpin(input_pin) != TU_UAPI_OK ||
-        unpin(output_pin) != TU_UAPI_OK)
-        return 12;
-    header(&unload.header, sizeof(unload));
-    unload.module = module;
-    if (request(TU_UAPI_MODULE_UNLOAD, &unload,
-                sizeof(unload)) != TU_UAPI_OK ||
-        stream_call(TU_UAPI_STREAM_DESTROY, stream) != TU_UAPI_OK)
-        return 13;
-    for (TuU32 index = 0; index < 3U; ++index)
-        if (pool_free(pool[0], block[0][index].block) != TU_UAPI_OK)
-            return 14;
-    if (pool_destroy(pool[0]) != TU_UAPI_OK)
-        return 15;
-    if (!keep_live) {
-        for (TuU32 index = 0; index < 3U; ++index)
-            if (pool_free(pool[1], block[1][index].block) != TU_UAPI_OK)
-                return 17;
-        if (pool_destroy(pool[1]) != TU_UAPI_OK)
-            return 18;
-        header(&destroy.header, sizeof(destroy));
-        destroy.handle = context;
-        if (request(TU_UAPI_CONTEXT_DESTROY, &destroy,
-                    sizeof(destroy)) != TU_UAPI_OK)
-            return 19;
+    for (TuU32 image = 0; image < 2; ++image)
+        if (unload(module[image]) != TU_UAPI_OK)
+            return 8;
+    if (launch(create.handle, function_handle[0]) != TU_UAPI_STALE)
+        return 8;
+    for (TuU32 index = 0; index < 3; ++index) {
+        TuVmUnmap unmap = {0};
+        TuVaRelease release = {0};
+        TuBoDestroy bo_destroy = {0};
+
+        header(&unmap.header, sizeof(unmap));
+        unmap.context = create.handle;
+        unmap.address = va[index];
+        unmap.bytes = PAGE64K;
+        header(&release.header, sizeof(release));
+        release.context = create.handle;
+        release.address = va[index];
+        release.bytes = PAGE64K;
+        header(&bo_destroy.header, sizeof(bo_destroy));
+        bo_destroy.context = create.handle;
+        bo_destroy.handle = bo[index];
+        if (tu_gpu_request(TU_UAPI_VM_UNMAP, &unmap,
+                           sizeof(unmap)) != TU_UAPI_OK ||
+            tu_gpu_request(TU_UAPI_VA_RELEASE, &release,
+                           sizeof(release)) != TU_UAPI_OK ||
+            tu_gpu_request(TU_UAPI_BO_DESTROY, &bo_destroy,
+                           sizeof(bo_destroy)) != TU_UAPI_OK)
+            return 9;
     }
-    /* Only the last card keeps one live pool and Context for Task exit. */
-    return 0;
+    header(&destroy.header, sizeof(destroy));
+    destroy.handle = create.handle;
+    return tu_gpu_request(TU_UAPI_CONTEXT_DESTROY, &destroy,
+                          sizeof(destroy)) == TU_UAPI_OK ? 0 : 10;
 }
 
 int main(int slot)
@@ -398,9 +286,7 @@ int main(int slot)
         (query.count != 1U && query.count != 6U))
         return 1;
     for (TuU32 card = 0; card < query.count; ++card) {
-        int status = one_card(card, (TuU32)slot,
-                              card + 1U == query.count);
-
+        int status = one_card(card, (TuU32)slot);
         if (status)
             return 10 + status;
     }

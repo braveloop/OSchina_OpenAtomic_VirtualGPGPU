@@ -5,6 +5,7 @@
 #include <rvos/vram.h>
 #include <rvos/weights.h>
 #include <rvos/plic.h>
+#include <rvos/iommu.h>
 extern int sbi_console_getchar(void);
 
 PciDevice gpu_pci_devices[GPU_MAX_DEVICES];
@@ -39,6 +40,9 @@ void os_main()
    kvminithart();
    set_kernel_trap_entry();
    plic_init();
+   if (rvos_iommu_init() != 0) {
+      panic("IOMMU initialization failed");
+   }
    gpu_selftest(&gpu_pci_devices[0]);
    int weight_status = 1;
    for (u32 ordinal = 0; ordinal < gpu_pci_device_count; ordinal++) {
@@ -86,6 +90,12 @@ void os_main()
          panic("gpu async ring enable failed");
       }
    }
+#if RVOS_IOMMU_STRICT_MODE
+   rvos_iommu_strict_fixture();
+#endif
+#if RVOS_IOMMU_FIXTURE
+   gpu_iommu_dma_fixture();
+#endif
    gpu_shared_irq_selftest();
    gpu_multidevice_reset_selftest();
 

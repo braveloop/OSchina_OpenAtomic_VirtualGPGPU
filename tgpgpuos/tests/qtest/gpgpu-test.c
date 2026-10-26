@@ -126,12 +126,38 @@ static uint32_t qtest_wait_reg_mask(QPCIDevice *pdev, QPCIBar bar,
         }
         g_usleep(100);
     } while (g_get_monotonic_time() < deadline);
+    if (reg == GPGPU_REG_MANAGED_FAULT_STATUS ||
+        reg == GPGPU_REG_WAITING_WARPS ||
+        reg == GPGPU_REG_PENDING_FAULT_GROUPS) {
+        /* Failure-only snapshot: these independent MMIO reads are not atomic.
+         * Do not perturb the normal polling/deadline path. */
+        g_printerr("MANAGED_TIMEOUT_DIAG NONATOMIC global=%08x error=%08x "
+                   "ring=%08x/%08x fault_seq=%08x:%08x reset=%08x "
+                   "waiting=%08x groups=%08x fault=%08x "
+                   "token=%08x:%08x va=%08x insns=%08x:%08x\n",
+                   qpci_io_readl(pdev, bar, GPGPU_REG_GLOBAL_STATUS),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_ERROR_STATUS),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_RING_HEAD),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_RING_TAIL),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_FAULT_SEQ_HI),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_FAULT_SEQ_LO),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_RESET_GENERATION),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_WAITING_WARPS),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_PENDING_FAULT_GROUPS),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_MANAGED_FAULT_STATUS),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_MANAGED_FAULT_TOKEN_HI),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_MANAGED_FAULT_TOKEN_LO),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_MANAGED_FAULT_VA),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_PERF_SIMT_INSNS_HI),
+                   qpci_io_readl(pdev, bar, GPGPU_REG_PERF_SIMT_INSNS_LO));
+    }
     g_error("timeout waiting for register 0x%x: value=0x%x mask=0x%x expected=0x%x",
             reg, value, mask, expected);
     return value;
 }
 
-static uint32_t qtest_wait_vram32(QPCIDevice *pdev, QPCIBar bar2,
+static uint32_t qtest_wait_vram32(QPCIDevice *pdev, QPCIBar bar0,
+                                  QPCIBar bar2,
                                   uint64_t offset, uint32_t expected)
 {
     int64_t deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
@@ -144,9 +170,41 @@ static uint32_t qtest_wait_vram32(QPCIDevice *pdev, QPCIBar bar2,
         }
         g_usleep(100);
     } while (g_get_monotonic_time() < deadline);
+    /* Failure-only snapshot; independent MMIO reads are not atomic. */
+    g_printerr("MANAGED_TIMEOUT_DIAG NONATOMIC global=%08x error=%08x "
+               "ring=%08x/%08x fault_seq=%08x:%08x reset=%08x "
+               "waiting=%08x groups=%08x fault=%08x "
+               "token=%08x:%08x va=%08x insns=%08x:%08x "
+               "gate=%08x ordinary=%08x later=%08x\n",
+               qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_RING_TAIL),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_FAULT_SEQ_HI),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_FAULT_SEQ_LO),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_RESET_GENERATION),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_WAITING_WARPS),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_PENDING_FAULT_GROUPS),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_MANAGED_FAULT_STATUS),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_MANAGED_FAULT_TOKEN_HI),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_MANAGED_FAULT_TOKEN_LO),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_MANAGED_FAULT_VA),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_PERF_SIMT_INSNS_HI),
+               qpci_io_readl(pdev, bar0, GPGPU_REG_PERF_SIMT_INSNS_LO),
+               qpci_io_readl(pdev, bar2, 0x50004),
+               qpci_io_readl(pdev, bar2, 0x5000c),
+               qpci_io_readl(pdev, bar2, 0x50028));
     g_error("timeout waiting for VRAM 0x%" PRIx64
             ": value=0x%x expected=0x%x", offset, value, expected);
     return value;
+}
+
+static void *managed_failure_log_before(GString *cmd_line, void *arg)
+{
+    if (g_getenv("RVOSGPGPU_MANAGED_DIAG")) {
+        g_string_append(cmd_line, " -d guest_errors");
+    }
+    return arg;
 }
 
 static void qtest_vm_program(QPCIDevice *pdev, QPCIBar bar0,
@@ -3290,8 +3348,8 @@ static void gpgpu_test_managed_warp_progress(void *obj, void *data,
 
     /* Release ordinary warps only after the fault token is observable. */
     qpci_io_writel(pdev, bar2, 0x50004, 1);
-    qtest_wait_vram32(pdev, bar2, 0x5000c, 1);
-    qtest_wait_vram32(pdev, bar2, 0x50028, 8);
+    qtest_wait_vram32(pdev, bar0, bar2, 0x5000c, 1);
+    qtest_wait_vram32(pdev, bar0, bar2, 0x50028, 8);
     g_assert_cmpuint(qpci_io_readl(pdev, bar0,
                                   GPGPU_REG_MANAGED_FAULT_STATUS), !=, 0);
     g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_HEAD), ==, 0);
@@ -4199,7 +4257,10 @@ static void gpgpu_register_nodes(void)
     qos_add_test("managed-abort", "gpgpu",
                  gpgpu_test_managed_abort, NULL);
     qos_add_test("managed-warp-progress", "gpgpu",
-                 gpgpu_test_managed_warp_progress, NULL);
+                 gpgpu_test_managed_warp_progress,
+                 &(QOSGraphTestOptions) {
+                     .before = managed_failure_log_before,
+                 });
     qos_add_test("managed-fault-coalesce", "gpgpu",
                  gpgpu_test_managed_fault_coalesce, NULL);
     qos_add_test("managed-fault-serial", "gpgpu",

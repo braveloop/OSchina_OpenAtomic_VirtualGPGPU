@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline negative matrix for the U50 Safetensors importer."""
+"""Offline negative matrix for the U52 Safetensors importer."""
 
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ import model_import as importer
 
 class ModelImportTests(unittest.TestCase):
     def setUp(self):
-        self.work = tempfile.TemporaryDirectory(prefix="u50-model-test-")
+        self.work = tempfile.TemporaryDirectory(prefix="u52-model-test-")
         self.addCleanup(self.work.cleanup)
         self.path = Path(self.work.name) / "model.safetensors"
         self.path.write_bytes(importer.fixture_bytes())

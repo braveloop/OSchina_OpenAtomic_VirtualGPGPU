@@ -1,7 +1,14 @@
-#include "operators.h"
+#include "runtime.h"
 
 int main(int slot)
 {
+    TuRuntimeBuffer buffer = {0};
+
     (void)slot;
-    return tu_user_yield() == TU_UAPI_OK ? 0 : 1;
+    if (tu_user_yield() != TU_UAPI_OK ||
+        tu_runtime_set_device(0) != TU_UAPI_OK ||
+        tu_runtime_malloc(65536U, &buffer) != TU_UAPI_OK ||
+        tu_runtime_free(&buffer) != TU_UAPI_OK)
+        return 45;
+    return 0;
 }

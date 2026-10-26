@@ -1,4 +1,4 @@
-/* U45: one CTA / one Warp, with observed load and dependency transitions. */
+/* U47: one CTA / one Warp, with observed load and dependency transitions. */
     .option norvc
     .option norelax
     .section .text

@@ -2,152 +2,152 @@
 #include "user_loader.h"
 #include "trap.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 11
+#if TU_HAS_UNIT_13
 #include "context.h"
 #endif
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
 #include "bo.h"
 #endif
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_15
 #include "gpuva.h"
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
 #include "gpu_vm.h"
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 #include "fence.h"
 #endif
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 #include "primary.h"
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 #include "module.h"
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
 #include "stream.h"
 #endif
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 #include "event.h"
 #endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 #include "pin.h"
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 #include "pool.h"
 #endif
-#if TU_UNIT >= 31
+#if TU_HAS_UNIT_19
 #include "managed.h"
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 #include "graph.h"
 #endif
 
 extern u64 kernel_satp;
 extern void tu_irq_entry(void);
-extern u8 tu_user_u10_start[], tu_user_u10_end[];
-#if TU_UNIT >= 11
-extern u8 tu_user_u11_start[], tu_user_u11_end[];
-#endif
-#if TU_UNIT >= 12
 extern u8 tu_user_u12_start[], tu_user_u12_end[];
-#endif
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_13
 extern u8 tu_user_u13_start[], tu_user_u13_end[];
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_14
 extern u8 tu_user_u14_start[], tu_user_u14_end[];
 #endif
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_15
+extern u8 tu_user_u15_start[], tu_user_u15_end[];
+#endif
+#if TU_HAS_UNIT_16
 extern u8 tu_user_u16_start[], tu_user_u16_end[];
 #endif
-#if TU_UNIT >= 17
-extern u8 tu_user_u17_start[], tu_user_u17_end[];
-#endif
-#if TU_UNIT >= 18
-extern u8 tu_user_u18_start[], tu_user_u18_end[];
-#endif
-#if TU_UNIT >= 19
-extern u8 tu_user_u19_start[], tu_user_u19_end[];
-#endif
-#if TU_UNIT >= 20
-extern u8 tu_user_u20_start[], tu_user_u20_end[];
-#endif
-#if TU_UNIT >= 21
-extern u8 tu_user_u21_start[], tu_user_u21_end[];
-#endif
-#if TU_UNIT >= 22
-extern u8 tu_user_u22_start[], tu_user_u22_end[];
-#endif
-#if TU_UNIT >= 23
-extern u8 tu_user_u23_start[], tu_user_u23_end[];
-#endif
-#if TU_UNIT >= 24
-extern u8 tu_user_u24_start[], tu_user_u24_end[];
-#endif
-#if TU_UNIT >= 25
+#if TU_HAS_UNIT_25
 extern u8 tu_user_u25_start[], tu_user_u25_end[];
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_26
 extern u8 tu_user_u26_start[], tu_user_u26_end[];
 #endif
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_27
 extern u8 tu_user_u27_start[], tu_user_u27_end[];
 #endif
-#if TU_UNIT >= 28
+#if TU_HAS_UNIT_28
 extern u8 tu_user_u28_start[], tu_user_u28_end[];
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_29
 extern u8 tu_user_u29_start[], tu_user_u29_end[];
 #endif
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_30
 extern u8 tu_user_u30_start[], tu_user_u30_end[];
 #endif
-#if TU_UNIT >= 41
-extern u8 tu_user_u41_start[], tu_user_u41_end[];
+#if TU_HAS_UNIT_31
+extern u8 tu_user_u31_start[], tu_user_u31_end[];
 #endif
-#if TU_UNIT >= 42
-extern u8 tu_user_u42_start[], tu_user_u42_end[];
+#if TU_HAS_UNIT_32
+extern u8 tu_user_u32_start[], tu_user_u32_end[];
 #endif
-#if TU_UNIT >= 43
+#if TU_HAS_UNIT_33
+extern u8 tu_user_u33_start[], tu_user_u33_end[];
+#endif
+#if TU_HAS_UNIT_34
+extern u8 tu_user_u34_start[], tu_user_u34_end[];
+#endif
+#if TU_HAS_UNIT_35
+extern u8 tu_user_u35_start[], tu_user_u35_end[];
+#endif
+#if TU_HAS_UNIT_36
+extern u8 tu_user_u36_start[], tu_user_u36_end[];
+#endif
+#if TU_HAS_UNIT_37
+extern u8 tu_user_u37_start[], tu_user_u37_end[];
+#endif
+#if TU_HAS_U17_INTEGRATION
+extern u8 tu_user_u17_start[], tu_user_u17_end[];
+#endif
+#if TU_HAS_U18_INTEGRATION
+extern u8 tu_user_u18_start[], tu_user_u18_end[];
+#endif
+#if TU_HAS_UNIT_43
 extern u8 tu_user_u43_start[], tu_user_u43_end[];
 #endif
-#if TU_UNIT >= 44
+#if TU_HAS_UNIT_44
 extern u8 tu_user_u44_start[], tu_user_u44_end[];
 #endif
-#if TU_UNIT >= 45
+#if TU_HAS_UNIT_45
 extern u8 tu_user_u45_start[], tu_user_u45_end[];
 #endif
-#if TU_UNIT >= 46
+#if TU_HAS_UNIT_46
 extern u8 tu_user_u46_start[], tu_user_u46_end[];
 #endif
-#if TU_UNIT >= 47
+#if TU_HAS_UNIT_47
 extern u8 tu_user_u47_start[], tu_user_u47_end[];
 #endif
-#if TU_UNIT >= 48
+#if TU_HAS_UNIT_48
 extern u8 tu_user_u48_start[], tu_user_u48_end[];
 #endif
-#if TU_UNIT >= 49
+#if TU_HAS_UNIT_49
 extern u8 tu_user_u49_start[], tu_user_u49_end[];
 #endif
-#if TU_UNIT >= 50
+#if TU_HAS_UNIT_50
 extern u8 tu_user_u50_start[], tu_user_u50_end[];
 #endif
-#if TU_UNIT >= 51
+#if TU_HAS_UNIT_51
 extern u8 tu_user_u51_start[], tu_user_u51_end[];
 #endif
-#if TU_UNIT >= 52
+#if TU_HAS_UNIT_52
 extern u8 tu_user_u52_start[], tu_user_u52_end[];
 #endif
-#if TU_UNIT >= 53
+#if TU_HAS_UNIT_53
 extern u8 tu_user_u53_start[], tu_user_u53_end[];
-#if TU_UNIT >= 54
+#endif
+#if TU_HAS_UNIT_54
 extern u8 tu_user_u54_start[], tu_user_u54_end[];
 #endif
-#if TU_UNIT >= 57
-extern u8 tu_user_u57_start[], tu_user_u57_end[];
+#if TU_HAS_UNIT_55
+extern u8 tu_user_u55_start[], tu_user_u55_end[];
+#if TU_HAS_UNIT_56
+extern u8 tu_user_u56_start[], tu_user_u56_end[];
 #endif
-#if TU_UNIT >= 58
-extern u8 tu_user_u58_start[], tu_user_u58_end[];
+#if TU_HAS_UNIT_59
+extern u8 tu_user_u59_start[], tu_user_u59_end[];
+#endif
+#if TU_HAS_UNIT_60
+extern u8 tu_user_u60_start[], tu_user_u60_end[];
 #endif
 #endif
 
@@ -184,10 +184,10 @@ TuTask *tu_task_current(void)
     return tu_running;
 }
 
-#if TU_UNIT >= 18
+#if TU_HAS_UNIT_27
 static int tu_task_current_valid(TuTask *task, u64 handle)
 {
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
     return tu_context_validate_identity(task, handle, NULL);
 #else
     TuContext *context;
@@ -284,7 +284,7 @@ int tu_task_allocate_page(TuTask *task, TuTaskPageKind kind, u64 *physical)
     return 0;
 }
 
-#if TU_UNIT >= 31
+#if TU_HAS_UNIT_19
 int tu_task_allocate_block(TuTask *task, u32 order, TuTaskPageKind kind,
                            DmaBuffer **buffer)
 {
@@ -349,74 +349,76 @@ void tu_task_release(TuTask *task)
 {
     if (!task)
         return;
-#if TU_UNIT >= 21
-    /* No owner may release CPU pages while either Task still owns a Job. */
+#if TU_HAS_UNIT_18
+    /* Cancel queued controls, then require all peer jobs and refs quiet. */
+    if (tu_stream_cancel_owner(task) != TU_UAPI_OK)
+        panic("tutorial Stream exit cancellation failed");
     for (u32 slot = 0; slot < TU_TASK_CAPACITY; ++slot)
         if (!tu_stream_owner_quiet(&tu_tasks[slot]))
             panic("tutorial peer Stream cleanup not quiet");
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (tu_bo_owner_preflight(task) != TU_UAPI_OK)
         panic("tutorial private DMA remains unquiet");
 #endif
-#if TU_UNIT >= 18
+#if TU_HAS_UNIT_27
     /* Borrowed handles do not replace the real per-object owner teardown. */
     while (task->current_depth)
         task->current_contexts[--task->current_depth] = 0;
 #endif
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_async_cancel_owner(task) != TU_UAPI_OK)
         panic("tutorial async bind cleanup not quiet");
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (tu_graph_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial Graph cleanup not quiet");
 #endif
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     if (tu_event_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial Event cleanup not quiet");
 #endif
-#if TU_UNIT >= 21
-    if (tu_stream_drop_owner(task) != TU_UAPI_OK)
-        panic("tutorial Stream cleanup not quiet");
-#endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
     if (tu_pin_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial host pin cleanup not quiet");
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (tu_module_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial Module cleanup not quiet");
 #endif
     if (tu_fence_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial fence cleanup not quiet");
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_18
+    if (tu_stream_drop_owner(task) != TU_UAPI_OK)
+        panic("tutorial Stream cleanup not quiet");
+#endif
+#if TU_HAS_UNIT_17
     if (tu_pool_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial Pool cleanup not quiet");
 #endif
-#if TU_UNIT >= 31
+#if TU_HAS_UNIT_19
     if (tu_managed_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial Managed cleanup not quiet");
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_16
     if (tu_gpu_vm_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial GPUVM owner cleanup not quiet");
 #endif
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_15
     if (tu_gpuva_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial GPUVA owner cleanup still referenced");
 #endif
-#if TU_UNIT >= 12
+#if TU_HAS_UNIT_14
     if (tu_bo_drop_owner(task) != TU_UAPI_OK)
         panic("tutorial BO owner cleanup not quiet");
 #endif
-#if TU_UNIT >= 11
+#if TU_HAS_UNIT_13
     tu_context_drop_owner(task);
 #endif
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
     tu_primary_drop_owner(task);
 #endif
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
     for (u32 i = 0; i < TU_TASK_PAGE_LIMIT; ++i)
         if (task->pin_refs[i])
             panic("tutorial Task page remains pinned");
@@ -501,9 +503,9 @@ _Noreturn void tu_task_exit(int status)
     __builtin_unreachable();
 }
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 #define TU_WAIT_STREAM 1U
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 #define TU_WAIT_EVENT 2U
 #endif
 static u64 tu_gpu_wait_count;
@@ -524,7 +526,7 @@ static int tu_task_wait_result(TuTask *task)
     if (task->wait_kind == TU_WAIT_STREAM)
         return tu_stream_wait_result(task, task->wait_handle,
                                       task->wait_tail);
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     if (task->wait_kind == TU_WAIT_EVENT)
         return tu_event_wait_result(task->wait_snapshot);
 #endif
@@ -532,7 +534,7 @@ static int tu_task_wait_result(TuTask *task)
 }
 
 static int tu_task_wait_gpu(TuTask *task, u32 kind, u64 handle, u64 tail
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
                             , TuEventSnapshot *snapshot
 #endif
                             )
@@ -548,13 +550,13 @@ static int tu_task_wait_gpu(TuTask *task, u32 kind, u64 handle, u64 tail
     task->wait_kind = kind;
     task->wait_handle = handle;
     task->wait_tail = tail;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     task->wait_snapshot = snapshot;
 #endif
     status = tu_task_wait_result(task);
     if (status != TU_UAPI_NOT_READY) {
         task->wait_kind = 0;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
         task->wait_snapshot = NULL;
 #endif
         return status;
@@ -566,7 +568,7 @@ static int tu_task_wait_gpu(TuTask *task, u32 kind, u64 handle, u64 tail
              (TaskContext *)&tu_scheduler_context);
     tu_running = task;
     task->wait_kind = 0;
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
     task->wait_snapshot = NULL;
 #endif
     return task->wait_result;
@@ -575,13 +577,13 @@ static int tu_task_wait_gpu(TuTask *task, u32 kind, u64 handle, u64 tail
 int tu_task_wait_gpu_stream(TuTask *task, u64 handle, u64 tail)
 {
     return tu_task_wait_gpu(task, TU_WAIT_STREAM, handle, tail
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
                             , NULL
 #endif
                             );
 }
 
-#if TU_UNIT >= 22
+#if TU_HAS_UNIT_31
 int tu_task_wait_gpu_event(TuTask *task, TuEventSnapshot *snapshot)
 {
     if (!snapshot)
@@ -590,7 +592,7 @@ int tu_task_wait_gpu_event(TuTask *task, TuEventSnapshot *snapshot)
 }
 #endif
 
-static int tu_run_user_unit21(u32 unit, u32 *exited)
+static int tu_run_user_unit30(u32 unit, u32 *exited)
 {
     bool counted[TU_TASK_CAPACITY] = {false};
     u64 previous_sie = r_sie();
@@ -686,218 +688,218 @@ int tu_run_user_unit(u32 unit)
     int result = 0;
     u64 saved_sie = r_sstatus() & SSTATUS_SIE;
 
-    if (unit == 10U) {
-        start = tu_user_u10_start;
-        end = tu_user_u10_end;
-    }
-#if TU_UNIT >= 11
-    else if (unit == 11U) {
-        start = tu_user_u11_start;
-        end = tu_user_u11_end;
-    }
-#endif
-#if TU_UNIT >= 12
-    else if (unit == 12U) {
+    if (unit == 12U) {
         start = tu_user_u12_start;
         end = tu_user_u12_end;
     }
-#endif
-#if TU_UNIT >= 13
+#if TU_HAS_UNIT_13
     else if (unit == 13U) {
         start = tu_user_u13_start;
         end = tu_user_u13_end;
     }
 #endif
-#if TU_UNIT >= 14
+#if TU_HAS_UNIT_14
     else if (unit == 14U) {
         start = tu_user_u14_start;
         end = tu_user_u14_end;
     }
 #endif
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_15
+    else if (unit == 15U) {
+        start = tu_user_u15_start;
+        end = tu_user_u15_end;
+    }
+#endif
+#if TU_HAS_UNIT_16
     else if (unit == 16U) {
         start = tu_user_u16_start;
         end = tu_user_u16_end;
     }
 #endif
-#if TU_UNIT >= 17
-    else if (unit == 17U) {
-        start = tu_user_u17_start;
-        end = tu_user_u17_end;
-    }
-#endif
-#if TU_UNIT >= 18
-    else if (unit == 18U) {
-        start = tu_user_u18_start;
-        end = tu_user_u18_end;
-    }
-#endif
-#if TU_UNIT >= 19
-    else if (unit == 19U) {
-        start = tu_user_u19_start;
-        end = tu_user_u19_end;
-    }
-#endif
-#if TU_UNIT >= 20
-    else if (unit == 20U) {
-        start = tu_user_u20_start;
-        end = tu_user_u20_end;
-    }
-#endif
-#if TU_UNIT >= 21
-    else if (unit == 21U) {
-        start = tu_user_u21_start;
-        end = tu_user_u21_end;
-    }
-#endif
-#if TU_UNIT >= 22
-    else if (unit == 22U) {
-        start = tu_user_u22_start;
-        end = tu_user_u22_end;
-    }
-#endif
-#if TU_UNIT >= 23
-    else if (unit == 23U) {
-        start = tu_user_u23_start;
-        end = tu_user_u23_end;
-    }
-#endif
-#if TU_UNIT >= 24
-    else if (unit == 24U) {
-        start = tu_user_u24_start;
-        end = tu_user_u24_end;
-    }
-#endif
-#if TU_UNIT >= 25
+#if TU_HAS_UNIT_25
     else if (unit == 25U) {
         start = tu_user_u25_start;
         end = tu_user_u25_end;
     }
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_26
     else if (unit == 26U) {
         start = tu_user_u26_start;
         end = tu_user_u26_end;
     }
 #endif
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_27
     else if (unit == 27U) {
         start = tu_user_u27_start;
         end = tu_user_u27_end;
     }
 #endif
-#if TU_UNIT >= 28
+#if TU_HAS_UNIT_28
     else if (unit == 28U) {
         start = tu_user_u28_start;
         end = tu_user_u28_end;
     }
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_29
     else if (unit == 29U) {
         start = tu_user_u29_start;
         end = tu_user_u29_end;
     }
 #endif
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_30
     else if (unit == 30U) {
         start = tu_user_u30_start;
         end = tu_user_u30_end;
     }
 #endif
-#if TU_UNIT >= 41
-    else if (unit == 41U) {
-        start = tu_user_u41_start;
-        end = tu_user_u41_end;
+#if TU_HAS_UNIT_31
+    else if (unit == 31U) {
+        start = tu_user_u31_start;
+        end = tu_user_u31_end;
     }
 #endif
-#if TU_UNIT >= 42
-    else if (unit == 42U) {
-        start = tu_user_u42_start;
-        end = tu_user_u42_end;
+#if TU_HAS_UNIT_32
+    else if (unit == 32U) {
+        start = tu_user_u32_start;
+        end = tu_user_u32_end;
     }
 #endif
-#if TU_UNIT >= 43
+#if TU_HAS_UNIT_33
+    else if (unit == 33U) {
+        start = tu_user_u33_start;
+        end = tu_user_u33_end;
+    }
+#endif
+#if TU_HAS_UNIT_34
+    else if (unit == 34U) {
+        start = tu_user_u34_start;
+        end = tu_user_u34_end;
+    }
+#endif
+#if TU_HAS_UNIT_35
+    else if (unit == 35U) {
+        start = tu_user_u35_start;
+        end = tu_user_u35_end;
+    }
+#endif
+#if TU_HAS_UNIT_36
+    else if (unit == 36U) {
+        start = tu_user_u36_start;
+        end = tu_user_u36_end;
+    }
+#endif
+#if TU_HAS_UNIT_37
+    else if (unit == 37U) {
+        start = tu_user_u37_start;
+        end = tu_user_u37_end;
+    }
+#endif
+#if TU_HAS_U17_INTEGRATION
+    else if (unit == 17U) {
+        start = tu_user_u17_start;
+        end = tu_user_u17_end;
+    }
+#endif
+#if TU_HAS_U18_INTEGRATION
+    else if (unit == 18U) {
+        start = tu_user_u18_start;
+        end = tu_user_u18_end;
+    }
+#endif
+#if TU_HAS_UNIT_43
     else if (unit == 43U) {
         start = tu_user_u43_start;
         end = tu_user_u43_end;
     }
 #endif
-#if TU_UNIT >= 44
+#if TU_HAS_UNIT_44
     else if (unit == 44U) {
         start = tu_user_u44_start;
         end = tu_user_u44_end;
     }
 #endif
-#if TU_UNIT >= 45
+#if TU_HAS_UNIT_45
     else if (unit == 45U) {
         start = tu_user_u45_start;
         end = tu_user_u45_end;
     }
 #endif
-#if TU_UNIT >= 46
+#if TU_HAS_UNIT_46
     else if (unit == 46U) {
         start = tu_user_u46_start;
         end = tu_user_u46_end;
     }
 #endif
-#if TU_UNIT >= 47
+#if TU_HAS_UNIT_47
     else if (unit == 47U) {
         start = tu_user_u47_start;
         end = tu_user_u47_end;
     }
 #endif
-#if TU_UNIT >= 48
+#if TU_HAS_UNIT_48
     else if (unit == 48U) {
         start = tu_user_u48_start;
         end = tu_user_u48_end;
     }
 #endif
-#if TU_UNIT >= 49
+#if TU_HAS_UNIT_49
     else if (unit == 49U) {
         start = tu_user_u49_start;
         end = tu_user_u49_end;
     }
 #endif
-#if TU_UNIT >= 50
+#if TU_HAS_UNIT_50
     else if (unit == 50U) {
         start = tu_user_u50_start;
         end = tu_user_u50_end;
     }
 #endif
-#if TU_UNIT >= 51
+#if TU_HAS_UNIT_51
     else if (unit == 51U) {
         start = tu_user_u51_start;
         end = tu_user_u51_end;
     }
 #endif
-#if TU_UNIT >= 52
+#if TU_HAS_UNIT_52
     else if (unit == 52U) {
         start = tu_user_u52_start;
         end = tu_user_u52_end;
     }
 #endif
-#if TU_UNIT >= 53
+#if TU_HAS_UNIT_53
     else if (unit == 53U) {
         start = tu_user_u53_start;
         end = tu_user_u53_end;
     }
 #endif
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_54
     else if (unit == 54U) {
         start = tu_user_u54_start;
         end = tu_user_u54_end;
     }
 #endif
-#if TU_UNIT >= 57
-    else if (unit == 57U) {
-        start = tu_user_u57_start;
-        end = tu_user_u57_end;
+#if TU_HAS_UNIT_55
+    else if (unit == 55U) {
+        start = tu_user_u55_start;
+        end = tu_user_u55_end;
     }
 #endif
-#if TU_UNIT >= 58
-    else if (unit == 58U) {
-        start = tu_user_u58_start;
-        end = tu_user_u58_end;
+#if TU_HAS_UNIT_56
+    else if (unit == 56U) {
+        start = tu_user_u56_start;
+        end = tu_user_u56_end;
+    }
+#endif
+#if TU_HAS_UNIT_59
+    else if (unit == 59U) {
+        start = tu_user_u59_start;
+        end = tu_user_u59_end;
+    }
+#endif
+#if TU_HAS_UNIT_60
+    else if (unit == 60U) {
+        start = tu_user_u60_start;
+        end = tu_user_u60_end;
     }
 #endif
     else {
@@ -909,7 +911,7 @@ int tu_run_user_unit(u32 unit)
     for (u32 slot = 0; slot < TU_TASK_CAPACITY; ++slot) {
         if (tu_task_prepare(&tu_tasks[slot], slot, start,
                             (size_t)(end - start)) != 0) {
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
             tu_puts("TU USER PREPARE FAIL unit=");
             tu_print_dec(unit);
             tu_puts(" slot=");
@@ -922,9 +924,16 @@ int tu_run_user_unit(u32 unit)
             goto cleanup;
         }
     }
-#if TU_UNIT >= 21
-    if (unit >= 21U) {
-        result = tu_run_user_unit21(unit, &exited);
+#if TU_HAS_UNIT_30
+    if (unit >= 30U
+#if TU_HAS_U17_INTEGRATION
+        || unit == 17U
+#endif
+#if TU_HAS_U18_INTEGRATION
+        || unit == 18U
+#endif
+        ) {
+        result = tu_run_user_unit30(unit, &exited);
     } else
 #endif
     while (exited < TU_TASK_CAPACITY && turns++ < 64U) {
@@ -938,7 +947,7 @@ int tu_run_user_unit(u32 unit)
             __switch((TaskContext *)&tu_scheduler_context,
                      (TaskContext *)&task->switch_context);
             tu_running = NULL;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
             if (task->state == TU_TASK_EXITED &&
                 tu_gpu_vm_async_cancel_owner(task) != TU_UAPI_OK)
                 result = -1;
@@ -967,7 +976,7 @@ int tu_run_user_unit(u32 unit)
 
         if (final_gate_failed)
             result = -1;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
         if (final_gate_failed || scheduler_result != 0) {
             tu_puts("TU USER UNIT DIAG unit=");
             tu_print_dec(unit);

@@ -1,4 +1,4 @@
-/* U09: same CTA-local result plus a bounded 64-round cancellation workload. */
+/* U11: same CTA-local result plus a bounded 64-round cancellation workload. */
     .option norvc
     .option norelax
     .section .text

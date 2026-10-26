@@ -4,6 +4,23 @@ CROSS_COMPILE = riscv64-unknown-elf-
 CFLAGS = -nostdlib -fno-builtin -mcmodel=medany -g \
 	-march=rv64imac_zicsr_zifencei -mabi=lp64
 
+RVOS_IOMMU_STRICT_MODE ?= 0
+ifneq ($(words $(RVOS_IOMMU_STRICT_MODE)),1)
+$(error RVOS_IOMMU_STRICT_MODE must be one value)
+endif
+ifneq ($(filter $(RVOS_IOMMU_STRICT_MODE),0 1 2),$(RVOS_IOMMU_STRICT_MODE))
+$(error RVOS_IOMMU_STRICT_MODE must be 0, 1 (map), or 2 (unmap))
+endif
+CFLAGS += -DRVOS_IOMMU_STRICT_MODE=$(RVOS_IOMMU_STRICT_MODE)
+RVOS_IOMMU_FIXTURE ?= 0
+ifneq ($(words $(RVOS_IOMMU_FIXTURE)),1)
+$(error RVOS_IOMMU_FIXTURE must be one value)
+endif
+ifneq ($(filter $(RVOS_IOMMU_FIXTURE),0 1),$(RVOS_IOMMU_FIXTURE))
+$(error RVOS_IOMMU_FIXTURE must be 0 or 1)
+endif
+CFLAGS += -DRVOS_IOMMU_FIXTURE=$(RVOS_IOMMU_FIXTURE)
+
 GDB = riscv64-unknown-elf-gdb
 # riscv64-unknown-elf-gcc 工具链可以同时编译汇编和 C 代码
 CC = ${CROSS_COMPILE}gcc
@@ -64,6 +81,7 @@ SRCS_C = \
 	loader.c \
 	pci_ecam.c \
 	pci_enumerate.c \
+	iommu.c \
 	plic.c \
 	gpu_vm.c \
 	gpuva.c \

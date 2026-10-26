@@ -1,4 +1,4 @@
-/* U05: all six RV32 branch comparisons, including signed/unsigned split. */
+/* U07: all six RV32 branch comparisons, including signed/unsigned split. */
     .option norvc
     .option norelax
     .section .text

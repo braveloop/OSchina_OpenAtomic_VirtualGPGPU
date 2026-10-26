@@ -1,0 +1,425 @@
+#include "uapi.h"
+#include "usercopy.h"
+#include "tu_contract.h"
+#if TU_UNIT >= 13
+#include "context.h"
+#endif
+#if TU_UNIT >= 14
+#include "bo.h"
+#endif
+#if TU_UNIT >= 15
+#include "gpuva.h"
+#endif
+#include "gpu_vm.h"
+#include "pool.h"
+
+static bool tu_header_valid(const TuUapiHeader *header, u32 exact)
+{
+    return header->version == TU_UAPI_VERSION &&
+           header->size == exact &&
+           !header->reserved[0] && !header->reserved[1];
+}
+
+static TuS64 tu_query(TuTask *task, u64 address)
+{
+    TuDeviceQuery request;
+    volatile u32 *regs;
+    u64 size;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.ordinal >= tu_device_count || request.count ||
+        request.device_version || request.caps || request.vram_bytes)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    regs = (volatile u32 *)tu_devices[request.ordinal].bar[0].addr;
+    if (!regs)
+        return TU_UAPI_NOT_READY;
+    request.count = tu_device_count;
+    request.device_version = regs[GPGPU_REG_DEV_VERSION / sizeof(u32)];
+    request.caps = regs[GPGPU_REG_DEV_CAPS / sizeof(u32)];
+    size = regs[GPGPU_REG_VRAM_SIZE_HI / sizeof(u32)];
+    size = (size << 32) | regs[GPGPU_REG_VRAM_SIZE_LO / sizeof(u32)];
+    request.vram_bytes = size;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    return TU_UAPI_OK;
+}
+
+#if TU_UNIT >= 13
+static TuS64 tu_create(TuTask *task, u64 address)
+{
+    TuContextCreate request;
+    u64 handle;
+    int result;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.flags || request.handle ||
+        request.device >= tu_device_count)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    result = tu_context_create(task, request.device, &handle);
+    if (result != TU_UAPI_OK)
+        return result;
+    request.handle = handle;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) != 0) {
+        tu_context_rollback(task, handle);
+        return TU_UAPI_FAULT;
+    }
+    return TU_UAPI_OK;
+}
+
+static TuS64 tu_destroy(TuTask *task, u64 address)
+{
+    TuContextDestroy request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)))
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    return tu_context_destroy(task, request.handle);
+}
+
+static TuS64 tu_info(TuTask *task, u64 address)
+{
+    TuContextInfo request;
+    u32 device;
+    u64 generation;
+    int result;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.device || request.state || request.device_generation)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    result = tu_context_info(task, request.handle, &device,
+                             &generation);
+    if (result != TU_UAPI_OK)
+        return result;
+    request.device = device;
+    request.state = TU_CONTEXT_ACTIVE;
+    request.device_generation = generation;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    return TU_UAPI_OK;
+}
+#endif
+
+#if TU_UNIT >= 15
+static TuS64 tu_va_reserve_request(TuTask *task, u64 address)
+{
+    TuVaReserve request;
+    u64 reserved;
+    int status;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.flags || request.reserved)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    status = tu_gpuva_reserve(task, request.context, request.address,
+                              request.bytes, &reserved);
+    if (status != TU_UAPI_OK)
+        return status;
+    request.address = reserved;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) != 0) {
+        if (tu_gpuva_release(task, request.context, reserved,
+                             request.bytes) != TU_UAPI_OK)
+            panic("tutorial GPUVA reserve rollback failed");
+        return TU_UAPI_FAULT;
+    }
+    return TU_UAPI_OK;
+}
+
+static TuS64 tu_va_release_request(TuTask *task, u64 address)
+{
+    TuVaRelease request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)))
+        return TU_UAPI_INVALID;
+    return tu_gpuva_release(task, request.context, request.address,
+                            request.bytes);
+}
+#endif
+
+#if TU_UNIT >= 14
+static TuS64 tu_bo_create_request(TuTask *task, u64 address)
+{
+    TuBoCreate request;
+    u64 handle;
+    int status;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.handle || request.flags || request.reserved)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    status = tu_bo_create(task, request.context, request.bytes, &handle);
+    if (status != TU_UAPI_OK)
+        return status;
+    request.handle = handle;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) != 0) {
+        if (tu_bo_destroy(task, request.context, handle) != TU_UAPI_OK)
+            panic("tutorial BO create rollback failed");
+        return TU_UAPI_FAULT;
+    }
+    return TU_UAPI_OK;
+}
+
+static TuS64 tu_bo_destroy_request(TuTask *task, u64 address)
+{
+    TuBoDestroy request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)))
+        return TU_UAPI_INVALID;
+    return tu_bo_destroy(task, request.context, request.handle);
+}
+
+static TuS64 tu_bo_copy_request(TuTask *task, u64 address)
+{
+    TuBoCopy request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.reserved || request.direction > TU_BO_COPY_D2H)
+        return TU_UAPI_INVALID;
+    return tu_bo_copy_user(task, request.context, request.handle,
+                           request.offset, request.user_va, request.bytes,
+                           request.direction);
+}
+#endif
+
+static TuS64 tu_vm_map_request(TuTask *task, u64 address)
+{
+    TuVmMap request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.reserved || !request.permissions ||
+        (request.permissions & ~(TU_VM_ACCESS_R | TU_VM_ACCESS_W |
+                                 TU_VM_ACCESS_X)))
+        return TU_UAPI_INVALID;
+    return tu_gpu_vm_map(task, request.context, request.address,
+                         request.bo_handle, request.bo_offset,
+                         request.bytes, request.permissions);
+}
+
+static TuS64 tu_vm_unmap_request(TuTask *task, u64 address)
+{
+    TuVmUnmap request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)))
+        return TU_UAPI_INVALID;
+    return tu_gpu_vm_unmap(task, request.context, request.address,
+                           request.bytes);
+}
+
+static TuS64 tu_pool_create_request(TuTask *task, u64 address)
+{
+    TuPoolCreate request;
+    u64 handle;
+    int status;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.flags || request.reserved || request.pool)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    status = tu_pool_create(task, request.context, request.capacity_bytes,
+                            &handle);
+    if (status != TU_UAPI_OK)
+        return status;
+    request.pool = handle;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) == 0)
+        return TU_UAPI_OK;
+    return tu_pool_destroy(task, handle) == TU_UAPI_OK ?
+           TU_UAPI_FAULT : TU_UAPI_EXECUTION;
+}
+
+static TuS64 tu_pool_destroy_request(TuTask *task, u64 address)
+{
+    TuPoolDestroy request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)))
+        return TU_UAPI_INVALID;
+    return tu_pool_destroy(task, request.pool);
+}
+
+static TuS64 tu_pool_alloc_request(TuTask *task, u64 address)
+{
+    TuPoolAlloc request;
+    int status;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)) ||
+        request.flags || request.reserved || request.block || request.bo ||
+        request.bo_offset || request.gpu_va)
+        return TU_UAPI_INVALID;
+    if (tu_user_access(&task->user_table, address, sizeof(request),
+                       PTE_W) != 0)
+        return TU_UAPI_FAULT;
+    status = tu_pool_alloc(task, request.pool, request.bytes,
+                            &request.block, &request.bo,
+                            &request.bo_offset, &request.gpu_va);
+    if (status != TU_UAPI_OK)
+        return status;
+    if (tu_copy_to_user(&task->user_table, address, &request,
+                        sizeof(request)) == 0)
+        return TU_UAPI_OK;
+    return tu_pool_free(task, request.pool, request.block) == TU_UAPI_OK ?
+           TU_UAPI_FAULT : TU_UAPI_EXECUTION;
+}
+
+static TuS64 tu_pool_free_request(TuTask *task, u64 address)
+{
+    TuPoolFree request;
+
+    if (tu_copy_from_user(&task->user_table, &request, address,
+                          sizeof(request)) != 0)
+        return TU_UAPI_FAULT;
+    if (!tu_header_valid(&request.header, sizeof(request)))
+        return TU_UAPI_INVALID;
+    return tu_pool_free(task, request.pool, request.block);
+}
+
+TuS64 tu_uapi_dispatch(TuTask *task, u64 operation, u64 address,
+                       u64 bytes)
+{
+    if (!task)
+        return TU_UAPI_EXECUTION;
+    if (operation == TU_UAPI_DEVICE_QUERY) {
+        if (bytes != sizeof(TuDeviceQuery))
+            return TU_UAPI_INVALID;
+        return tu_query(task, address);
+    }
+#if TU_UNIT >= 13
+    if (operation == TU_UAPI_CONTEXT_CREATE) {
+        if (bytes != sizeof(TuContextCreate))
+            return TU_UAPI_INVALID;
+        return tu_create(task, address);
+    }
+    if (operation == TU_UAPI_CONTEXT_DESTROY) {
+        if (bytes != sizeof(TuContextDestroy))
+            return TU_UAPI_INVALID;
+        return tu_destroy(task, address);
+    }
+    if (operation == TU_UAPI_CONTEXT_INFO) {
+        if (bytes != sizeof(TuContextInfo))
+            return TU_UAPI_INVALID;
+        return tu_info(task, address);
+    }
+#endif
+#if TU_UNIT >= 14
+    if (operation == TU_UAPI_BO_CREATE) {
+        if (bytes != sizeof(TuBoCreate))
+            return TU_UAPI_INVALID;
+        return tu_bo_create_request(task, address);
+    }
+    if (operation == TU_UAPI_BO_DESTROY) {
+        if (bytes != sizeof(TuBoDestroy))
+            return TU_UAPI_INVALID;
+        return tu_bo_destroy_request(task, address);
+    }
+    if (operation == TU_UAPI_BO_COPY) {
+        if (bytes != sizeof(TuBoCopy))
+            return TU_UAPI_INVALID;
+        return tu_bo_copy_request(task, address);
+    }
+#endif
+#if TU_UNIT >= 15
+    if (operation == TU_UAPI_VA_RESERVE) {
+        if (bytes != sizeof(TuVaReserve))
+            return TU_UAPI_INVALID;
+        return tu_va_reserve_request(task, address);
+    }
+    if (operation == TU_UAPI_VA_RELEASE) {
+        if (bytes != sizeof(TuVaRelease))
+            return TU_UAPI_INVALID;
+        return tu_va_release_request(task, address);
+    }
+#endif
+    if (operation == TU_UAPI_VM_MAP) {
+        if (bytes != sizeof(TuVmMap))
+            return TU_UAPI_INVALID;
+        return tu_vm_map_request(task, address);
+    }
+    if (operation == TU_UAPI_VM_UNMAP) {
+        if (bytes != sizeof(TuVmUnmap))
+            return TU_UAPI_INVALID;
+        return tu_vm_unmap_request(task, address);
+    }
+    if (operation == TU_UAPI_POOL_CREATE) {
+        if (bytes != sizeof(TuPoolCreate))
+            return TU_UAPI_INVALID;
+        return tu_pool_create_request(task, address);
+    }
+    if (operation == TU_UAPI_POOL_DESTROY) {
+        if (bytes != sizeof(TuPoolDestroy))
+            return TU_UAPI_INVALID;
+        return tu_pool_destroy_request(task, address);
+    }
+    if (operation == TU_UAPI_POOL_ALLOC) {
+        if (bytes != sizeof(TuPoolAlloc))
+            return TU_UAPI_INVALID;
+        return tu_pool_alloc_request(task, address);
+    }
+    if (operation == TU_UAPI_POOL_FREE) {
+        if (bytes != sizeof(TuPoolFree))
+            return TU_UAPI_INVALID;
+        return tu_pool_free_request(task, address);
+    }
+    return TU_UAPI_NOT_SUPPORTED;
+}

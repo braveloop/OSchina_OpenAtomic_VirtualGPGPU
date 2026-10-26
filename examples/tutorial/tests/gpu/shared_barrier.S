@@ -1,4 +1,4 @@
-/* U06: bank0 holds original inputs; bank1 holds second-generation sums.
+/* U08: bank0 holds original inputs; bank1 holds second-generation sums.
  * custom-1 opcode 0x2b: funct3 0 BAR, 1 LDS.W, 2 STS.W. */
     .option norvc
     .option norelax

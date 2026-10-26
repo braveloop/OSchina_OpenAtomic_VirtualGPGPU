@@ -1,6 +1,6 @@
 #include "transport.h"
 
-/* TODO U41: validate a Task-owned endpoint against the selected Primary. */
+/* TODO U43: validate a Task-owned endpoint against the selected Primary. */
 TuS64 tu_transport_endpoint(TuTransport *transport, TuU32 index,
                             TuU32 device,
                             const TuRuntimeBuffer *buffer)
@@ -16,11 +16,11 @@ TuS64 tu_transport_endpoint_span(TuTransport *transport, TuU32 index,
 {
     (void)transport; (void)index; (void)device; (void)buffer;
     (void)source_offset; (void)target_offset;
-    /* TODO U53: bind distinct hidden source and destination spans. */
+    /* TODO U55: bind distinct hidden source and destination spans. */
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-/* TODO U42: pin four 64 KiB READ|WRITE windows and implement D2H -> H2D. */
+/* TODO U44: pin four 64 KiB READ|WRITE windows and implement D2H -> H2D. */
 TuS64 tu_transport_window(TuTransport *transport, TuU32 slot,
                           void *aligned_page)
 {

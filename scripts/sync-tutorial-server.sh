@@ -8,6 +8,450 @@ REMOTE_ROOT=/home/rdpuser/OSchina_OpenAtomic_VirtualGPGPU
 REMOTE_STATE=/home/rdpuser/.local/state/rvosgpgpu
 WSL='C:\Progra~1\WSL\wsl.exe'
 RSYNC_PATH="$WSL -d Ubuntu-24.04 --exec rsync"
+
+# Publish the chapter catalog and book without touching cumulative program code.
+if [ "${1:-}" = --catalog-only ] && [ "$#" -eq 1 ]; then
+    cd "$ROOT"
+    tmp_dir=$(mktemp -d)
+    trap 'find "$tmp_dir" -depth -delete' EXIT
+    files="$tmp_dir/catalog-files.list"
+    hashes="$tmp_dir/catalog-new.sha256"
+    find manuscripts website -type f \
+        ! -name '*.pyc' ! -name '*.log' ! -path '*/__pycache__/*' \
+        ! -path '*/build/*' | LC_ALL=C sort >"$files"
+    printf '%s\n' README.md examples/tutorial/README.md \
+        examples/tutorial/stages.json examples/tutorial/build.py \
+        scripts/sync-tutorial-server.sh >>"$files"
+    LC_ALL=C sort -u -o "$files" "$files"
+    while IFS= read -r path; do
+        case "$path" in
+            manuscripts/*|website/*|README.md|examples/tutorial/README.md|examples/tutorial/stages.json|examples/tutorial/build.py|scripts/sync-tutorial-server.sh) ;;
+            *) echo "refusing catalog path: $path" >&2; exit 1 ;;
+        esac
+        test -f "$path" && test ! -L "$path" || {
+            echo "missing or symlinked catalog source: $path" >&2; exit 1;
+        }
+    done <"$files"
+    tr '\n' '\0' <"$files" | xargs -0 sha256sum -- >"$hashes"
+    python3 - "$tmp_dir/old-catalog.json" "$tmp_dir/retirements.tsv" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+current = json.loads(Path('examples/tutorial/stages.json').read_text())
+chapters = current.pop('chapters')
+redirect_catalog = json.loads(Path('website/chapter_redirects.json').read_text())
+if (len(chapters) != 62 or
+        [c['unit_id'] for c in chapters] !=
+        [None if i == 6 else f'{i if i < 6 else i - 1:02d}'
+         for i in range(62)]):
+    raise SystemExit('invalid local chapter catalog')
+if (redirect_catalog.get('version') != 1 or
+        len(redirect_catalog.get('redirects', [])) != 55 or
+        [entry['new'] for entry in redirect_catalog['redirects']] !=
+        [chapter['document'] for chapter in chapters[7:]]):
+    raise SystemExit('invalid reviewed redirect catalog')
+retire = []
+for index, entry in enumerate(redirect_catalog['redirects'], 7):
+    expected = str(Path(entry['new']).with_name(
+        f'{index-1:02d}-' + Path(entry['new']).name[3:]))
+    if set(entry) != {'old', 'new'} or entry['old'] != expected:
+        raise SystemExit('redirect path differs from approved chapter shift')
+    predecessor = 'manuscripts/' + entry['old']
+    successor = 'manuscripts/' + entry['new']
+    retire.append((predecessor, successor))
+    current['units'][index-1]['document'] = entry['old']
+for part in current['parts'][1:]:
+    if part is current['parts'][1]:
+        part['last'] = '11'
+    else:
+        part['first'] = f'{int(part["first"])-1:02d}'
+        part['last'] = f'{int(part["last"])-1:02d}'
+if len(retire) != 55 or len(set(old for old, _ in retire)) != 55:
+    raise SystemExit('expected exactly 55 reviewed retirement paths')
+Path(sys.argv[1]).write_text(json.dumps(current, ensure_ascii=False, sort_keys=True))
+Path(sys.argv[2]).write_text(''.join(f'{old}\t{new}\n' for old, new in retire))
+PY
+    run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    stage="$REMOTE_STATE/incoming/catalog-$run_id"
+    ssh -o BatchMode=yes "$REMOTE_HOST" "$WSL -d Ubuntu-24.04 --exec bash -s" <<REMOTE
+set -euo pipefail
+test "\$(id -un)" = rdpuser
+test ! -e '$stage'
+mkdir -p '$stage'
+REMOTE
+    rsync -ac --no-times --omit-dir-times --files-from="$files" \
+        -e 'ssh -o BatchMode=yes' --rsync-path="$RSYNC_PATH" \
+        ./ "$REMOTE_HOST:$stage/"
+    rsync -ac -e 'ssh -o BatchMode=yes' --rsync-path="$RSYNC_PATH" \
+        "$hashes" "$REMOTE_HOST:$stage/new.sha256"
+    rsync -ac -e 'ssh -o BatchMode=yes' --rsync-path="$RSYNC_PATH" \
+        "$tmp_dir/old-catalog.json" "$tmp_dir/retirements.tsv" \
+        "$REMOTE_HOST:$stage/"
+    tr '\n' '\0' <"$files" | xargs -0 sha256sum -- >"$tmp_dir/catalog-after.sha256"
+    cmp -s "$hashes" "$tmp_dir/catalog-after.sha256" || {
+        echo 'local catalog changed during staging; commit refused' >&2
+        exit 1
+    }
+    ssh -o BatchMode=yes "$REMOTE_HOST" "$WSL -d Ubuntu-24.04 --exec bash -s" <<REMOTE
+set -euo pipefail
+python3 - <<'PY'
+from pathlib import Path
+import fcntl
+import hashlib
+import json
+import re
+
+root = Path('$REMOTE_ROOT')
+state = Path('$REMOTE_STATE')
+stage = Path('$stage')
+manifest = state / 'managed.sha256'
+quarantine = state / 'quarantine' / 'catalog-$run_id'
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def parse(path):
+    entries = {}
+    for line in path.read_text().splitlines():
+        value, name = line.split('  ', 1)
+        if (not re.fullmatch(r'[0-9a-f]{64}', value) or
+                not name or name.startswith('/') or
+                '..' in Path(name).parts or Path(name).as_posix() != name or
+                name in entries):
+            raise SystemExit('invalid managed manifest line')
+        entries[name] = value
+    return entries
+
+def safe_path(path, base):
+    if path.is_symlink() or any(parent.is_symlink() for parent in path.parents
+                                if parent != base and base in parent.parents):
+        raise SystemExit('symlinked catalog path: ' + str(path))
+
+if (not root.is_dir() or root.is_symlink() or
+        not state.is_dir() or state.is_symlink() or
+        not stage.is_dir() or stage.is_symlink() or
+        not manifest.is_file() or manifest.is_symlink()):
+    raise SystemExit('catalog state unavailable')
+with (state / 'operation.lock').open('a+') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    old = parse(manifest)
+    new = parse(stage / 'new.sha256')
+    before = json.loads((stage / 'old-catalog.json').read_text())
+    after = json.loads((stage / 'examples/tutorial/stages.json').read_text())
+    remote_catalog = root / 'examples/tutorial/stages.json'
+    safe_path(remote_catalog, root)
+    if old.get('examples/tutorial/stages.json') != digest(remote_catalog):
+        raise SystemExit('remote catalog differs from managed manifest')
+    remote_semantics = json.loads(remote_catalog.read_text())
+    repeated = remote_semantics == after
+    if repeated:
+        retired_names = [line.split('\t', 1)[0] for line in
+                         (stage / 'retirements.tsv').read_text().splitlines()]
+        if len(retired_names) != 55 or any(name in old or (root / name).exists()
+                                             for name in retired_names):
+            raise SystemExit('repeat catalog retirement state differs')
+    elif remote_semantics != before:
+        raise SystemExit('remote old catalog differs from local pre-edit semantics')
+    retire = {}
+    for line in (stage / 'retirements.tsv').read_text().splitlines():
+        prior, successor = line.split('\t')
+        if (prior in retire or prior == successor or prior in new or
+                (prior in old) == repeated or successor not in new or
+                not prior.startswith('manuscripts/') or
+                not successor.startswith('manuscripts/') or
+                '..' in Path(prior).parts or '..' in Path(successor).parts):
+            raise SystemExit('invalid catalog retirement: ' + prior)
+        retire[prior] = successor
+    if len(retire) != 55:
+        raise SystemExit('catalog retirement must contain exactly 55 paths')
+    allowed = {'README.md', 'examples/tutorial/README.md',
+               'examples/tutorial/stages.json', 'examples/tutorial/build.py',
+               'scripts/sync-tutorial-server.sh'}
+    if not new or not allowed <= set(new):
+        raise SystemExit('incomplete catalog allowlist')
+    for name, expected in new.items():
+        if not (name.startswith(('manuscripts/', 'website/')) or
+                name in allowed):
+            raise SystemExit('catalog allowlist violation: ' + name)
+        target, staged = root / name, stage / name
+        safe_path(target, root)
+        safe_path(staged, stage)
+        if not staged.is_file() or digest(staged) != expected:
+            raise SystemExit('staged catalog hash mismatch: ' + name)
+        if target.exists():
+            if (name not in old or not target.is_file() or
+                    digest(target) != old[name]):
+                raise SystemExit('unknown or modified remote catalog file: ' + name)
+        elif name in old:
+            raise SystemExit('managed catalog file missing: ' + name)
+    retire_now = {} if repeated else retire
+    for name, successor in retire_now.items():
+        target = root / name
+        safe_path(target, root)
+        if not target.is_file() or digest(target) != old[name]:
+            raise SystemExit('retired catalog file modified or missing: ' + name)
+        if not (stage / successor).is_file():
+            raise SystemExit('retirement successor not staged: ' + successor)
+    changed = [name for name in new if old.get(name) != new[name]]
+    if not changed and not retire_now:
+        print(f'CATALOG SOURCE VERIFY PASS files={len(new)} changed=0 retired=0 repeat=1')
+        raise SystemExit(0)
+    if quarantine.exists() or quarantine.is_symlink():
+        raise SystemExit('catalog quarantine collision')
+    updated = dict(old)
+    for name in retire_now:
+        updated.pop(name)
+    updated.update(new)
+    candidate = state / 'managed.catalog-$run_id.next'
+    if candidate.exists() or candidate.is_symlink():
+        raise SystemExit('catalog manifest candidate collision')
+    candidate.write_text(''.join(f'{updated[name]}  {name}\n'
+                                 for name in sorted(updated)))
+    operations = sorted(set(changed) | set(retire_now))
+    journal = []
+    try:
+        for name in operations:
+            target = root / name
+            if target.exists():
+                backup = quarantine / name
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(backup)
+            journal.append((name, name in new and name in changed))
+            if name in changed:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).rename(target)
+        for name in changed:
+            if digest(root / name) != new[name]:
+                raise SystemExit('post-sync catalog hash mismatch: ' + name)
+        for name in retire_now:
+            if (root / name).exists():
+                raise SystemExit('retired catalog path still present: ' + name)
+        candidate.replace(manifest)
+    except BaseException:
+        for name, installed in reversed(journal):
+            target = root / name
+            if installed and target.exists():
+                staged = stage / name
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(staged)
+            backup = quarantine / name
+            if backup.exists():
+                backup.rename(target)
+        if candidate.exists():
+            candidate.unlink()
+        raise
+    print(f'CATALOG SOURCE VERIFY PASS files={len(new)} changed={len(changed)} retired={len(retire_now)}')
+PY
+REMOTE
+    exit 0
+fi
+
+# Publish book sources while development and device sources are being edited.
+# This branch never retires paths or touches examples/tutorial.
+if [ "${1:-}" = --site-only ] && [ "$#" -eq 1 ]; then
+    cd "$ROOT"
+    test -d manuscripts && test ! -L manuscripts
+    test -d website && test ! -L website
+    tmp_dir=$(mktemp -d)
+    trap 'find "$tmp_dir" -depth -delete' EXIT
+    files="$tmp_dir/site-files.list"
+    hashes="$tmp_dir/site-new.sha256"
+    after="$tmp_dir/site-after.sha256"
+    find manuscripts website -type f \
+        ! -name '*.pyc' ! -name '*.log' ! -path '*/__pycache__/*' \
+        ! -path '*/build/*' | LC_ALL=C sort >"$files"
+    printf '%s\n' scripts/sync-tutorial-server.sh >>"$files"
+    LC_ALL=C sort -u -o "$files" "$files"
+    while IFS= read -r path; do
+        case "$path" in
+            manuscripts/*|website/*|scripts/sync-tutorial-server.sh) ;;
+            *) echo "refusing site path: $path" >&2; exit 1 ;;
+        esac
+        test -f "$path" && test ! -L "$path" || {
+            echo "missing or symlinked site source: $path" >&2; exit 1;
+        }
+    done <"$files"
+    tr '\n' '\0' <"$files" | xargs -0 sha256sum -- >"$hashes"
+
+    # stages.json is not in this allowlist: reject a mixed site/program build.
+    local_stages_sha=$(sha256sum examples/tutorial/stages.json | cut -d' ' -f1)
+    remote_stages_sha=$(ssh -o BatchMode=yes "$REMOTE_HOST" \
+        "$WSL -d Ubuntu-24.04 --exec bash -s" <<REMOTE
+set -euo pipefail
+python3 - <<'PY'
+from pathlib import Path
+import hashlib
+root = Path('$REMOTE_ROOT')
+state = Path('$REMOTE_STATE')
+target = root / 'examples/tutorial/stages.json'
+manifest = state / 'managed.sha256'
+if (not root.is_dir() or root.is_symlink() or not target.is_file() or
+        target.is_symlink() or not manifest.is_file() or
+        any(p.is_symlink() for p in target.parents if p != root and root in p.parents)):
+    raise SystemExit('remote stages.json unavailable or symlinked')
+digest = hashlib.sha256(target.read_bytes()).hexdigest()
+if not any(line == f'{digest}  examples/tutorial/stages.json'
+           for line in manifest.read_text().splitlines()):
+    raise SystemExit('remote stages.json differs from managed manifest')
+print(digest)
+PY
+REMOTE
+)
+    if [ "$local_stages_sha" != "$remote_stages_sha" ]; then
+        echo 'local and remote stages.json differ; site-only sync refused' >&2
+        exit 1
+    fi
+
+    run_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    stage="$REMOTE_STATE/incoming/site-$run_id"
+    ssh -o BatchMode=yes "$REMOTE_HOST" "$WSL -d Ubuntu-24.04 --exec bash -s" <<REMOTE
+set -euo pipefail
+test "\$(id -un)" = rdpuser
+test ! -e '$stage'
+mkdir -p '$stage'
+REMOTE
+    rsync -ac --no-times --omit-dir-times --files-from="$files" \
+        -e 'ssh -o BatchMode=yes' --rsync-path="$RSYNC_PATH" \
+        ./ "$REMOTE_HOST:$stage/"
+    rsync -ac -e 'ssh -o BatchMode=yes' --rsync-path="$RSYNC_PATH" \
+        "$hashes" "$REMOTE_HOST:$stage/new.sha256"
+    tr '\n' '\0' <"$files" | xargs -0 sha256sum -- >"$after"
+    cmp "$hashes" "$after" >/dev/null || {
+        echo 'site source changed during staging; sync refused' >&2; exit 1;
+    }
+    if [ "$(sha256sum examples/tutorial/stages.json | cut -d' ' -f1)" != "$local_stages_sha" ]; then
+        echo 'local stages.json changed during staging; sync refused' >&2
+        exit 1
+    fi
+
+    ssh -o BatchMode=yes "$REMOTE_HOST" "$WSL -d Ubuntu-24.04 --exec bash -s" <<REMOTE
+set -euo pipefail
+python3 - <<'PY'
+from pathlib import Path
+import fcntl
+import hashlib
+import re
+
+root = Path('$REMOTE_ROOT')
+state = Path('$REMOTE_STATE')
+stage = Path('$stage')
+manifest = state / 'managed.sha256'
+quarantine = state / 'quarantine' / 'site-$run_id'
+
+def parse(path):
+    entries = {}
+    for line in path.read_text().splitlines():
+        parts = line.split('  ', 1)
+        if len(parts) != 2:
+            raise SystemExit('invalid managed hash line')
+        digest, name = parts
+        if (not re.fullmatch(r'[0-9a-f]{64}', digest) or
+                not name or name.startswith('/') or
+                str(Path(name)) != name or '..' in Path(name).parts or
+                name in entries):
+            raise SystemExit('invalid managed hash entry')
+        entries[name] = digest
+    return entries
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+def safe_parents(path, base):
+    if base.is_symlink() or any(p.is_symlink() for p in path.parents
+                                if p != base and base in p.parents):
+        raise SystemExit('symlinked parent: ' + str(path))
+
+if (not state.is_dir() or state.is_symlink() or
+        (state / 'operation.lock').is_symlink()):
+    raise SystemExit('managed site state is symlinked or missing')
+with (state / 'operation.lock').open('a+') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (not state.is_dir() or state.is_symlink() or
+            not root.is_dir() or root.is_symlink() or
+            not stage.is_dir() or stage.is_symlink() or
+            not (stage / 'new.sha256').is_file() or
+            (stage / 'new.sha256').is_symlink() or
+            not manifest.is_file() or manifest.is_symlink()):
+        raise SystemExit('managed site state unavailable')
+    safe_parents(stage, state)
+    safe_parents(quarantine, state)
+    old = parse(manifest)
+    new = parse(stage / 'new.sha256')
+    stages = root / 'examples/tutorial/stages.json'
+    safe_parents(stages, root)
+    if (not stages.is_file() or stages.is_symlink() or
+            old.get('examples/tutorial/stages.json') != '$local_stages_sha' or
+            digest(stages) != '$local_stages_sha'):
+        raise SystemExit('stages.json changed since site preflight')
+    if not new:
+        raise SystemExit('empty site allowlist')
+    for name, expected in new.items():
+        if not (name.startswith('manuscripts/') or
+                name.startswith('website/') or
+                name == 'scripts/sync-tutorial-server.sh'):
+            raise SystemExit('site allowlist violation: ' + name)
+        target = root / name
+        staged = stage / name
+        safe_parents(target, root)
+        safe_parents(staged, stage)
+        if (not staged.is_file() or staged.is_symlink() or
+                digest(staged) != expected):
+            raise SystemExit('staged site hash mismatch: ' + name)
+        if target.is_symlink():
+            raise SystemExit('symlinked remote site target: ' + name)
+        if target.exists():
+            if (name not in old or not target.is_file() or
+                    digest(target) != old[name]):
+                raise SystemExit('unknown or modified remote site file: ' + name)
+        elif name in old:
+            raise SystemExit('managed remote site file missing: ' + name)
+    changed = [name for name in sorted(new) if old.get(name) != new[name]]
+    installed = []
+    candidate = state / 'managed.site-$run_id.next'
+    if (candidate.exists() or candidate.is_symlink() or
+            quarantine.exists() or quarantine.is_symlink()):
+        raise SystemExit('site sync state collision')
+    try:
+        for name in changed:
+            target = root / name
+            staged = stage / name
+            had_target = target.exists()
+            if had_target:
+                backup = quarantine / name
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                target.rename(backup)
+            installed.append((name, had_target))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staged.rename(target)
+        for name in changed:
+            if digest(root / name) != new[name]:
+                raise SystemExit('post-sync site hash mismatch: ' + name)
+        updated = dict(old)
+        updated.update(new)
+        candidate.write_text(''.join(
+            f'{updated[name]}  {name}\n' for name in sorted(updated)))
+        candidate.replace(manifest)
+    except Exception:
+        for name, had_target in reversed(installed):
+            target = root / name
+            if target.exists():
+                target.rename(stage / name)
+            if had_target:
+                (quarantine / name).rename(target)
+        if candidate.exists():
+            candidate.unlink()
+        raise
+    print(f'SITE SOURCE VERIFY PASS files={len(new)} changed={len(changed)}')
+PY
+REMOTE
+    exit 0
+fi
+if [ "$#" -ne 0 ]; then
+    echo 'Usage: scripts/sync-tutorial-server.sh [--site-only|--catalog-only]' >&2
+    exit 2
+fi
+
 tmp_dir=$(mktemp -d)
 trap 'find "$tmp_dir" -depth -delete' EXIT
 files="$tmp_dir/files.list"

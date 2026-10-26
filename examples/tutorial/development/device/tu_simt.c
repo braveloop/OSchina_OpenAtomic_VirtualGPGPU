@@ -18,10 +18,10 @@ bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,
     (void)cta_id; (void)work_generation; (void)expected_generation;
     (void)cancelled_inside; (void)vm;
 #endif
-    /* TODO U45: emit real issue/load/wait/idle records at these transitions;
+    /* TODO U47: emit real issue/load/wait/idle records at these transitions;
      * never derive a PC distribution from aggregate counters.
      * TODO S04: decode and execute RV32I/Zicsr per lane with fault bounds.
-     * TODO U34: retain per-CTA PC/register/scoreboard/shared/barrier state
+     * TODO U22: retain per-CTA PC/register/scoreboard/shared/barrier state
      * while only the faulting Warp waits; preflight all active lanes before
      * committing SW/FSW/FLW/LW side effects and replay the original PC. */
     return false;

@@ -14,7 +14,7 @@
 //内核开始地址
 #define KERNBASE 0x80200000L  
 //物理地址结束地址
-#define PHYSTOP (KERNBASE + 128*1024*1024)
+#define PHYSTOP (KERNBASE + 160*1024*1024)
 
 
 // Sv39的最大地址空间 512G
@@ -95,6 +95,9 @@ void kvminithart();
 PhysPageNum kalloc(void);
 int dma_alloc_pages(u32 order, DmaBuffer *buffer);
 void dma_free_pages(DmaBuffer *buffer);
+#if RVOS_IOMMU_FIXTURE
+u64 frame_allocator_highwater(void);
+#endif
 void PageTable_map(PageTable* pt,VirtAddr va, PhysAddr pa, u64 size ,uint8_t pteflgs);
 void PageTable_unmap(PageTable *pt, VirtPageNum vpn);
 void PageTable_unmap_range(PageTable *pt, u64 address, u64 size);

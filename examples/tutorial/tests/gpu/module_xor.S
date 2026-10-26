@@ -1,4 +1,4 @@
-/* U20: distinct RV32 image using XORI, within this SIMT ISA subset. */
+/* U29: distinct RV32 image using XORI, within this SIMT ISA subset. */
     .option norvc
     .option norelax
     .section .text

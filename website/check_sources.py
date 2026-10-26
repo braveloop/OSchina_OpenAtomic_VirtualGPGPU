@@ -2,7 +2,7 @@
 """Audit every manuscript fence against its reviewed source classification.
 
 The checked-in inventory is deliberately fixed.  --record is an editorial
-operation: it must be followed by review of every new schematic label.
+operation: it must be followed by review of new block classifications.
 """
 
 import argparse
@@ -11,14 +11,19 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sys
 import textwrap
 
 ROOT = Path(__file__).resolve().parents[1]
 MANUSCRIPTS = ROOT / "manuscripts"
 INVENTORY = Path(__file__).with_name("source_blocks.json")
+sys.path.insert(0, str(ROOT / "examples/tutorial"))
+from build import stage_table
+from chapter_sources import load_chapter_sources
 SOURCE_ROOTS = ("examples/tutorial/reference", "examples/tutorial/tests",
                 "examples/tutorial/support", "examples/tutorial",
-                "scripts", "tgpgpuos/hw/gpgpu")
+                "scripts", "tgpgpuos/hw/gpgpu", "tgpgpuos/hw/riscv",
+                "rscvos/os/src", "rscvos/os/include", "shared")
 SOURCE_SUFFIXES = {".c", ".h", ".S", ".py", ".sh", ".ld", ".json", ".txt"}
 HISTORICAL = re.compile(
     r"<!-- tu-source unit=(\d{2}) path=([A-Za-z0-9_./-]+) "
@@ -103,15 +108,18 @@ def checked_path(name):
     return path
 
 
-def historical_groups():
-    manifest = json.loads((ROOT / "examples/tutorial/stages.json").read_text())
+def historical_groups(manifest):
     return {item["id"]: set(item.get("development_modules", []) +
                             item.get("device_modules", []) + item.get("device_headers", []) +
                             item.get("user_modules", []))
             for item in manifest["units"]}
 
 
-def check(inventory, sources):
+def document_units(manifest):
+    return {item["document"]: item["unit_id"] for item in manifest["chapters"]}
+
+
+def check(inventory, sources, manifest):
     expected = {(item["document"], item["ordinal"]): item
                 for item in inventory}
     if len(expected) != len(inventory):
@@ -119,7 +127,8 @@ def check(inventory, sources):
     seen = set()
     counts = Counter()
     parts = defaultdict(dict)
-    allowed = historical_groups()
+    allowed = historical_groups(manifest)
+    owners = document_units(manifest)
     for document in sorted(MANUSCRIPTS.rglob("*.md")):
         relative = str(document.relative_to(MANUSCRIPTS))
         for block in blocks(document):
@@ -153,8 +162,7 @@ def check(inventory, sources):
                 if item.get("reason") != (
                         f"U{unit} 章时完整文件的 part {part}/{total}；当前参考树包含后继阶段变更。"):
                     fail(f"historical exclusion reason mismatch: {relative}:{block['line']}")
-                if ((Path(relative).name[:2] != unit and
-                     not (unit == "00" and relative == "preparation.md")) or
+                if (owners.get(relative) != unit or
                         name not in allowed[unit]):
                     fail(f"historical owner/path mismatch: {relative}:{block['line']}")
                 if item.get("path") != name or item.get("part") != int(part) or item.get("total") != int(total):
@@ -169,11 +177,11 @@ def check(inventory, sources):
                 reason = item.get("reason", "")
                 if len(reason) < 12:
                     fail(f"schematic lacks a specific reason: {relative}:{block['line']}")
-                if block["language"] in ("c", "asm", "python"):
-                    if block["label"] is None or block["label"].group(1) != reason:
-                        fail(f"schematic lacks matching local label: {relative}:{block['line']}")
-                elif not any(x.strip() and not x.startswith("```")
-                             for x in block["before"] + block["after"]):
+                if block["label"] is not None and block["label"].group(1) != reason:
+                    fail(f"schematic label differs from reviewed reason: {relative}:{block['line']}")
+                if (block["language"] not in ("c", "asm", "python") and
+                        not any(x.strip() and not x.startswith("```")
+                                for x in block["before"] + block["after"])):
                     fail(f"schematic lacks nearby boundary explanation: {relative}:{block['line']}")
                 if block["marker"]:
                     fail(f"schematic uses historical replay marker: {relative}:{block['line']}")
@@ -192,12 +200,16 @@ def check(inventory, sources):
 
 def record(sources):
     data = []
-    changes = []
+    previous = json.loads(INVENTORY.read_text())
+    if previous.get("version") != 1:
+        fail("unexpected source inventory version")
+    reviewed = {(item["document"], item["ordinal"]): item
+                for item in previous["blocks"]}
+    if len(reviewed) != len(previous["blocks"]):
+        fail("duplicate block metadata")
     for document in sorted(MANUSCRIPTS.rglob("*.md")):
         relative = str(document.relative_to(MANUSCRIPTS))
-        content = document.read_text()
-        lines = content.splitlines()
-        insertions = []
+        lines = document.read_text().splitlines()
         for block in blocks(document):
             key = (relative, block["ordinal"])
             item = {"document": relative, "ordinal": block["ordinal"],
@@ -208,6 +220,10 @@ def record(sources):
                 item.update(kind="historical", path=name,
                             part=int(part), total=int(total),
                             reason=f"U{unit} 章时完整文件的 part {part}/{total}；当前参考树包含后继阶段变更。")
+            elif (block["label"] is None and key in reviewed and
+                  reviewed[key].get("sha256") == item["sha256"] and
+                  reviewed[key].get("kind") == "schematic"):
+                item.update(kind="schematic", reason=reviewed[key]["reason"])
             elif block["label"] is not None:
                 item.update(kind="schematic", reason=block["label"].group(1))
             elif block["language"] in ("c", "asm", "python"):
@@ -226,29 +242,19 @@ def record(sources):
                     item.update(kind="schematic", reason=reason)
             else:
                 item.update(kind="schematic", reason=f"{block['language'] or '文本'} 命令、输出或状态示意；不对应可覆盖的源码文件。")
-            if item["kind"] == "schematic" and block["language"] in ("c", "asm", "python"):
-                label = f"> **示意片段**：{item['reason']}"
-                if block["label"] is None:
-                    insertions.append((block["line"] - 1, label))
-                elif block["label"].group(0) != label:
-                    fail(f"review schematic label before recording: {relative}:{block['line']}")
             data.append(item)
-        if insertions:
-            for index, label in reversed(insertions):
-                lines[index:index] = [label, ""]
-            changes.append((document, "\n".join(lines) + "\n"))
-    # Recording creates an inventory for review; the normal check never changes files.
-    for document, content in changes:
-        document.write_text(content)
-    INVENTORY.write_text(json.dumps({"version": 1, "blocks": data},
+    # Recording creates only inventory metadata; manuscript text is never rewritten.
+    INVENTORY.write_text(json.dumps({"version": 1, "blocks": data,
+                                     "chapter_sources": previous.get(
+                                         "chapter_sources", [])},
                                     ensure_ascii=False, indent=2) + "\n")
-    print(f"SOURCE INVENTORY RECORDED blocks={len(data)} schematic_labels={sum(x[1].count('> **示意片段**：') for x in changes)}")
+    print(f"SOURCE INVENTORY RECORDED blocks={len(data)}")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--record", action="store_true",
-                        help="regenerate reviewed inventory and missing schematic labels")
+                        help="regenerate inventory metadata only; never edit manuscripts")
     args = parser.parse_args()
     sources = source_files()
     if args.record:
@@ -256,7 +262,17 @@ def main():
     inventory = json.loads(INVENTORY.read_text())
     if inventory.get("version") != 1:
         fail("unexpected source inventory version")
-    check(inventory["blocks"], sources)
+    table, _ = stage_table()
+    check(inventory["blocks"], sources, table)
+    try:
+        by_unit, _, _ = load_chapter_sources(ROOT, table)
+    except ValueError as error:
+        fail(str(error))
+    files = sum(item["mode"] != "unchanged" for values in by_unit.values()
+                for item in values)
+    unchanged = sum(item["mode"] == "unchanged" for values in by_unit.values()
+                    for item in values)
+    print(f"CHAPTER SOURCE AUDIT PASS files={files} unchanged={unchanged}")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Replay historical whole-source chapters into an isolated workspace.
-
-Focused current chapters show key code, not complete development files. Use
-their linked reference sources or your own implementation instead of replay.
-"""
+"""Replay reviewed chapter sources into an isolated development workspace."""
 
 import argparse
 import hashlib
@@ -15,18 +11,14 @@ import shutil
 import stat
 import subprocess
 from build import input_manifest, source_paths, stage_table
+from chapter_sources import (apply_chapter_file, hash_bytes, historical_blocks,
+                             load_chapter_sources, profile_state, state_digest,
+                             verify_frozen)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 DOCUMENTS = ROOT / "manuscripts"
 OUTPUT = ROOT / "build/tutorial-replay"
-FENCE = chr(96) * 3
-MARKER = re.compile(
-    r"<!-- tu-source unit=(\d{2}) path=([A-Za-z0-9_./-]+) "
-    r"mode=(replace) part=(\d+)/(\d+) -->\n" +
-    re.escape(FENCE) + r"(c|asm|text)\n(.*?)\n" +
-    re.escape(FENCE) + r"\n<!-- /tu-source -->", re.DOTALL,
-)
 OWNER = "rvos-gpgpu-doc-replay-v1"
 FORBIDDEN_PARTS = {".git", ".venv", "__pycache__", "build", "output"}
 # QEMU's Meson configure reads these fifteen reviewed VDSO inputs even for
@@ -76,54 +68,30 @@ def source_blocks(document, unit, allowed, expected_sha):
     frozen = document.read_bytes()
     if digest_bytes(frozen) != expected_sha:
         raise SystemExit(f"unit document changed after snapshot: {document}")
-    content = frozen.decode("utf-8")
-    matches = list(MARKER.finditer(content))
-    if len(matches) != content.count("<!-- tu-source "):
-        raise SystemExit(f"malformed or unclosed source block: {document}")
-    grouped = {}
-    for match in matches:
-        number, name, mode, part, total, language, body = match.groups()
-        if number != unit or name not in allowed:
-            raise SystemExit(f"unowned source block {number}:{name} in {document}")
-        if (name.startswith("/") or ".." in Path(name).parts or
-                language not in {"c", "asm", "text"}):
-            raise SystemExit(f"invalid source-block target or fence: {name}")
-        pieces = grouped.setdefault(name, {})
-        part, total = int(part), int(total)
-        if part < 1 or total < 1 or part > total or part in pieces:
-            raise SystemExit(f"duplicate or invalid source-block part: {name}")
-        pieces[part] = (total, body)
-    if not grouped:
-        raise SystemExit(
-            f"focused chapter has no historical whole-source blocks: {document}; "
-            "replay cannot reconstruct it; use the complete reference files "
-            "or implement the chapter in your own development tree")
-    result = []
-    for name, pieces in grouped.items():
-        totals = {piece[0] for piece in pieces.values()}
-        if len(totals) != 1 or set(pieces) != set(range(1, totals.pop() + 1)):
-            raise SystemExit(f"missing or inconsistent source-block part: {name}")
-        body = "\n".join(pieces[index][1].rstrip("\n")
-                         for index in sorted(pieces)) + "\n"
-        if not body.strip() or "..." in body:
-            raise SystemExit(f"empty or elliptical replay block: {name}")
-        result.append((name, body))
-    return result
+    try:
+        return [(name, body.decode("utf-8")) for name, body in
+                historical_blocks(frozen, str(document), unit, allowed)]
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
 
 
-def reviewed_sources(units, through, table):
-    """Keep exactly the selected final input manifest and cumulative predecessors."""
-    selected = units[through]
-    files = input_manifest(selected, "development", table)
-    for unit in units[:through + 1]:
-        for path in source_paths(unit, "development", table):
+def reviewed_sources(ordered_units, through_position, table):
+    """Copy support/test inputs; teaching implementations come from chapters."""
+    selected = ordered_units[through_position]
+    # The reference manifest enumerates the shared build inputs, but no
+    # reference-profile byte is admitted into the replay workspace.
+    files = input_manifest(selected, "reference", table)
+    for unit in ordered_units[:through_position + 1]:
+        for path in source_paths(unit, "reference", table):
             name = str(path.relative_to(ROOT))
             files.setdefault(name, digest(path))
     for name in ("examples/tutorial/Makefile", "examples/tutorial/run.py",
                  "examples/tutorial/replay_docs.py",
+                 "examples/tutorial/chapter_sources.py",
                  "examples/tutorial/support/tu_device_abi.h"):
         files.setdefault(name, digest(ROOT / name))
-    return dict(sorted(files.items()))
+    return dict(sorted((name, sha) for name, sha in files.items()
+                       if not name.startswith("examples/tutorial/reference/")))
 
 
 def checked_source(name, expected):
@@ -179,32 +147,50 @@ def copy_reviewed_sources(workspace, inputs):
 
 def replay(through, last_only=False):
     table, _ = stage_table()
-    units = table["units"]
+    by_id = {unit["id"]: unit for unit in table["units"]}
+    ordered_units = [by_id[chapter["unit_id"]] for chapter in table["chapters"]
+                     if chapter["unit_id"] is not None]
+    ids = [unit["id"] for unit in ordered_units]
     replay_mode = "cumulative" if last_only else "full"
-    if through < 0 or through >= len(units):
+    number = f"{through:02d}"
+    if number not in ids:
         raise SystemExit("replay unit is outside the manifest")
+    through_position = ids.index(number)
+    try:
+        sidecars, frozen, expected_states = load_chapter_sources(ROOT, table)
+    except ValueError as error:
+        raise SystemExit(f"chapter-source audit failed: {error}") from error
+    if number not in expected_states:
+        raise SystemExit(f"UNIT {number} is beyond the continuous whole-source prefix")
     documents = []
-    for index in range(through + 1):
-        unit = units[index]
+    for unit in ordered_units[:through_position + 1]:
         if unit["status"] != "implemented":
-            raise SystemExit(f"unit {index:02d} is not implemented")
+            raise SystemExit(f"unit {unit['id']} is not implemented")
         document = DOCUMENTS / unit["document"]
         if not document.is_file():
             raise SystemExit(f"missing unit document: {document}")
-        documents.append((unit, document, digest(document)))
-    inputs = reviewed_sources(units, through, table)
+        documents.append((unit, document,
+                          hash_bytes(frozen[str(document.relative_to(ROOT))])))
+    inputs = reviewed_sources(ordered_units, through_position, table)
     for name, expected in inputs.items():
         checked_source(name, expected)
-    # Parse every selected document before creating any replay output. Focused
-    # chapters are intentionally not reconstructible from their excerpts.
+    # Parse the historical fences before creating any replay output.
     parsed_blocks = []
     for unit, document, sha in documents:
         allowed = set(unit["development_modules"] + unit["device_modules"] +
                       unit["device_headers"] + unit.get("user_modules", []))
         parsed_blocks.append(source_blocks(document, unit["id"], allowed, sha))
+    for (unit, _, _), blocks in zip(documents, parsed_blocks):
+        historical = {name for name, _ in blocks}
+        overlap = historical & {item["path"] for item in sidecars[unit["id"]]
+                                if item["mode"] != "unchanged"}
+        if overlap:
+            raise SystemExit(f"historical/sidecar double write in {unit['id']}: {overlap}")
     snapshot = digest_bytes(json.dumps({
         "documents": [(unit["id"], sha) for unit, _, sha in documents],
         "sources": inputs, "replay_script": digest(Path(__file__)),
+        "chapter_source_snapshot": {name: hash_bytes(data)
+                                    for name, data in sorted(frozen.items())},
         "mode": replay_mode},
         sort_keys=True, separators=(",", ":")).encode())
     target = OUTPUT / snapshot
@@ -219,7 +205,7 @@ def replay(through, last_only=False):
     original_hashes = copy_reviewed_sources(workspace, inputs)
     (target / "copied-source-manifest.json").write_text(
         json.dumps(original_hashes, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
-    evidence = {"owner": OWNER, "through": f"{through:02d}",
+    evidence = {"owner": OWNER, "through": number,
                 "mode": replay_mode, "executed_units": [],
                 "executed_configurations": [],
                 "snapshot_sha256": snapshot,
@@ -231,25 +217,60 @@ def replay(through, last_only=False):
                 "copied_source_count": len(original_hashes),
                 "copied_source_manifest_sha256": digest_bytes(json.dumps(
                     original_hashes, sort_keys=True).encode()),
+                "chapter_source_inventory_sha256": hash_bytes(
+                    frozen["website/source_blocks.json"]),
                 "blocks": [], "runs": []}
     for (unit, document, sha), blocks in zip(documents, parsed_blocks):
-        if digest(document) != sha:
-            raise SystemExit(f"unit document changed after snapshot: {document}")
+        try:
+            verify_frozen(ROOT, frozen)
+        except ValueError as error:
+            raise SystemExit(f"chapter-source snapshot changed: {error}") from error
         number = unit["id"]
         for name, body in blocks:
             path = workspace / "examples/tutorial/development" / name
-            if path.is_symlink() or not path.is_file():
-                raise SystemExit(f"replay target is absent or symlinked: {path}")
-            before = digest(path)
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise SystemExit(f"invalid historical replay target: {path}")
+            before = digest(path) if path.exists() else None
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body, encoding="utf-8")
             evidence["blocks"].append({
                 "unit": number, "path": name, "mode": "replace",
                 "document_sha256": sha, "block_sha256": digest_bytes(body.encode()),
                 "source_before_sha256": before,
                 "source_after_sha256": digest(path)})
+        for item in sidecars[number]:
+            if item["mode"] == "unchanged":
+                continue
+            name = item["path"]
+            try:
+                before, after = apply_chapter_file(
+                    workspace / "examples/tutorial/development", item,
+                    frozen[item["source"]])
+            except ValueError as error:
+                raise SystemExit(str(error)) from error
+            evidence["blocks"].append({
+                "unit": number, "path": name, "mode": item["mode"],
+                "document_sha256": sha, "source": item["source"],
+                "sidecar_sha256": item["sha256"],
+                "source_before_sha256": before,
+                "source_after_sha256": after})
+        for name in (unit["development_modules"] + unit["device_modules"] +
+                     unit["device_headers"] + unit.get("user_modules", [])):
+            path = workspace / "examples/tutorial/development" / name
+            if path.is_symlink() or not path.is_file():
+                raise SystemExit(f"chapter omitted required implementation: {number}:{name}")
+        try:
+            actual_state = state_digest(profile_state(
+                workspace / "examples/tutorial/development"))
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        if actual_state != expected_states[number]:
+            raise SystemExit(f"chapter-source cumulative state mismatch: {number}")
+        evidence.setdefault("chapter_states", []).append({
+            "unit": number, "state_sha256": actual_state})
         (target / "replay-provenance.json").write_text(
             json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
-        if last_only and int(number) != through:
+        if last_only and number != f"{through:02d}":
             continue
         for count in unit["device_counts"]:
             log = target / f"unit{number}.devices{count}.log"
@@ -290,6 +311,10 @@ def replay(through, last_only=False):
         evidence["executed_units"].append(number)
         (target / "replay-provenance.json").write_text(
             json.dumps(evidence, ensure_ascii=False, indent=2) + "\n")
+    try:
+        verify_frozen(ROOT, frozen)
+    except ValueError as error:
+        raise SystemExit(f"chapter-source snapshot changed: {error}") from error
     if last_only:
         print(f"TU DOC REPLAY PASS mode=cumulative through={through:02d} "
               f"executed_units={','.join(evidence['executed_units'])} "
@@ -303,9 +328,7 @@ def replay(through, last_only=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Historical whole-source replay only. Focused current "
-                    "chapters require complete reference files or your own "
-                    "implementation; excerpts are not auto-reconstructed.")
+        description="Replay reviewed chapter files through a stable UNIT ID.")
     parser.add_argument("--through", required=True, type=int)
     parser.add_argument("--last-only", action="store_true",
                         help="apply every chapter but run only the final unit")

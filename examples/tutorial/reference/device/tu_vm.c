@@ -88,7 +88,7 @@ static bool tu_vm_walk(const TuVmRun *run, uint32_t va,
         *reason = TU_VM_REASON_BAD_PTE;
         return false;
     }
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     if (!tu_memory_load64(run->memory, l1_at, &l1)) {
         *reason = TU_VM_REASON_BAD_PTE;
         return false;
@@ -114,7 +114,7 @@ static bool tu_vm_walk(const TuVmRun *run, uint32_t va,
         *reason = TU_VM_REASON_BAD_PTE;
         return false;
     }
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     if (!tu_memory_load64(run->memory, l2_at, &l2)) {
         *reason = TU_VM_REASON_BAD_PTE;
         return false;
@@ -123,7 +123,7 @@ static bool tu_vm_walk(const TuVmRun *run, uint32_t va,
     l2 = ldq_le_p(run->vram + l2_at);
 #endif
     if (!(l2 & TU_VM_PTE_VALID)) {
-#if TU_STAGE >= 18
+#if TU_HAS_UNIT_19
         *reason = (l2 & TU_VM_PTE_MANAGED) ? TU_VM_REASON_MANAGED :
                                                   TU_VM_REASON_MISSING;
 #else

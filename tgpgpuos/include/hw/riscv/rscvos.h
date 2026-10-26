@@ -20,6 +20,7 @@ struct RscvosState {
     PFlashCFI01 *flash;
     DeviceState *plic[RSCVOS_SOCKETS_MAX];
     DeviceState *pcie;
+    bool iommu;
 };
 
 enum {
@@ -34,6 +35,7 @@ enum {
     RSCVOS_FLASH,
     RSCVOS_DRAM,
     RSCVOS_PCIE_PIO,
+    RSCVOS_IOMMU,
     RSCVOS_PCIE_ECAM,
     RSCVOS_PCIE_MMIO,
     RSCVOS_PCIE_MMIO_HIGH,
@@ -48,6 +50,7 @@ enum {
 };
 
 #define RSCVOS_PCIE_IRQ_COUNT 4
+#define RSCVOS_IOMMU_IRQ 18
 
 #define RSCVOS_PLIC_NUM_SOURCES    127
 #define RSCVOS_PLIC_NUM_PRIORITIES 7

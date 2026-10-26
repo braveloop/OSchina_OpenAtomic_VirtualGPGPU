@@ -36,7 +36,7 @@ void tu_context_drop_owner(TuTask *owner)
     (void)owner;
 }
 
-#if TU_UNIT >= 12
+#if TU_UNIT >= 14
 int tu_context_resolve(TuTask *owner, u64 handle, TuContext **out)
 {
     (void)owner; (void)handle; (void)out;
@@ -59,7 +59,7 @@ u32 tu_context_device(const TuContext *context)
     (void)context;
     return ~0U;
 }
-#if TU_UNIT >= 19
+#if TU_UNIT >= 28
 int tu_context_validate_identity(TuTask *owner, u64 handle,
                                  TuContext **out)
 {
@@ -119,7 +119,7 @@ void tu_context_primary_poison(TuContext *context)
     (void)context;
 }
 #endif
-#if TU_UNIT >= 14
+#if TU_UNIT >= 16
 u32 tu_context_slot(const TuContext *context)
 {
     (void)context;

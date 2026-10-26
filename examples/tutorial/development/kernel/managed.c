@@ -37,8 +37,8 @@ int tu_managed_drop_owner(TuTask *owner)
     (void)owner;
     return TU_UAPI_OK;
 }
-#if TU_UNIT >= 35
-/* TODO U35: revoke CPU PTE + sfence before Ring acceptance, rollback on BUSY. */
+#if TU_UNIT >= 23
+/* TODO U23: revoke CPU PTE + sfence before Ring acceptance, rollback on BUSY. */
 int tu_managed_submit_begin(TuTask *owner, u64 context_handle,
                              u32 *revoked_mask)
 {
@@ -53,7 +53,7 @@ void tu_managed_submit_end(TuTask *owner, u64 context_handle,
     (void)accepted; (void)seqno;
 }
 
-/* TODO U35: validate lease/token, fault-DMA, publish leaf, then RESUME. */
+/* TODO U23: validate lease/token, fault-DMA, publish leaf, then RESUME. */
 int tu_managed_gpu_fault_service(TuTask *owner, u64 handle,
                                   const TuGpuWaitInfo *wait)
 {

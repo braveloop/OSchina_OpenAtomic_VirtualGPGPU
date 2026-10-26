@@ -1,6 +1,6 @@
 #include "event.h"
 
-/* U22 exercise: implement immutable Event records and retained snapshots. */
+/* U31 exercise: implement immutable Event records and retained snapshots. */
 int tu_event_create(TuTask *owner, u64 context_handle, u64 *event)
 {
     (void)owner; (void)context_handle; (void)event;

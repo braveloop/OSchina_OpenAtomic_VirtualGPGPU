@@ -1,0 +1,43 @@
+#ifndef RVOS_TUTORIAL_BO_H
+#define RVOS_TUTORIAL_BO_H
+
+#include "context.h"
+#include "tu_contract.h"
+
+#define TU_BO_CAPACITY 64U
+#define TU_BO_GRANULARITY 65536ULL
+#define TU_BO_RESERVED_BYTES 0x200000ULL
+
+typedef struct TuBo TuBo;
+
+typedef struct TuBoTransfer {
+    TuBo *bo;
+    TuRing *ring;
+    u64 seqno;
+    bool submitted;
+    bool quiet;
+} TuBoTransfer;
+
+int tu_bo_init(void);
+int tu_bo_create(TuTask *owner, u64 context_handle, u64 bytes, u64 *handle);
+int tu_bo_destroy(TuTask *owner, u64 context_handle, u64 handle);
+int tu_bo_transfer_begin(TuTask *owner, u64 context_handle, u64 handle,
+                         u64 offset, u64 guest_phys, u32 bytes,
+                         bool from_vram, TuBoTransfer *transfer);
+int tu_bo_transfer_wait(TuBoTransfer *transfer);
+void tu_bo_transfer_end(TuBoTransfer *transfer);
+int tu_bo_copy_user(TuTask *owner, u64 context_handle, u64 handle,
+                    u64 offset, u64 user_va, u64 bytes, u32 direction);
+int tu_bo_drop_owner(TuTask *owner);
+u64 tu_bo_free_bytes(u32 device);
+
+/* The VM owns page-table backing and holds map references independently. */
+int tu_bo_backing_alloc(u32 device, u64 bytes, u64 *vram_offset);
+int tu_bo_backing_free(u32 device, u64 vram_offset, u64 bytes);
+TuRing *tu_bo_device_ring(u32 device);
+int tu_bo_map_acquire(TuTask *owner, u64 context_handle, u64 handle,
+                      u64 offset, u64 bytes, TuBo **token,
+                      u64 *vram_offset);
+void tu_bo_map_release(TuBo *token);
+
+#endif

@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from curriculum_contract import capability_flags
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -22,6 +23,12 @@ CACHE = Path(os.environ.get("RVOSGPGPU_QEMU_CACHE_ROOT",
 QEMU_CONFIGURE = ["--target-list=riscv64-softmmu", "--disable-gtk",
                   "--disable-sdl", "--enable-virtfs", "--disable-gio",
                   "--disable-download"]
+QEMU_CAPABILITY_UNITS = ("19", "22", "36")
+QEMU_SOURCE_CAPABILITIES = {
+    *(f"TU_HAS_UNIT_{unit}" for unit in QEMU_CAPABILITY_UNITS),
+    "TU_HAS_LOCKED_VRAM",
+}
+CAPABILITY_TOKEN = re.compile(rb"\bTU_HAS_[A-Za-z0-9_]+\b")
 ENV_FLAGS = ("CC", "CXX", "AR", "LD", "CFLAGS", "CXXFLAGS", "CPPFLAGS",
              "LDFLAGS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR",
              "MESON", "NINJA", "PATH", "LD_LIBRARY_PATH", "CPATH",
@@ -50,6 +57,49 @@ def digest(path):
 def key_of(value):
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def qemu_capability_flags(stage):
+    """Project the full kernel feature prefix onto reviewed device guards."""
+    complete = set(capability_flags(stage))
+    return [f"-DTU_HAS_UNIT_{unit}=1" for unit in QEMU_CAPABILITY_UNITS
+            if f"-DTU_HAS_UNIT_{unit}=1" in complete]
+
+
+def qemu_compiler_flags(stage):
+    flags = [f"-DTU_STAGE={stage['device_level']}",
+             f"-DTU_IOMMU={int(stage['id']) >= 4:d}",
+             *qemu_capability_flags(stage)]
+    if stage["id"] == "47":
+        trace = os.environ.get("TU_TRACE", "0")
+        if trace not in ("0", "1"):
+            raise SystemExit("TU_TRACE must be 0 or 1")
+        flags.append(f"-DTU_TRACE={trace}")
+    return flags
+
+
+def qemu_configure(stage):
+    return QEMU_CONFIGURE + ["--extra-cflags=" +
+                             " ".join(qemu_compiler_flags(stage))]
+
+
+def validate_qemu_capability_sources(sources, *, root=None):
+    """Fail closed if any copied input gains an unreviewed TU_HAS guard."""
+    base = ROOT if root is None else root
+    for name in sources:
+        path = base / name
+        required_regular(path)
+        found = {token.decode("ascii") for token in
+                 CAPABILITY_TOKEN.findall(path.read_bytes())}
+        unknown = found - QEMU_SOURCE_CAPABILITIES
+        if unknown:
+            raise SystemExit(f"unreviewed QEMU capability in {name}: " +
+                             ", ".join(sorted(unknown)))
+        if "TU_HAS_LOCKED_VRAM" in found and not (
+                name.startswith("examples/tutorial/") and
+                ("/device/" in name or
+                 name == "examples/tutorial/support/tu_device_abi.h")):
+            raise SystemExit(f"nonlocal QEMU locked-VRAM guard: {name}")
 
 
 def version_overlay():
@@ -163,22 +213,23 @@ def recipe(stage, profile, inputs):
              if modules else "# Unit 00 has no GPGPU PCI device.\n")
     sources = {name: value for name, value in inputs.items()
                if name.startswith("tgpgpuos/")}
-    for name in ("shared/gpgpu_abi.h", "shared/gpgpu_trace.h"):
+    for name in ("shared/gpgpu_abi.h", "shared/gpgpu_trace.h",
+                 "shared/riscv_iommu_abi.h"):
         sources[name] = inputs[name]
     for item in files:
         name = (f"examples/tutorial/{item}" if item in shared_headers else
                 f"examples/tutorial/{profile}/{item}")
         sources[name] = inputs[name]
-    flags = f"-DTU_STAGE={stage['device_level']}"
-    if stage["id"] == "45":
-        flags += f" -DTU_TRACE={os.environ.get('TU_TRACE', '0')}"
-    config = QEMU_CONFIGURE + [f"--extra-cflags={flags}"]
+    validate_qemu_capability_sources(sources)
+    config = qemu_configure(stage)
     _, version_before, version_after = version_overlay()
     if version_before != inputs["tgpgpuos/meson.build"]:
         raise SystemExit("QEMU version overlay input changed during build")
     value = {"owner": OWNER, "sources": sources, "modules": modules,
              "headers": headers, "shared_headers": shared_headers,
              "meson": meson, "device_level": stage["device_level"],
+             "capability_flags": qemu_capability_flags(stage),
+             "iommu": int(stage["id"]) >= 4,
              "version_original_sha256": version_before,
              "version_overlay_sha256": version_after,
              "configure": config, "recipe_sha256": digest(HERE / "qemu_build.py"),
@@ -253,7 +304,7 @@ def validate_source_copy(artifact, stage, profile, inputs, meson_text,
             safe_regular(target, source)
             if digest(target) != expected:
                 raise SystemExit(f"modified QEMU source copy: {target}")
-    for name in ("gpgpu_abi.h", "gpgpu_trace.h"):
+    for name in ("gpgpu_abi.h", "gpgpu_trace.h", "riscv_iommu_abi.h"):
         target = shared / name
         safe_regular(target, shared)
         if digest(target) != inputs[f"shared/{name}"]:
@@ -303,7 +354,7 @@ def make_source_copy(artifact, stage, profile, inputs, meson_text,
     (source / "meson.build").write_text(transformed)
     shared = artifact / "shared"
     shared.mkdir()
-    for name in ("gpgpu_abi.h", "gpgpu_trace.h"):
+    for name in ("gpgpu_abi.h", "gpgpu_trace.h", "riscv_iommu_abi.h"):
         shutil.copyfile(ROOT / "shared" / name, shared / name)
     validate_source_copy(artifact, stage, profile, inputs, meson_text,
                          version_overlay_sha256)
@@ -344,8 +395,10 @@ def compiled_sources(artifact, stage):
                 raise SystemExit(f"duplicate QEMU device compile record: {relative}")
             safe_regular(path, source)
             observed.add(relative)
-            if f"-DTU_STAGE={stage['device_level']}" not in arguments:
-                raise SystemExit("QEMU device compile record lacks TU_STAGE")
+            observed_flags = [argument for argument in arguments
+                              if argument.startswith("-DTU_")]
+            if sorted(observed_flags) != sorted(qemu_compiler_flags(stage)):
+                raise SystemExit("QEMU device compile record lacks capabilities")
         if relative.startswith("hw/gpgpu/") and relative not in expected:
             raise SystemExit(f"production GPU device compiled: {relative}")
         records.append({"source": relative, "sha256": digest(path),

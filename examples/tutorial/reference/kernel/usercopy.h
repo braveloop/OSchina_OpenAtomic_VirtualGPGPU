@@ -10,7 +10,7 @@ int tu_copy_from_user(PageTable *table, void *destination,
                       u64 source, size_t bytes);
 int tu_copy_to_user(PageTable *table, u64 destination,
                     const void *source, size_t bytes);
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 int tu_user_resolve_page(PageTable *table, u64 address, u8 flags,
                          u64 *physical_page);
 #endif

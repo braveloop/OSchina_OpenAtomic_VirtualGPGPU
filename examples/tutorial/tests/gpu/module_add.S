@@ -1,4 +1,4 @@
-/* U20: a separately loaded RV32 image, not selected by a kernel test ID. */
+/* U29: a separately loaded RV32 image, not selected by a kernel test ID. */
     .option norvc
     .option norelax
     .section .text

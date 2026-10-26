@@ -8,7 +8,7 @@
 #if TU_STAGE >= 26
 #include "qemu/thread.h"
 #endif
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
 #include "tu_memory.h"
 #endif
 
@@ -83,7 +83,7 @@ typedef struct TuFastCache {
 typedef struct TuVmRun {
     const uint8_t *vram;
     uint64_t vram_size;
-#if TU_STAGE >= 17
+#if TU_HAS_LOCKED_VRAM
     TuMemory *memory;
 #endif
     const TuVmSnapshot *snapshot;
@@ -94,7 +94,7 @@ typedef struct TuVmRun {
     TuFastCache *fast_cache;
     uint32_t reset_generation;
 #endif
-#if TU_STAGE >= 19
+#if TU_HAS_UNIT_22
     void *wait_opaque;
     bool (*wait_fault)(void *opaque, const TuVmFault *fault);
 #endif

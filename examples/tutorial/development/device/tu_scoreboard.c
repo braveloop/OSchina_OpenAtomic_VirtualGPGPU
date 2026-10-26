@@ -8,7 +8,7 @@ TuScoreboardBlock tu_scoreboard_block(const TuPendingLoad *pending,
     (void)pending;
     (void)issue_mask;
     (void)use;
-    /* TODO U07: no dependency can be declared ready before implementation. */
+    /* TODO U09: no dependency can be declared ready before implementation. */
     return TU_SCOREBOARD_DEPENDENCY;
 }
 
@@ -21,7 +21,7 @@ bool tu_scoreboard_complete(TuPendingLoad *pending,
     (void)regs;
     (void)cycle;
     (void)responses;
-    /* TODO U07: no synthetic response may complete a fixed-program load. */
+    /* TODO U09: no synthetic response may complete a fixed-program load. */
     return false;
 }
 
@@ -33,6 +33,6 @@ void tu_scoreboard_issue(TuPendingLoad *pending, uint32_t issue_mask,
     (void)rd;
     (void)values;
     (void)cycle;
-    /* TODO U07: remain visibly unavailable until a real pending issue exists. */
+    /* TODO U09: remain visibly unavailable until a real pending issue exists. */
     pending->valid = true;
 }

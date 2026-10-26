@@ -1,5 +1,5 @@
 #include "transformer.h"
-/* U51–U54 exercise: implement a single-card bounded arena and one
+/* U53–U56 exercise: implement a single-card bounded arena and one
  * opcode-dispatched Module, then add session and lifetime handling. */
 TuS64 tu_transformer_open(TuTransformer *s, TuU32 c,
                           const unsigned char *i, TuU32 n)

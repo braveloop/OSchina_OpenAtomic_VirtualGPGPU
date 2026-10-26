@@ -1,6 +1,6 @@
 #include "fence.h"
 
-/* U17 work remains visible as TODO; no reference implementation is linked. */
+/* U26 work remains visible as TODO; no reference implementation is linked. */
 int tu_fence_reserve(TuTask *owner, u64 context_handle,
                      TuFence **token, u64 *handle)
 {
@@ -26,7 +26,7 @@ void tu_fence_input_put(TuFence *token) { (void)token; }
 void tu_fence_abort_reserved(TuFence *token) { (void)token; }
 void tu_fence_arm_ring(TuFence *token, TuRing *ring, u64 seqno)
 { (void)token; (void)ring; (void)seqno; }
-#if TU_UNIT >= 27
+#if TU_UNIT >= 36
 void tu_fence_arm_engine(TuFence *token, TuRing *ring,
                           const TuEngineTicket *ticket)
 { (void)token; (void)ring; (void)ticket; }
@@ -52,6 +52,6 @@ int tu_fence_progress(void) { return TU_UAPI_NOT_SUPPORTED; }
 int tu_fence_drop_owner(TuTask *owner)
 {
     (void)owner;
-    /* TODO U26: route any old recovery through tu_ring_recover. */
+    /* TODO U35: route any old recovery through tu_ring_recover. */
     return TU_UAPI_NOT_SUPPORTED;
 }

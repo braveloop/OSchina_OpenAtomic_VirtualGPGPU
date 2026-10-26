@@ -2,14 +2,14 @@
 #include "bo.h"
 #include "gpuva.h"
 #include "gpu_vm.h"
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 #include <rvos/mmio.h>
 #endif
 
 typedef struct TuPoolBlock {
     u32 generation;
     bool active;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     bool closing;
 #endif
 } TuPoolBlock;
@@ -27,7 +27,7 @@ struct TuPool {
     u32 owner_generation;
     u32 generation;
     u32 block_count;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     u32 pending_free;
 #endif
     bool active;
@@ -99,7 +99,7 @@ static int tu_pool_retire(TuPool *pool)
 {
     int status;
 
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (pool->pending_free)
         return TU_UAPI_BUSY;
 #endif
@@ -186,7 +186,7 @@ int tu_pool_create(TuTask *owner, u64 context_handle, u64 capacity_bytes,
     pool->owner_generation = owner->generation;
     pool->capacity_bytes = capacity_bytes;
     pool->block_count = (u32)(capacity_bytes / TU_POOL_BLOCK_BYTES);
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     pool->pending_free = 0;
 #endif
     pool->bo = 0;
@@ -198,7 +198,7 @@ int tu_pool_create(TuTask *owner, u64 context_handle, u64 capacity_bytes,
     pool->mapped = false;
     for (u32 i = 0; i < TU_POOL_BLOCK_CAPACITY; ++i)
         pool->blocks[i].active = false;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     for (u32 i = 0; i < TU_POOL_BLOCK_CAPACITY; ++i)
         pool->blocks[i].closing = false;
 #endif
@@ -230,7 +230,7 @@ int tu_pool_destroy(TuTask *owner, u64 handle)
 
     if (!pool || tu_pool_epoch(pool) != TU_UAPI_OK)
         return TU_UAPI_STALE;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (pool->pending_free)
         return TU_UAPI_BUSY;
 #endif
@@ -251,7 +251,7 @@ int tu_pool_alloc(TuTask *owner, u64 handle, u64 bytes, u64 *block,
     *block = *bo = *bo_offset = *gpu_va = 0;
     if (!pool || tu_pool_epoch(pool) != TU_UAPI_OK)
         return TU_UAPI_STALE;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (pool->pending_free)
         return TU_UAPI_BUSY;
 #endif
@@ -298,7 +298,7 @@ int tu_pool_free(TuTask *owner, u64 handle, u64 block)
     entry = &pool->blocks[local_slot];
     if (!entry->active || entry->generation != (u32)(block >> 32))
         return TU_UAPI_STALE;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (pool->pending_free || entry->closing)
         return TU_UAPI_BUSY;
 #endif
@@ -309,9 +309,9 @@ int tu_pool_free(TuTask *owner, u64 handle, u64 block)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
 /* Closing is a producer gate, not an execution hold or a quiet verdict. */
-bool tu_pool_context_closing(TuContext *context)
+bool tu_pool_context_closing(const TuContext *context)
 {
     if (!context)
         return false;
@@ -451,6 +451,10 @@ int tu_pool_span_check(const TuPool *pool, const TuContext *context,
 {
     u32 slot;
 
+#if TU_HAS_UNIT_18
+    if (tu_pool_context_closing(context))
+        return TU_UAPI_BUSY;
+#endif
     if (!pool || !context || !pool->active || pool->poisoned ||
         pool->context != context || !bytes ||
         offset >= pool->capacity_bytes ||
@@ -475,7 +479,7 @@ int tu_pool_scope_preflight(TuContext *context)
 
         if (!pool->active || pool->context != context)
             continue;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
         if (pool->pending_free)
             return TU_UAPI_BUSY;
 #endif
@@ -511,7 +515,7 @@ int tu_pool_drop_owner(TuTask *owner)
         if (!pool->active || pool->owner_slot != owner->slot ||
             pool->owner_generation != owner->generation)
             continue;
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
         if (pool->pending_free)
             return TU_UAPI_BUSY;
 #endif

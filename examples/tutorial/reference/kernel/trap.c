@@ -2,10 +2,10 @@
 #include "trap.h"
 #include "uapi.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 32
+#if TU_HAS_UNIT_20
 #include "managed.h"
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
 #include "stream.h"
 #endif
 
@@ -58,7 +58,7 @@ void tu_user_trap(void)
         panic("tutorial trap without current task");
     trap = task->trap;
     if (cause == ((1ULL << 63) | 9U)
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
         || cause == ((1ULL << 63) | 5U)
 #endif
         ) {
@@ -79,13 +79,39 @@ void tu_user_trap(void)
                 tu_task_exit(-1);
             tu_task_exit((int)(TuS64)trap->x[10]);
         } else if (number == TU_UAPI_SYSCALL) {
+#if TU_HAS_UNIT_45
+            u64 operation = trap->x[10];
+            u64 user_ra = trap->x[1];
+            TuS64 result = tu_uapi_dispatch(task, operation,
+                                            trap->x[11], trap->x[12]);
+
+            trap->x[10] = (u64)result;
+            if (result < 0) {
+                tu_puts("TU UAPI NEGATIVE slot=");
+                tu_print_dec(task->slot);
+                tu_puts(" generation=");
+                tu_print_dec(task->generation);
+                tu_puts(" card=");
+                tu_print_dec(task->selected_device);
+                tu_puts(" operation=");
+                tu_print_hex(operation);
+                tu_puts(" status=");
+                tu_print_hex((u64)result);
+                tu_puts(" ra=");
+                tu_print_hex(user_ra);
+                tu_puts(" sepc=");
+                tu_print_hex(trap->sepc);
+                tu_puts("\n");
+            }
+#else
             trap->x[10] = (u64)tu_uapi_dispatch(task, trap->x[10],
                                                  trap->x[11], trap->x[12]);
+#endif
         } else {
             trap->x[10] = (u64)TU_UAPI_NOT_SUPPORTED;
         }
     }
-#if TU_UNIT >= 32
+#if TU_HAS_UNIT_20
     else if (cause == 13U || cause == 15U) {
         if (tu_managed_cpu_fault(task, r_stval(), cause == 15U) !=
             TU_UAPI_OK)
@@ -103,7 +129,7 @@ void tu_user_trap(void)
         tu_puts("\n");
         tu_task_exit(-1);
     }
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
     /* Deferred work is progressed only on the safe S-mode return path. */
     if (tu_stream_progress() != TU_UAPI_OK)
         tu_task_exit(-1);

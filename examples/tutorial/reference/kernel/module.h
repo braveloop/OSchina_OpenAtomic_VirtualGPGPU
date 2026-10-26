@@ -18,12 +18,12 @@ int tu_module_launch_sync(TuTask *owner, u64 context_handle,
 int tu_module_scope_preflight(TuContext *context);
 int tu_module_scope_drop(TuContext *context);
 int tu_module_drop_owner(TuTask *owner);
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_module_graph_describe(TuTask *owner, u64 context_handle,
                              u64 function_handle, u32 param_bytes,
                              u32 grid, u32 block, u32 shared_bytes,
                              u64 *code_va);
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 typedef struct TuModule TuModule;
 int tu_module_graph_acquire(TuTask *owner, u64 context_handle,
                             u64 function_handle, u32 param_bytes,
@@ -35,7 +35,7 @@ void tu_module_graph_release(TuModule *token);
 /* Trusted BO bridge: only the active Module workspace may upload under hold. */
 bool tu_module_upload_authorized(TuTask *owner, u64 context_handle,
                                   u64 bo_handle, u32 bytes);
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 int tu_module_job_prepare(TuTask *owner, u64 context_handle,
                           u64 function_handle, const void *params,
                           u32 param_bytes, u32 grid, u32 block,

@@ -26,7 +26,7 @@ typedef struct TuSimtStats {
 #endif
 } TuSimtStats;
 
-/* U04 uses a uniform PC, U05 groups lanes by PC, and U06 schedules up to
+/* U06 uses a uniform PC, U07 groups lanes by PC, and U08 schedules up to
  * four independent warps with CTA-local shared state. Stores before a fault
  * may be visible, but a failed dispatch has no success fence. */
 bool tu_simt_execute(uint8_t *vram, uint64_t vram_size,

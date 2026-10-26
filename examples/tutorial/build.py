@@ -11,7 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
-from qemu_build import QEMU_CONFIGURE, build_qemu
+from qemu_build import build_qemu, qemu_configure
+from curriculum_contract import MIGRATION, capability_flags, validate_catalog
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -49,9 +50,11 @@ def digest(path):
 
 def stage_table():
     data = json.loads((HERE / "stages.json").read_text())
-    if data.get("version") != 2 or len(data.get("units", [])) != 59:
-        raise SystemExit("unit manifest must declare version 2 and 59 units")
+    if data.get("version") != 2 or len(data.get("units", [])) != 61:
+        raise SystemExit("unit manifest must declare version 2 and 61 units")
     units = data["units"]
+    if any("features" in item for item in units):
+        raise SystemExit("features are derived from chapter order, not supplied by units")
     for index, item in enumerate(units):
         if item.get("extends"):
             if index == 0 or item["extends"] != units[index - 1]["id"]:
@@ -73,12 +76,12 @@ def stage_table():
             inherited["assertions"] = [*previous["assertions"],
                                        f"TU UNIT PASS unit={item['id']}"]
             units[index] = inherited
-    if [item.get("id") for item in units] != [f"{index:02d}" for index in range(59)]:
-        raise SystemExit("unit IDs must be unique and consecutive from 00 to 58")
+    if [item.get("id") for item in units] != [f"{index:02d}" for index in range(61)]:
+        raise SystemExit("unit IDs must be unique and consecutive from 00 to 60")
     parts = data.get("parts", [])
     covered = []
     if len(parts) != 12:
-        raise SystemExit("the 58 chapters require exactly 12 reviewed parts")
+        raise SystemExit("the 61 numbered chapters require exactly 12 reviewed parts")
     for part in parts:
         if (not re.fullmatch(r"part-\d{2}-[a-z0-9-]+", part.get("slug", "")) or
                 not isinstance(part.get("title"), str) or
@@ -87,27 +90,54 @@ def stage_table():
                 not re.fullmatch(r"\d{2}", part.get("last", ""))):
             raise SystemExit("invalid part catalog entry")
         first, last = int(part["first"]), int(part["last"])
-        if last - first + 1 not in (4, 5, 7):
-            raise SystemExit("each part must contain four, five or seven chapters")
+        if last - first + 1 not in (4, 5, 6, 7):
+            raise SystemExit("each part must contain four to seven chapters")
         covered.extend((index, part["slug"]) for index in range(first, last + 1))
-    if ([index for index, _ in covered] != list(range(1, 59)) or
-            sorted(int(part["last"]) - int(part["first"]) + 1
-                   for part in parts) != [4] * 4 + [5] * 7 + [7]):
-        raise SystemExit("the part catalog must cover chapters 01..58 exactly once")
-    document_by_id = {f"{index:02d}": f"{slug}/{index:02d}-{units[index]['slug']}.md"
-                      for index, slug in covered}
-    document_by_id["00"] = "preparation.md"
+    if [index for index, _ in covered] != list(range(1, 62)):
+        raise SystemExit("the part catalog must cover chapters 01..61 exactly once")
+    chapters = data.get("chapters", [])
+    if (len(chapters) != 62 or
+            [item.get("id") for item in chapters] !=
+            [f"{index:02d}" for index in range(62)] or
+            chapters[0] != {"id": "00", "document": "preparation.md", "unit_id": "00"}):
+        raise SystemExit("chapter catalog must enumerate 00..61")
+    chapter_documents = set()
+    mapped_units = []
+    for index, chapter in enumerate(chapters):
+        document = chapter.get("document")
+        unit_id = chapter.get("unit_id")
+        expected_document = ("preparation.md" if index == 0 else
+                             "part-02-simt-execution/06-gpgpu-c-model.md"
+                             if index == 6 else
+                             next(slug for number, slug in covered
+                                  if number == index) +
+                             f"/{index:02d}-{units[int(unit_id)]['slug']}.md")
+        if (set(chapter) != {"id", "document", "unit_id"} or
+                not isinstance(document, str) or
+                document in chapter_documents or
+                (unit_id is None) != (index == 6) or
+                document != expected_document):
+            raise SystemExit(f"invalid chapter catalog entry {index:02d}")
+        chapter_documents.add(document)
+        if unit_id is not None:
+            mapped_units.append(unit_id)
+            if units[int(unit_id)]["document"] != document:
+                raise SystemExit(f"unit document differs from chapter {index:02d}")
+    if len(mapped_units) != 61 or set(mapped_units) != {
+            f"{index:02d}" for index in range(61)}:
+        raise SystemExit("each UNIT must map to one chapter")
+    for position, unit_id in enumerate(mapped_units):
+        units[int(unit_id)]["features"] = mapped_units[:position + 1]
     required = {"id", "slug", "title", "status", "document", "device_level",
                 "depends", "development_modules", "provided_extra", "fixed_tests",
                 "device_modules", "device_headers", "gpu_tests", "device_counts",
                 "assertions"}
-    allowed = required | {"fixed_headers", "gpu_fp_tests", "user_tests",
+    allowed = required | {"features", "fixed_headers", "gpu_fp_tests", "user_tests",
                           "shared_headers", "user_modules", "user_gpu_blobs",
                           "real_model_gate"}
     for index, item in enumerate(units):
         if (not required <= item.keys() or not item.keys() <= allowed or
-                item["document"] != document_by_id[item["id"]] or
-                item["depends"] != ([] if index == 0 else [f"{index-1:02d}"])):
+                item["document"] not in chapter_documents):
             raise SystemExit(f"invalid unit manifest entry {index:02d}")
         headers = item.get("fixed_headers", [])
         fp_tests = item.get("gpu_fp_tests", [])
@@ -129,17 +159,17 @@ def stage_table():
                 len(user_tests) != len(set(user_tests)) or
                 any(not isinstance(path, str) or not re.fullmatch(
                     r"tests/user/u\d{2}\.c", path) for path in user_tests) or
-                (index < 10 and user_tests)):
+                (index < 12 and user_tests)):
             raise SystemExit(f"invalid RV64 user program list {index:02d}")
         if (not isinstance(user_modules, list) or
                 any(not isinstance(path, str) or not re.fullmatch(
                     r"user/[A-Za-z0-9_]+\.(?:c|h)", path)
                     for path in user_modules) or
                 len(user_modules) != len(set(user_modules)) or
-                (index < 19 and user_modules)):
+                (index < 21 and user_modules)):
             raise SystemExit(f"invalid profile user module list {index:02d}")
         if (not isinstance(user_gpu_blobs, dict) or
-                (index < 20 and user_gpu_blobs) or
+                (index < 22 and user_gpu_blobs) or
                 (item["status"] != "implemented" and user_gpu_blobs)):
             raise SystemExit(f"invalid user GPU blob mapping {index:02d}")
         for program, blobs in user_gpu_blobs.items():
@@ -150,8 +180,10 @@ def stage_table():
                         path not in item["gpu_tests"] for path in blobs) or
                     len(blobs) != len(set(blobs))):
                 raise SystemExit(f"invalid user GPU blob mapping {index:02d}")
-        if item["status"] == "implemented" and index >= 21:
-            previous_gpu_blobs = units[index - 1].get("user_gpu_blobs", {})
+        if item["status"] == "implemented" and index >= 23:
+            position = mapped_units.index(item["id"])
+            previous_gpu_blobs = (units[int(mapped_units[position - 1])].get(
+                "user_gpu_blobs", {}) if position else {})
             if any(user_gpu_blobs.get(program) != blobs
                    for program, blobs in previous_gpu_blobs.items()):
                 raise SystemExit(
@@ -173,20 +205,12 @@ def stage_table():
                      not item["device_modules"]) or
                     not item["assertions"] or
                     any(not isinstance(marker, str) or not re.fullmatch(
-                        r"TU (?:STAGE PASS stage|UNIT PASS unit)=\d{2}", marker)
+                        r"TU (?:STAGE PASS stage|UNIT PASS unit|BASE PASS unit)=\d{2}", marker)
                         for marker in item["assertions"]) or
                     any(units[int(dep)]["status"] != "implemented"
                         for dep in item["depends"]) or
                     (item["device_level"] < 8 and fp_tests)):
                 raise SystemExit(f"implemented unit contract mismatch {index:02d}")
-            if index >= 10:
-                previous_user_tests = units[index - 1].get("user_tests", [])
-                new_user_test = f"tests/user/u{index:02d}.c"
-                if (not user_tests or user_tests not in
-                        (previous_user_tests,
-                         [*previous_user_tests, new_user_test])):
-                    raise SystemExit(
-                        f"invalid cumulative RV64 user programs {index:02d}")
         elif (item["status"] != "pending" or headers or fp_tests or user_tests or
               user_modules or
               item["device_level"] is not None or
@@ -195,6 +219,11 @@ def stage_table():
               item["development_modules"] or item["device_modules"] or
               item["device_headers"] or item["gpu_tests"]):
             raise SystemExit(f"pending unit contract mismatch {index:02d}")
+    try:
+        validate_catalog(data, json.loads(MIGRATION.read_text()),
+                         check_sources=False)
+    except ValueError as error:
+        raise SystemExit(f"curriculum contract: {error}") from error
     return data, {item["id"]: item for item in units}
 
 
@@ -264,8 +293,9 @@ def source_paths(stage, profile, table):
                 stage["device_modules"] + stage["device_headers"]]
     sources += [HERE / "support/tu_contract.h", OS / "os.ld",
                 HERE / "stages.json", HERE / "build.py",
-                HERE / "qemu_build.py"]
-    if int(stage["id"]) >= 44:
+                HERE / "qemu_build.py", HERE / "curriculum_contract.py",
+                HERE / "curriculum_migration.json"]
+    if int(stage["id"]) >= 46:
         sources.append(HERE / "support/tu_trace.h")
     if stage.get("real_model_gate"):
         sources += [HERE / "real_model_gate.py", HERE / "run.py"]
@@ -304,6 +334,7 @@ def input_manifest(stage, profile, table):
                     RSCVOS / "dts/rscvos_sbi.dts",
                     ROOT / "shared/gpgpu_abi.h",
                     ROOT / "shared/gpgpu_trace.h",
+                    ROOT / "shared/riscv_iommu_abi.h",
                     *qemu_files(), *source_tree_files(OS / "include"),
                     *source_tree_files(RSCVOS / "opensbi-1.2")})
     return {str(path.relative_to(ROOT)): digest(path) for path in files}
@@ -313,11 +344,22 @@ def trace_mode(stage_id):
     value = os.environ.get("TU_TRACE", "0")
     if value not in ("0", "1"):
         raise SystemExit("TU_TRACE must be 0 or 1")
-    return int(value) if stage_id in ("44", "45", "58") else 0
+    return int(value) if stage_id in ("46", "47", "60") else 0
+
+
+def iommu_strict_mode(stage_id, profile):
+    value = os.environ.get("TU_IOMMU_STRICT_MODE", "0")
+    if value not in ("0", "1", "2"):
+        raise SystemExit("TU_IOMMU_STRICT_MODE must be 0, 1 (map), or 2 (unmap)")
+    if value != "0" and (stage_id != "05" or profile != "reference"):
+        raise SystemExit("IOMMU strict fixture requires U05 reference")
+    return int(value)
 
 
 def work_path(stage_id, profile, inputs):
-    encoded = json.dumps({"inputs": inputs, "trace_mode": trace_mode(stage_id)},
+    encoded = json.dumps({"inputs": inputs, "trace_mode": trace_mode(stage_id),
+                          "iommu_strict_mode":
+                          iommu_strict_mode(stage_id, profile)},
                          sort_keys=True, separators=(",", ":"))
     fingerprint = hashlib.sha256(encoded.encode()).hexdigest()[:16]
     return OUTPUT / profile / stage_id / fingerprint, fingerprint
@@ -445,8 +487,9 @@ def build_user_blobs(stage, profile, work, gpu_artifacts):
     flags = [*FLAGS, "-msmall-data-limit=0", "-mno-relax",
              f"-DTU_STAGE={stage['device_level']}",
              f"-DTU_UNIT={int(stage['id'])}",
+             *capability_flags(stage),
              f"-I{HERE / 'support'}", f"-I{OS / 'include'}"]
-    if int(stage["id"]) >= 51:
+    if int(stage["id"]) >= 53:
         flags.append(f"-I{work}")
     if stage.get("user_modules", []):
         flags.append(f"-I{HERE / profile / 'user'}")
@@ -598,13 +641,36 @@ def audit_user_kernel(elf, object_map, work):
     }, indent=2) + "\n")
 
 
+def fixed_test_symbols(paths):
+    """Separate tu_main roots from device helpers called by those roots."""
+    roots = []
+    helpers = []
+    for path in paths:
+        if re.fullmatch(r"tests/kernel/stage\d{2}\.c", path):
+            roots.append("tu_test_stage" + Path(path).stem[5:])
+        elif re.fullmatch(r"tests/device/stage\d{2}\.c", path):
+            helpers.append("tu_test_device_stage" + Path(path).stem[5:])
+        elif re.fullmatch(r"tests/units/u\d{2}\.c", path):
+            roots.append("tu_test_unit" + Path(path).stem[1:])
+        elif path == "tests/units/u17_pool_base.c":
+            roots.append("tu_test_pool_base")
+        elif path == "tests/units/u18_free_base.c":
+            roots.append("tu_test_free_base")
+        elif path == "tests/units/tu_test_support.c":
+            # Reviewed shared fixture implementation, not a tu_main entry.
+            continue
+        else:
+            raise SystemExit(f"unknown fixed test entry: {path}")
+    if (len(roots) != len(set(roots)) or
+            len(helpers) != len(set(helpers)) or
+            set(roots) & set(helpers)):
+        raise SystemExit("duplicate fixed-test entry symbol")
+    return roots, helpers
+
+
 def audit_fixed_test_wiring(stage, object_map, elf, work):
     """Require every cumulative fixed test to be referenced by the real entry."""
-    unit = int(stage["id"])
-    expected = ([f"tu_test_stage{index:02d}"
-                 for index in range(min(unit, 4) + 1)] +
-                [f"tu_test_unit{index:02d}"
-                 for index in range(5, unit + 1)])
+    expected, expected_helpers = fixed_test_symbols(stage["fixed_tests"])
     main_items = [item for item in object_map if
                   item["source"] == "examples/tutorial/support/tu_main.c"]
     if len(main_items) != 1:
@@ -620,11 +686,36 @@ def audit_fixed_test_wiring(stage, object_map, elf, work):
     for line in result.stdout.splitlines():
         fields = line.split()
         if (len(fields) == 2 and fields[0] == "U" and
-                re.fullmatch(r"tu_test_(?:stage|unit)\d{2}", fields[1])):
+                re.fullmatch(r"tu_test_(?:(?:stage|unit)\d{2}|pool_base|free_base)", fields[1])):
             references.append(fields[1])
     if sorted(references) != sorted(expected):
         raise SystemExit("fixed-test main references do not match unit " +
                          stage["id"] + ": " + ",".join(references))
+    support_source = "examples/tutorial/tests/units/tu_test_support.c"
+    support_expected = "tests/units/tu_test_support.c" in stage["fixed_tests"]
+    support_items = [item for item in object_map if item["source"] == support_source]
+    if len(support_items) != int(support_expected) or any(
+            digest(Path(item["object"])) != item["object_sha256"]
+            for item in support_items):
+        raise SystemExit("fixed-test support object is absent or changed")
+    helper_references = {}
+    for symbol in expected_helpers:
+        suffix = symbol.removeprefix("tu_test_device_stage")
+        owner_source = f"examples/tutorial/tests/kernel/stage{suffix}.c"
+        owners = [item for item in object_map if item["source"] == owner_source]
+        if len(owners) != 1:
+            raise SystemExit(f"device helper has no unique root: {symbol}")
+        owner = owners[0]
+        owner_object = Path(owner["object"])
+        if digest(owner_object) != owner["object_sha256"]:
+            raise SystemExit(f"device helper root object changed: {symbol}")
+        found = subprocess.run([CROSS + "nm", "-u", owner_object], check=True,
+                               capture_output=True, text=True)
+        calls = [line.split()[1] for line in found.stdout.splitlines()
+                 if len(line.split()) == 2 and line.split()[0] == "U"]
+        if calls.count(symbol) != 1:
+            raise SystemExit(f"device helper is not called by its root: {symbol}")
+        helper_references[symbol] = owner_source
     defined_command = [CROSS + "nm", "--defined-only", elf]
     result = subprocess.run([str(part) for part in defined_command],
                             check=True, capture_output=True, text=True)
@@ -634,16 +725,19 @@ def audit_fixed_test_wiring(stage, object_map, elf, work):
         fields = line.split()
         if len(fields) != 3 or fields[1] not in {"T", "t"}:
             continue
-        if re.fullmatch(r"tu_test_(?:stage|unit)\d{2}", fields[2]):
+        if re.fullmatch(r"tu_test_(?:(?:stage|unit|device_stage)\d{2}|pool_base|free_base)", fields[2]):
             definitions.append(fields[2])
         if fields[2] == "os_main":
             main_entry.append(fields[0])
-    if sorted(definitions) != sorted(expected) or len(main_entry) != 1:
+    if sorted(definitions) != sorted(expected + expected_helpers) or len(main_entry) != 1:
         raise SystemExit("fixed-test ELF definitions or os_main mismatch for unit " +
                          stage["id"])
     (work / "fixed-test-wiring-audit.json").write_text(json.dumps({
         "unit": stage["id"],
         "expected": expected,
+        "expected_device_helpers": expected_helpers,
+        "device_helper_references": helper_references,
+        "fixed_support_source": support_source if support_expected else None,
         "main_source": main["source"],
         "main_source_sha256": main["sha256"],
         "main_object": str(main_object),
@@ -673,25 +767,27 @@ def build_kernel(stage, profile, table, work):
     objects = work / "kernel-objects"
     objects.mkdir(parents=True, exist_ok=True)
     object_map = []
-    kernel_flags = [*FLAGS, f"-DTU_STAGE={stage['device_level']}"]
-    if stage["id"] in ("44", "45", "58"):
+    kernel_flags = [*FLAGS, f"-DTU_STAGE={stage['device_level']}",
+                    f"-DTU_UNIT={int(stage['id'])}",
+                    *capability_flags(stage),
+                    f"-DTU_IOMMU={int(stage['id']) >= 4:d}",
+                    f"-DTU_IOMMU_STRICT_MODE={iommu_strict_mode(stage['id'], profile)}"]
+    if stage["id"] in ("46", "47", "60"):
         kernel_flags.append(f"-DTU_TRACE={trace_mode(stage['id'])}")
     if stage.get("user_tests", []):
-        kernel_flags += [f"-DTU_UNIT={int(stage['id'])}",
-                         "-msmall-data-limit=0", "-mno-relax"]
-    kernel_includes = [f"-I{OS / 'include'}", f"-I{HERE / 'support'}"]
-    if int(stage["id"]) >= 50:
+        kernel_flags += ["-msmall-data-limit=0", "-mno-relax"]
+    kernel_includes = [f"-I{OS / 'include'}", f"-I{HERE / 'support'}",
+                       f"-I{HERE / profile / 'kernel'}"]
+    if int(stage["id"]) >= 52:
         command(sys.executable, HERE / "test_model_import.py")
         command(sys.executable, HERE / "model_import.py",
-                "--fixture-header", work / "u50_fixture_generated.h")
+                "--fixture-header", work / "u52_fixture_generated.h")
         kernel_includes.append(f"-I{work}")
-    if int(stage["id"]) >= 51:
+    if int(stage["id"]) >= 53:
         command(sys.executable, HERE / "transformer_oracle.py",
                 "--header", work / "transformer_oracle_generated.h")
         if f"-I{work}" not in kernel_includes:
             kernel_includes.append(f"-I{work}")
-    if stage.get("user_tests", []):
-        kernel_includes.append(f"-I{HERE / profile / 'kernel'}")
     for index, source in enumerate(kernel_sources):
         target = objects / f"{index:03d}-{source.stem}.o"
         args = [CROSS + "gcc", *kernel_flags,
@@ -759,22 +855,34 @@ def build(stage_id, profile):
     (work / "source-manifest.json").write_text(
         json.dumps({"scope": "repository source inputs, not host system headers",
                     "unit": stage_id, "device_level": stage["device_level"],
+                    "features": stage["features"],
+                    "fixed_tests": stage["fixed_tests"],
+                    "user_tests": stage.get("user_tests", []),
                     "profile": profile, "trace_mode": trace_mode(stage_id),
+                    "iommu": int(stage_id) >= 4,
+                    "iommu_strict_mode": iommu_strict_mode(stage_id, profile),
                     "fingerprint": fingerprint, "inputs": inputs},
                    ensure_ascii=False, indent=2) + "\n")
     (work / "build-provenance.json").write_text(json.dumps({
         "unit": stage_id,
         "device_level": stage["device_level"],
+        "features": stage["features"],
+        "fixed_tests": stage["fixed_tests"],
+        "user_tests": stage.get("user_tests", []),
+        "capability_flags": capability_flags(stage),
         "profile": profile,
         "trace_mode": trace_mode(stage_id),
-        "qemu_configure": QEMU_CONFIGURE +
-                          [f"--extra-cflags=-DTU_STAGE={stage['device_level']}" +
-                           (f" -DTU_TRACE={trace_mode(stage_id)}"
-                            if stage_id == "45" else "")],
-        "kernel_flags": FLAGS + [f"-DTU_STAGE={stage['device_level']}"] +
+        "iommu": int(stage_id) >= 4,
+        "iommu_strict_mode": iommu_strict_mode(stage_id, profile),
+        "qemu_configure": qemu_configure(stage),
+        "kernel_flags": FLAGS + [f"-DTU_STAGE={stage['device_level']}",
+                                 f"-DTU_UNIT={int(stage_id)}",
+                                 *capability_flags(stage),
+                                 f"-DTU_IOMMU={int(stage_id) >= 4:d}",
+                                 f"-DTU_IOMMU_STRICT_MODE={iommu_strict_mode(stage_id, profile)}"] +
                         ([f"-DTU_TRACE={trace_mode(stage_id)}"]
-                        if stage_id in ("44", "45", "58") else []) +
-                        ([f"-DTU_UNIT={int(stage_id)}", "-msmall-data-limit=0",
+                        if stage_id in ("46", "47", "60") else []) +
+                        (["-msmall-data-limit=0",
                           "-mno-relax"] if stage.get("user_tests", []) else []),
         "user_flags": (FLAGS + ["-msmall-data-limit=0", "-mno-relax"]
                        if stage.get("user_tests", []) else []),

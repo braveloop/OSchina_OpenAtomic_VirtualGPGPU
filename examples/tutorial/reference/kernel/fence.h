@@ -18,7 +18,7 @@ int tu_fence_input_acquire(TuTask *owner, u64 handle,
 void tu_fence_input_put(TuFence *token);
 void tu_fence_abort_reserved(TuFence *token);
 void tu_fence_arm_ring(TuFence *token, TuRing *ring, u64 seqno);
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
 void tu_fence_arm_engine(TuFence *token, TuRing *ring,
                           const TuEngineTicket *ticket);
 #endif
@@ -33,7 +33,7 @@ int tu_fence_observe_ring(TuTask *owner, u64 handle);
 int tu_fence_drain_ring(TuTask *owner, u64 handle);
 int tu_fence_progress(void);
 int tu_fence_drop_owner(TuTask *owner);
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 int tu_fence_scope_preflight(TuContext *context);
 int tu_fence_scope_drop(TuContext *context);
 #endif

@@ -30,8 +30,8 @@ def cards_match(output, count):
 
 
 def run(stage_id, profile, device_count=None):
-    if profile == "development" and int(stage_id) >= 57:
-        raise SystemExit("U57/U58 development profile is build-only")
+    if profile == "development" and int(stage_id) >= 59:
+        raise SystemExit("U59/U60 development profile is build-only")
     firmware, qemu, work, stage = build(stage_id, profile)
     allowed = stage["device_counts"]
     if allowed == [0]:
@@ -47,14 +47,15 @@ def run(stage_id, profile, device_count=None):
     serial.write_bytes(b"")
     cycle_directory = None
     environment = os.environ.copy()
-    if stage_id == "45" and trace_mode(stage_id):
+    if stage_id == "47" and trace_mode(stage_id):
         cycle_directory = Path(tempfile.mkdtemp(
             prefix=f"cycle.devices{count}.", dir=work))
         environment["TU_CYCLE_DIR"] = str(cycle_directory)
     devices = []
     for ordinal in range(count):
         devices += ["-device", f"tu-device,addr={ordinal + 1}.0"]
-    args = [str(qemu), "-M", "rscvos", "-m", "1G", "-smp", "1",
+    machine = "rscvos,iommu=on" if int(stage_id) >= 4 else "rscvos,iommu=off"
+    args = [str(qemu), "-M", machine, "-m", "1G", "-smp", "1",
             "-bios", "none", "-drive",
             f"if=pflash,bus=0,unit=0,format=raw,file={firmware}",
             *devices, "-display", "none", "-serial", f"file:{serial}",
@@ -62,24 +63,24 @@ def run(stage_id, profile, device_count=None):
             "-parallel", "none"]
     print("+", " ".join(args), flush=True)
     process = subprocess.Popen(args, env=environment)
-    deadline = time.monotonic() + (420 if int(stage_id) >= 56 else 120)
+    deadline = time.monotonic() + (420 if int(stage_id) >= 58 else 120)
     output = ""
     try:
         while time.monotonic() < deadline:
             output = serial.read_bytes().replace(b"\0", b"").replace(
                 b"\r", b"").decode("utf-8", errors="replace")
-            if re.search(r"^TU (?:STAGE FAIL stage=|UNIT FAIL unit=)|^panic:|^Stack overflow", output,
+            if re.search(r"^TU (?:STAGE FAIL stage=|UNIT FAIL unit=|BASE FAIL unit=)|^panic:|^Stack overflow", output,
                          re.MULTILINE):
                 raise RuntimeError("unit kernel reported failure")
-            found = re.findall(r"^TU (?:STAGE PASS stage|UNIT PASS unit)=\d{2}$",
+            found = re.findall(r"^TU (?:STAGE PASS stage|UNIT PASS unit|BASE PASS unit)=\d{2}$",
                                output, re.MULTILINE)
             if found == stage["assertions"] and cards_match(output, count):
-                if stage_id == "58":
-                    marker = ("TU U58 TRACE ON version=1 scope=production-gate"
+                if stage_id == "60":
+                    marker = ("TU U60 TRACE ON version=1 scope=production-gate"
                               if trace_mode(stage_id) else
-                              "TU U58 TRACE OFF version=1")
+                              "TU U60 TRACE OFF version=1")
                     if marker not in output:
-                        raise RuntimeError("U58 Trace mode marker missing")
+                        raise RuntimeError("U60 Trace mode marker missing")
                 process.terminate()
                 try:
                     process.wait(timeout=5)
@@ -97,26 +98,26 @@ def run(stage_id, profile, device_count=None):
                                     "--trace", str(trace_mode(stage_id)),
                                     "--tutorial-source", work.name],
                                    check=True)
-                if stage_id == "44":
-                    marker = ("TU U44 TRACE ON version=1 records-per-card=5"
+                if stage_id == "46":
+                    marker = ("TU U46 TRACE ON version=1 records-per-card=5"
                               if trace_mode(stage_id) else
-                              "TU U44 TRACE OFF version=1")
+                              "TU U46 TRACE OFF version=1")
                     if marker not in output:
-                        raise RuntimeError("U44 Trace mode marker missing")
+                        raise RuntimeError("U46 Trace mode marker missing")
                     if trace_mode(stage_id):
                         subprocess.run([sys.executable,
                                         str(Path(__file__).parent /
                                             "trace_fixture.py"), str(serial),
                                         str(work / f"trace.devices{count}"),
                                         "--check-negative"], check=True)
-                if stage_id == "45":
-                    marker = ("TU U45 CYCLE ON version=2 cards="
+                if stage_id == "47":
+                    marker = ("TU U47 CYCLE ON version=2 cards="
                               if trace_mode(stage_id) else
-                              "TU U45 CYCLE OFF version=2 cards=") + str(count)
+                              "TU U47 CYCLE OFF version=2 cards=") + str(count)
                     if marker not in output or \
-                            "TU U45 CHECK single-cta=1 lanes=32 numeric=1" \
+                            "TU U47 CHECK single-cta=1 lanes=32 numeric=1" \
                             not in output:
-                        raise RuntimeError("U45 Cycle mode or numeric marker missing")
+                        raise RuntimeError("U47 Cycle mode or numeric marker missing")
                     if cycle_directory:
                         command = [sys.executable,
                                    str(Path(__file__).parent /
@@ -151,11 +152,13 @@ def run(stage_id, profile, device_count=None):
 
 def run_implemented(profile):
     table, _ = stage_table()
-    implemented = [item["id"] for item in table["units"]
-                   if item["status"] == "implemented"]
+    units = {item["id"]: item for item in table["units"]}
+    implemented = [chapter["unit_id"] for chapter in table["chapters"]
+                   if chapter["unit_id"] is not None and
+                   units[chapter["unit_id"]]["status"] == "implemented"]
     for stage_id in implemented:
-        stage = next(item for item in table["units"] if item["id"] == stage_id)
-        if profile == "development" and int(stage_id) >= 57:
+        stage = units[stage_id]
+        if profile == "development" and int(stage_id) >= 59:
             _, _, work, _ = build(stage_id, profile)
             print(f"TU BUILD-ONLY unit={stage_id} profile=development "
                   f"source={work.name}")
@@ -186,10 +189,10 @@ if __name__ == "__main__":
                              "are pending; the production QEMU/kernel is not a unit fallback")
         run_implemented(options.profile)
         if options.profile == "development":
-            print(f"TU {label} BUILD-ONLY units=57..58 "
+            print(f"TU {label} BUILD-ONLY units=59..60 "
                   "profile=development; no final run PASS")
         else:
-            print(f"TU {label} PASS units=00..58 profile={options.profile}")
+            print(f"TU {label} PASS units=00..60 profile={options.profile}")
         raise SystemExit(0)
     if options.implemented:
         run_implemented(options.profile)

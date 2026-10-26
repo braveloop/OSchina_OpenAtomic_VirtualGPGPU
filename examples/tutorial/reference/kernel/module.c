@@ -4,10 +4,10 @@
 #include "gpu_vm.h"
 #include "gpuva.h"
 #include "tu_contract.h"
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
 #include "tu_device_abi.h"
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
 #include "stream.h"
 #endif
 
@@ -36,7 +36,7 @@ typedef struct TuModule {
     u64 context_handle;
     u64 bo;
     u64 va;
-#if TU_UNIT < 21
+#if !TU_HAS_UNIT_30
     u64 job_ticket;
 #endif
     u64 resource_epoch;
@@ -46,7 +46,7 @@ typedef struct TuModule {
     u32 image_bytes;
     u32 param_bytes;
     u32 entry_offset;
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
     u32 fast_op;
 #endif
     u32 uses;
@@ -58,12 +58,12 @@ typedef struct TuModule {
     bool poisoned;
 } TuModule;
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 #define TU_MODULE_JOB_CAPACITY 16U
 typedef enum TuModuleJobState {
     TU_MODULE_JOB_PREPARED,
     TU_MODULE_JOB_STAGING,
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TU_MODULE_JOB_DISPATCH_READY,
 #endif
     TU_MODULE_JOB_RUNNING,
@@ -134,7 +134,7 @@ static u64 tu_module_handle(const TuModule *module, bool function)
            (function ? TU_FUNCTION_TAG | slot : slot);
 }
 
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_module_graph_describe(TuTask *owner, u64 context_handle,
                              u64 function_handle, u32 param_bytes,
                              u32 grid, u32 block, u32 shared_bytes,
@@ -164,7 +164,7 @@ int tu_module_graph_describe(TuTask *owner, u64 context_handle,
         *code_va = module->va + module->entry_offset;
     return status;
 }
-#if TU_UNIT >= 37
+#if TU_HAS_UNIT_39
 int tu_module_graph_acquire(TuTask *owner, u64 context_handle,
                             u64 function_handle, u32 param_bytes,
                             u32 grid, u32 block, u32 shared_bytes,
@@ -375,7 +375,7 @@ int tu_module_load(TuTask *owner, u64 context_handle,
     TuModule *module = NULL;
     TuModuleWorkspace *workspace;
     int status;
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
     u32 fast_op = 0;
 #endif
 
@@ -384,7 +384,7 @@ int tu_module_load(TuTask *owner, u64 context_handle,
         param_bytes > TU_MODULE_PARAMS_MAX || (entry_offset & 3U) ||
         entry_offset >= image_bytes)
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
     if (image_bytes >= sizeof(u32)) {
         u32 tag[4] = {0};
         u32 head;
@@ -416,7 +416,7 @@ int tu_module_load(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
     if (tu_stream_device_busy(tu_context_device(context))) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -445,7 +445,7 @@ int tu_module_load(TuTask *owner, u64 context_handle,
     module->image_bytes = image_bytes;
     module->param_bytes = param_bytes;
     module->entry_offset = entry_offset;
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
     module->fast_op = fast_op;
 #endif
     module->resource_epoch = tu_context_resource_epoch(context);
@@ -505,7 +505,7 @@ int tu_module_unload(TuTask *owner, u64 module_handle)
         return TU_UAPI_BUSY;
     if (module->poisoned)
         return TU_UAPI_EXECUTION;
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_18
     if (tu_stream_device_busy(tu_context_device(module->context)))
         return TU_UAPI_BUSY;
 #endif
@@ -559,7 +559,7 @@ bool tu_module_upload_authorized(TuTask *owner, u64 context_handle,
     return false;
 }
 
-#if TU_UNIT < 21
+#if !TU_HAS_UNIT_30
 static int tu_module_finish_job(TuModule *module, int status)
 {
     int close;
@@ -588,7 +588,7 @@ int tu_module_launch_sync(TuTask *owner, u64 context_handle,
                            u32 param_bytes, u32 grid, u32 block,
                            u32 shared_bytes)
 {
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     return tu_stream_launch_sync(owner, context_handle, function_handle,
                                  params, param_bytes, grid, block,
                                  shared_bytes);
@@ -666,7 +666,7 @@ int tu_module_launch_sync(TuTask *owner, u64 context_handle,
 #endif
 }
 
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 static int tu_module_job_finish(TuModuleJob *job, int result)
 {
     TuModule *module = job->module;
@@ -701,7 +701,7 @@ static int tu_module_job_finish(TuModuleJob *job, int result)
     return result;
 }
 
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
 static int tu_fast_check_span(TuTask *owner, TuContext *context,
                               u32 address, u32 bytes, u32 access)
 {
@@ -778,7 +778,7 @@ static int tu_module_job_dispatch(TuModuleJob *job)
                                           &job->ticket);
 
     if (status == TU_UAPI_BUSY) {
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
         job->ticket = 0; /* Reserve was rolled back before publication. */
         job->state = TU_MODULE_JOB_DISPATCH_READY;
         return TU_UAPI_NOT_READY;
@@ -836,7 +836,7 @@ int tu_module_job_prepare(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_STALE;
     }
-#if TU_UNIT >= 30
+#if TU_HAS_UNIT_18
     if (tu_pool_context_closing(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -847,7 +847,7 @@ int tu_module_job_prepare(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
-#if TU_UNIT >= 54
+#if TU_HAS_UNIT_56
     if (module->fast_op) {
         status = tu_fast_check_params(owner, context, module->fast_op,
                                        params, param_bytes);
@@ -953,7 +953,7 @@ int tu_module_job_poll(u64 job_handle)
         return TU_UAPI_NOT_READY; /* Retain every unknown-quiet reference. */
     if (job->state == TU_MODULE_JOB_PREPARED)
         return TU_UAPI_NOT_READY;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (job->state == TU_MODULE_JOB_DISPATCH_READY)
         return tu_module_job_dispatch(job);
 #endif
@@ -1043,14 +1043,14 @@ int tu_module_drop_owner(TuTask *owner)
         return TU_UAPI_INVALID;
     for (u32 i = 0; i < TU_MODULE_CAPACITY; ++i) {
         TuModule *module = &tu_modules[i];
-#if TU_UNIT < 21
+#if !TU_HAS_UNIT_30
         int status;
 #endif
 
         if (!module->active || module->owner_slot != owner->slot ||
             module->owner_generation != owner->generation)
             continue;
-#if TU_UNIT < 21
+#if !TU_HAS_UNIT_30
         if (module->job_ticket) {
             status = tu_fence_drain_ring(owner, module->job_ticket);
             if (status == TU_UAPI_TIMEOUT)

@@ -2,7 +2,7 @@ SHELL_FOLDER=$(cd "$(dirname "$0")";pwd)
 DEFAULT_VC="960x960"
 
 $SHELL_FOLDER/output/qemu/bin/qemu-system-riscv64 \
--M rscvos \
+-M rscvos,iommu=on \
 -m 1G \
 -smp 8 \
 -bios none \

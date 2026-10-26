@@ -1,4 +1,4 @@
-/* U07 P2: warp0 waits for a load while other warps issue independent ALU. */
+/* U09 P2: warp0 waits for a load while other warps issue independent ALU. */
     .option norvc
     .option norelax
     .section .text

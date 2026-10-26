@@ -1,6 +1,6 @@
 #include "gpuva.h"
 
-/* U13: reserve ranges per Context without allocating BO backing or PTEs. */
+/* U15: reserve ranges per Context without allocating BO backing or PTEs. */
 int tu_gpuva_reserve(TuTask *owner, u64 context_handle, u64 requested,
                      u64 bytes, u64 *address)
 {
@@ -22,7 +22,7 @@ int tu_gpuva_drop_owner(TuTask *owner)
     return TU_UAPI_NOT_SUPPORTED;
 }
 
-#if TU_UNIT >= 14
+#if TU_UNIT >= 16
 int tu_gpuva_map_acquire(TuTask *owner, u64 context_handle,
                          u64 address, u64 bytes, TuGpuVaRange **token)
 {
@@ -35,7 +35,7 @@ void tu_gpuva_map_release(TuGpuVaRange *token)
 {
     (void)token;
 }
-#if TU_UNIT >= 20
+#if TU_UNIT >= 29
 int tu_gpuva_module_mark(TuTask *owner, u64 context_handle,
                          u64 address, u64 bytes)
 {
@@ -45,7 +45,7 @@ int tu_gpuva_module_mark(TuTask *owner, u64 context_handle,
 #endif
 #endif
 
-#if TU_UNIT >= 29
+#if TU_UNIT >= 17
 int tu_gpuva_pool_reserve(TuTask *owner, u64 context_handle, u64 bytes,
                           TuPool *pool, u64 *address)
 {

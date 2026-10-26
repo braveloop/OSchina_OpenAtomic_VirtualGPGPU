@@ -1,208 +1,154 @@
 #include "tu_userlib.h"
 
-#define BO_BYTES 131072ULL
-#define COPY_BYTES 8193U
-#define COPY_OFFSET 65532ULL
+static TuDeviceQuery query;
+static volatile TuU32 task_witness;
+static _Alignas(4096) unsigned char crossing_pages[8192];
+static const TuDeviceQuery read_only_query = {
+    .header = { .version = TU_UAPI_VERSION,
+                .size = sizeof(TuDeviceQuery) },
+    .ordinal = 0,
+};
+extern unsigned char __user_image_end[];
 
-static unsigned char source[COPY_BYTES];
-static unsigned char target[COPY_BYTES];
-static unsigned char zeros[4097];
-static const unsigned char read_only_target[16] = {0x51};
-
-static void header(TuUapiHeader *value, TuU32 bytes)
+static void tu_query_input(TuDeviceQuery *request, TuU32 ordinal)
 {
-    value->version = TU_UAPI_VERSION;
-    value->size = bytes;
-    value->reserved[0] = 0;
-    value->reserved[1] = 0;
+    request->header.version = TU_UAPI_VERSION;
+    request->header.size = sizeof(*request);
+    request->header.reserved[0] = 0;
+    request->header.reserved[1] = 0;
+    request->ordinal = ordinal;
+    request->count = 0;
+    request->device_version = 0;
+    request->caps = 0;
+    request->vram_bytes = 0;
 }
 
-static TuS64 copy(TuU64 context, TuU64 handle, TuU64 offset,
-                  void *buffer, TuU64 bytes, TuU32 direction)
+static int tu_invalid_unchanged(TuDeviceQuery *request)
 {
-    TuBoCopy request = {0};
+    unsigned char before[sizeof(*request)];
+    const volatile unsigned char *now =
+        (const volatile unsigned char *)request;
 
-    header(&request.header, sizeof(request));
-    request.context = context;
-    request.handle = handle;
-    request.offset = offset;
-    request.user_va = (TuU64)(unsigned long)buffer;
-    request.bytes = bytes;
-    request.direction = direction;
-    return tu_gpu_request(TU_UAPI_BO_COPY, &request, sizeof(request));
+    for (TuU32 index = 0; index < sizeof(*request); ++index)
+        before[index] = now[index];
+    if (tu_gpu_request(TU_UAPI_DEVICE_QUERY, request,
+                       sizeof(*request)) != TU_UAPI_INVALID)
+        return -1;
+    for (TuU32 index = 0; index < sizeof(*request); ++index) {
+        if (now[index] != before[index])
+            return -1;
+    }
+    return 0;
+}
+
+static int tu_bad_query_inputs(TuU32 count)
+{
+    for (TuU32 item = 0; item < 9U; ++item) {
+        tu_query_input(&query, 0U);
+        switch (item) {
+        case 0: query.header.version = 2U; break;
+        case 1: query.header.size = sizeof(query) - 1U; break;
+        case 2: query.header.reserved[0] = 1U; break;
+        case 3: query.header.reserved[1] = 1U; break;
+        case 4: query.count = 1U; break;
+        case 5: query.device_version = 1U; break;
+        case 6: query.caps = 1U; break;
+        case 7: query.vram_bytes = 1U; break;
+        case 8: query.ordinal = count; break;
+        }
+        if (tu_invalid_unchanged(&query) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int tu_ro_and_page_boundaries(TuU32 count)
+{
+    unsigned char before[sizeof(read_only_query)];
+    const volatile unsigned char *ro =
+        (const volatile unsigned char *)&read_only_query;
+    TuDeviceQuery *cross =
+        (TuDeviceQuery *)(crossing_pages + 4096U - 24U);
+    volatile TuU32 *tail =
+        (volatile TuU32 *)(__user_image_end - 24U);
+
+    for (TuU32 index = 0; index < sizeof(before); ++index)
+        before[index] = ro[index];
+    if (tu_gpu_request(TU_UAPI_DEVICE_QUERY,
+                       (void *)(unsigned long)&read_only_query,
+                       sizeof(read_only_query)) != TU_UAPI_FAULT)
+        return -1;
+    for (TuU32 index = 0; index < sizeof(before); ++index) {
+        if (ro[index] != before[index])
+            return -1;
+    }
+    tu_query_input(cross, 0U);
+    if (tu_gpu_request(TU_UAPI_DEVICE_QUERY, cross,
+                       sizeof(*cross)) != TU_UAPI_OK ||
+        cross->count != count || cross->caps ||
+        cross->device_version != (0x54550000U | TU_STAGE) ||
+        cross->vram_bytes != (1ULL << 32))
+        return -1;
+    tail[0] = TU_UAPI_VERSION;
+    tail[1] = sizeof(TuDeviceQuery);
+    tail[2] = 0;
+    tail[3] = 0;
+    tail[4] = 0;
+    tail[5] = 0;
+    if (tu_gpu_request(TU_UAPI_DEVICE_QUERY, (void *)tail,
+                       sizeof(TuDeviceQuery)) != TU_UAPI_FAULT)
+        return -1;
+    if (tail[0] != TU_UAPI_VERSION ||
+        tail[1] != sizeof(TuDeviceQuery) ||
+        tail[2] || tail[3] || tail[4] || tail[5])
+        return -1;
+    return 0;
 }
 
 int main(int slot)
 {
-    TuDeviceQuery query = {0};
-    TuContextCreate context = {0}, other = {0};
-    TuContextDestroy context_destroy = {0};
-    TuBoCreate create = {0};
-    TuBoDestroy destroy = {0};
-    TuBoCopy bad_copy = {0};
-    TuU64 first, second;
-    TuU32 device;
+    TuU32 count;
 
-    header(&query.header, sizeof(query));
+    if (slot < 0 || slot > 1 || task_witness)
+        return 1;
+    if (tu_gpu_request(99U, &query, sizeof(query)) !=
+        TU_UAPI_NOT_SUPPORTED ||
+        tu_gpu_request(TU_UAPI_DEVICE_QUERY, &query,
+                       sizeof(query) - 1U) != TU_UAPI_INVALID ||
+        tu_gpu_request(TU_UAPI_DEVICE_QUERY, (void *)0,
+                       sizeof(query)) != TU_UAPI_FAULT)
+        return 2;
+    tu_query_input(&query, 0U);
+    if (tu_gpu_request(TU_UAPI_DEVICE_QUERY, &query,
+                       sizeof(query)) != TU_UAPI_OK)
+        return 3;
+    count = query.count;
+    if ((count != 1U && count != 6U) ||
+        query.device_version != (0x54550000U | TU_STAGE) ||
+        query.caps || query.vram_bytes != (1ULL << 32))
+        return 4;
+    for (TuU32 ordinal = 1U; ordinal < count; ++ordinal) {
+        tu_query_input(&query, ordinal);
+        if (tu_gpu_request(TU_UAPI_DEVICE_QUERY, &query,
+                           sizeof(query)) != TU_UAPI_OK ||
+            query.count != count ||
+            query.device_version != (0x54550000U | TU_STAGE) ||
+            query.caps || query.vram_bytes != (1ULL << 32))
+            return 5;
+    }
+    if (tu_bad_query_inputs(count) != 0 ||
+        tu_ro_and_page_boundaries(count) != 0)
+        return 6;
+    task_witness = 0x53000000U | (TuU32)slot;
+    if (tu_user_yield() != TU_UAPI_OK ||
+        task_witness != (0x53000000U | (TuU32)slot))
+        return 7;
+    tu_query_input(&query, (TuU32)slot % count);
     if (tu_gpu_request(TU_UAPI_DEVICE_QUERY, &query,
                        sizeof(query)) != TU_UAPI_OK ||
-        (query.count != 1U && query.count != 6U))
-        return 1;
-    device = (TuU32)slot % query.count;
-    header(&context.header, sizeof(context));
-    context.device = device;
-    if (tu_gpu_request(TU_UAPI_CONTEXT_CREATE, &context,
-                       sizeof(context)) != TU_UAPI_OK)
-        return 2;
-    header(&create.header, sizeof(create));
-    create.context = context.handle;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_INVALID || create.handle)
-        return 3;
-    create.bytes = 4096;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_INVALID || create.handle)
-        return 3;
-    create.bytes = BO_BYTES;
-    create.header.version = 2;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_INVALID || create.handle)
-        return 3;
-    create.header.version = TU_UAPI_VERSION;
-    create.header.reserved[1] = 1;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_INVALID || create.handle)
-        return 3;
-    create.header.reserved[1] = 0;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create) - 1U) != TU_UAPI_INVALID ||
-        create.handle)
-        return 3;
-    create.flags = 1;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_INVALID || create.handle)
-        return 3;
-    create.flags = 0;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_OK || !create.handle)
-        return 3;
-    first = create.handle;
-    header(&context_destroy.header, sizeof(context_destroy));
-    context_destroy.handle = context.handle;
-    if (tu_gpu_request(TU_UAPI_CONTEXT_DESTROY, &context_destroy,
-                       sizeof(context_destroy)) != TU_UAPI_BUSY)
-        return 4;
-
-    for (TuU32 i = 0; i < COPY_BYTES; ++i) {
-        source[i] = (unsigned char)(i * 17U + (TuU32)slot * 29U + device);
-        target[i] = 0xa5U;
-    }
-    for (TuU32 i = 0; i < sizeof(zeros); ++i)
-        zeros[i] = 0xa5U;
-    if (copy(context.handle, first, 0, zeros, sizeof(zeros),
-             TU_BO_COPY_D2H) != TU_UAPI_OK)
-        return 5;
-    for (TuU32 i = 0; i < sizeof(zeros); ++i)
-        if (zeros[i] != 0)
-            return 6;
-    if (copy(context.handle, first, COPY_OFFSET, source, COPY_BYTES,
-             TU_BO_COPY_H2D) != TU_UAPI_OK ||
-        tu_user_yield() != TU_UAPI_OK ||
-        copy(context.handle, first, COPY_OFFSET, target, COPY_BYTES,
-             TU_BO_COPY_D2H) != TU_UAPI_OK)
-        return 7;
-    for (TuU32 i = 0; i < COPY_BYTES; ++i)
-        if (target[i] != source[i])
-            return 8;
-
-    header(&bad_copy.header, sizeof(bad_copy));
-    bad_copy.context = context.handle;
-    bad_copy.handle = first;
-    bad_copy.user_va = (TuU64)(unsigned long)target;
-    bad_copy.bytes = 32;
-    bad_copy.direction = TU_BO_COPY_D2H;
-    bad_copy.offset = BO_BYTES - 16;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_INVALID)
-        return 9;
-    bad_copy.offset = ~(TuU64)0;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_INVALID)
-        return 10;
-    bad_copy.offset = 0;
-    bad_copy.bytes = 0;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_INVALID)
-        return 11;
-    bad_copy.bytes = 16;
-    bad_copy.direction = 2;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_INVALID)
-        return 12;
-    bad_copy.direction = TU_BO_COPY_H2D;
-    bad_copy.user_va = ~(TuU64)0;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_FAULT)
-        return 13;
-    bad_copy.user_va = 0x300000ULL;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_FAULT)
-        return 14;
-    bad_copy.user_va = (TuU64)(unsigned long)read_only_target;
-    bad_copy.direction = TU_BO_COPY_D2H;
-    if (tu_gpu_request(TU_UAPI_BO_COPY, &bad_copy,
-                       sizeof(bad_copy)) != TU_UAPI_FAULT ||
-        *(volatile const unsigned char *)read_only_target != 0x51U)
-        return 15;
-    for (TuU32 i = 0; i < COPY_BYTES; ++i)
-        if (target[i] != source[i])
-            return 15;
-
-    header(&other.header, sizeof(other));
-    other.device = device;
-    if (tu_gpu_request(TU_UAPI_CONTEXT_CREATE, &other,
-                       sizeof(other)) != TU_UAPI_OK)
-        return 16;
-    header(&destroy.header, sizeof(destroy));
-    destroy.context = other.handle;
-    destroy.handle = first;
-    if (tu_gpu_request(TU_UAPI_BO_DESTROY, &destroy,
-                       sizeof(destroy)) != TU_UAPI_STALE)
-        return 17;
-    context_destroy.handle = other.handle;
-    if (tu_gpu_request(TU_UAPI_CONTEXT_DESTROY, &context_destroy,
-                       sizeof(context_destroy)) != TU_UAPI_OK)
-        return 18;
-
-    destroy.context = context.handle;
-    if (tu_gpu_request(TU_UAPI_BO_DESTROY, &destroy,
-                       sizeof(destroy)) != TU_UAPI_OK ||
-        tu_gpu_request(TU_UAPI_BO_DESTROY, &destroy,
-                       sizeof(destroy)) != TU_UAPI_STALE)
-        return 19;
-    create.handle = 0;
-    if (tu_gpu_request(TU_UAPI_BO_CREATE, &create,
-                       sizeof(create)) != TU_UAPI_OK ||
-        !create.handle || create.handle == first)
-        return 20;
-    second = create.handle;
-    for (TuU32 i = 0; i < sizeof(zeros); ++i)
-        zeros[i] = 0xa5U;
-    if (copy(context.handle, second, COPY_OFFSET, zeros, sizeof(zeros),
-             TU_BO_COPY_D2H) != TU_UAPI_OK)
-        return 21;
-    for (TuU32 i = 0; i < sizeof(zeros); ++i)
-        if (zeros[i] != 0)
-            return 22;
-    if (slot == 0) {
-        destroy.handle = second;
-        if (tu_gpu_request(TU_UAPI_BO_DESTROY, &destroy,
-                           sizeof(destroy)) != TU_UAPI_OK)
-            return 23;
-        context_destroy.handle = context.handle;
-        if (tu_gpu_request(TU_UAPI_CONTEXT_DESTROY, &context_destroy,
-                           sizeof(context_destroy)) != TU_UAPI_OK)
-            return 24;
-    }
+        query.count != count ||
+        query.device_version != (0x54550000U | TU_STAGE) ||
+        query.caps || query.vram_bytes != (1ULL << 32))
+        return 8;
     return 0;
 }

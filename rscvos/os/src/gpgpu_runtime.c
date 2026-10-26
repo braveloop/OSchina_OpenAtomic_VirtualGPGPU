@@ -6,8 +6,19 @@
 #include <rvos/vram.h>
 #include <rvos/plic.h>
 #include <rvos/spinlock.h>
+#include <rvos/iommu.h>
 
 #define GPU_MAX_WAITERS 8U
+#define GPU_RING_ENTRIES 64U
+
+typedef struct GpuDmaBatch {
+    RvosIommuMapping *maps[GPGPU_IB_MAX_COMMANDS + 1U];
+    DmaBuffer shadow;
+    u64 seqno;
+    u32 generation;
+    u32 count;
+    bool active;
+} GpuDmaBatch;
 
 typedef struct GpuWaiter {
     TaskControlBlock *task;
@@ -64,12 +75,19 @@ struct GpuDevice {
     RvosSpinLock ring_submit_lock;
     RvosSpinLock trace_lock;
     bool trace_enabled;
+    bool umd_restore_pending;
     u64 next_dispatch_id;
     GpuTraceBinding trace_bindings[128];
     GPGPUTraceRecord trace_record __attribute__((aligned(64)));
+    RvosIommuMapping *trace_mapping;
+    u64 trace_iova;
+    GpuDmaBatch dma_slots[GPGPU_ENGINE_COUNT][GPU_RING_ENTRIES];
+    GpuDmaBatch dma_staging[GPU_RING_ENTRIES];
+    GPGPUCommand dma_wire[GPU_RING_ENTRIES];
 };
 
 static GpuDevice devices[GPU_MAX_DEVICES];
+__attribute__((noreturn)) static void gpu_dma_failstop(const char *reason);
 
 GpuDevice *gpu_device_get(u32 ordinal)
 {
@@ -104,8 +122,6 @@ u32 gpu_device_ordinal(const GpuDevice *gpu)
 #define system_l2 gpu_state.system_l2
 #define vm_mmio_lock gpu_state.vm_mmio_lock
 #define ring_submit_lock gpu_state.ring_submit_lock
-
-#define GPU_RING_ENTRIES 64U
 
 static void mmio_write_pair(GpuDevice *gpu, u64 low_register, u64 value)
 {
@@ -178,7 +194,7 @@ static void gpu_trace_emit(GpuDevice *gpu, u16 stage, u16 work_kind,
     record->work_id = identity ? identity->work_id : 0;
     record->guest_tick = guest_tick ? guest_tick : r_mtime();
     record->payload = payload;
-    mmio_write_pair(gpu, GPGPU_REG_TRACE_GPA_LO, (u64)record);
+    mmio_write_pair(gpu, GPGPU_REG_TRACE_GPA_LO, gpu_state.trace_iova);
     mmio_release();
     mmio_write32(control_base + GPGPU_REG_TRACE_COMMIT,
                  GPGPU_TRACE_MAGIC);
@@ -475,6 +491,38 @@ static u64 read_seqno(GpuDevice *gpu, u64 low_register)
     return ((u64)high_after << 32) | low;
 }
 
+static int gpu_dma_discard(GpuDmaBatch *batch)
+{
+    for (u32 index = 0; index < batch->count; index++) {
+        if (!batch->maps[index])
+            continue;
+        if (rvos_iommu_unmap(batch->maps[index]) != 0)
+            gpu_dma_failstop("retired DMA unmap");
+        batch->maps[index] = NULL;
+    }
+    batch->count = 0;
+    if (batch->shadow.cpu_addr)
+        dma_free_pages(&batch->shadow);
+    batch->active = false;
+    return 0;
+}
+
+static int gpu_dma_retire(GpuDevice *gpu, u32 engine, u64 completed,
+                          bool reset_acknowledged)
+{
+    for (u32 slot = 0; slot < GPU_RING_ENTRIES; slot++) {
+        GpuDmaBatch *batch = &gpu_state.dma_slots[engine][slot];
+
+        if (batch->active && (reset_acknowledged ||
+            (batch->generation == gpu_state.generation &&
+             batch->seqno <= completed))) {
+            if (gpu_dma_discard(batch) != 0)
+                return -1;
+        }
+    }
+    return 0;
+}
+
 static bool product3_at_most(const u32 value[3], u64 limit)
 {
     u64 product = 1;
@@ -555,20 +603,29 @@ static int gpu_ring_init(GpuDevice *gpu)
     return gpu_ring_program(gpu);
 }
 
-static int gpu_engine_recover(GpuDevice *gpu)
+static int gpu_engine_recover_core(GpuDevice *gpu)
 {
-    u32 old_generation = gpu_state.generation;
-    u64 accounted = gpu_state.completed + gpu_state.abandoned;
-    u64 outstanding = gpu_state.submitted > accounted
-                    ? gpu_state.submitted - accounted : 0;
+    reg_t old_sstatus = r_sstatus();
+    u32 old_generation;
+    u64 accounted;
+    u64 outstanding;
 
+    /* IRQ timer progress can submit work; it must never see a half-reset
+     * device before the deferred-restore gate is published. */
+    w_sstatus(old_sstatus & ~SSTATUS_SIE);
+    old_generation = gpu_state.generation;
+    accounted = gpu_state.completed + gpu_state.abandoned;
+    outstanding = gpu_state.submitted > accounted
+                ? gpu_state.submitted - accounted : 0;
     mmio_write32(control_base + GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
     mmio_mb();
     gpu_state.generation = mmio_read32(
         control_base + GPGPU_REG_RESET_GENERATION);
-    if (gpu_state.generation == old_generation) {
-        return -1;
-    }
+    if (gpu_state.generation == old_generation)
+        gpu_dma_failstop("reset generation acknowledgment");
+    if (gpu_dma_retire(gpu, GPGPU_ENGINE_COPY, 0, true) != 0 ||
+        gpu_dma_retire(gpu, GPGPU_ENGINE_COMPUTE, 0, true) != 0)
+        gpu_dma_failstop("reset DMA retirement");
 
     gpu_state.abandoned += outstanding;
     gpu_state.reset_count++;
@@ -592,17 +649,58 @@ static int gpu_engine_recover(GpuDevice *gpu)
                  GPGPU_IRQ_KERNEL_DONE | GPGPU_IRQ_DMA_DONE |
                  GPGPU_IRQ_ERROR | GPGPU_IRQ_MANAGED_FAULT);
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, 0xffffffffu);
-    if (gpu_ring_program(gpu) != 0) {
-        return -1;
-    }
+    if (gpu_ring_program(gpu) != 0)
+        gpu_dma_failstop("reset ring reprogramming");
     if (system_vm_root != VRAM_ALLOC_FAIL &&
         gpu_vm_context_program(gpu, 0, system_vm_root,
                                system_vm_generation, true) != 0) {
-        return -1;
+        gpu_dma_failstop("reset system VM reprogramming");
     }
-    gpu_umd_vm_restore(gpu);
-    printk("GPU RECOVERY PASS generation=%d->%d abandoned=%lx\n",
+    /* Engine DMA is quiet and its maps retired here.  User VM restoration
+     * takes context->vm_lock, so defer it to a lock-free edge. */
+    gpu_state.umd_restore_pending = true;
+    printk("GPU RECOVERY QUIET generation=%d->%d abandoned=%lx\n",
            old_generation, gpu_state.generation, outstanding);
+    w_sstatus(old_sstatus);
+    return 0;
+}
+
+/* An unacknowledged reset leaves PCI DMA free to touch its original backing.
+ * Returning to a caller that can release host memory is never safe then. */
+__attribute__((noreturn)) static void gpu_dma_failstop(const char *reason)
+{
+    __asm__ volatile("csrci sstatus, 2" ::: "memory");
+    printk("GPU DMA FAILSTOP %s\n", reason);
+    for (;;)
+        __asm__ volatile("wfi" ::: "memory");
+}
+
+void gpu_finish_deferred_recovery(GpuDevice *gpu)
+{
+    reg_t old_sstatus;
+
+    if (!gpu || !gpu_state.umd_restore_pending)
+        return;
+    /* Keep IRQs masked through restore: timer progress cannot recurse into
+     * a half-restored VM.  Callers hold neither VM nor ring locks. */
+    old_sstatus = r_sstatus();
+    w_sstatus(old_sstatus & ~SSTATUS_SIE);
+    if (!gpu_state.umd_restore_pending) {
+        w_sstatus(old_sstatus);
+        return;
+    }
+    if (gpu_umd_vm_restore(gpu) != 0)
+        gpu_dma_failstop("deferred user VM restore");
+    gpu_state.umd_restore_pending = false;
+    printk("GPU RECOVERY PASS generation=%d\n", gpu_state.generation);
+    w_sstatus(old_sstatus);
+}
+
+static int gpu_engine_recover(GpuDevice *gpu)
+{
+    if (gpu_engine_recover_core(gpu) != 0)
+        return -1;
+    gpu_finish_deferred_recovery(gpu);
     return 0;
 }
 
@@ -623,6 +721,20 @@ int gpu_init(GpuDevice *gpu, const PciDevice *pci)
     doorbell_base = pci->bar[4].addr;
     vram_size = pci->bar[2].size;
     gpu_state.next_dispatch_id = 1;
+    gpu_state.umd_restore_pending = false;
+
+    if (rvos_iommu_attach(pci) != 0) {
+        printk("IOMMU attach failed ordinal=%d\n", gpu_state.ordinal);
+        return -1;
+    }
+    if (rvos_iommu_map(gpu_state.ordinal, (u64)&gpu_state.trace_record,
+                       sizeof(gpu_state.trace_record), false,
+                       &gpu_state.trace_mapping,
+                       &gpu_state.trace_iova) != 0) {
+        printk("IOMMU trace map failed ordinal=%d physical=%lx\n",
+               gpu_state.ordinal, (u64)&gpu_state.trace_record);
+        return -1;
+    }
 
     if (mmio_read32(control_base + GPGPU_REG_DEV_ID) !=
         GPGPU_DEV_ID_VALUE) {
@@ -963,6 +1075,67 @@ static int validate_command(const GPGPUCommand *command)
     return 0;
 }
 
+static int gpu_dma_bind(GpuDevice *gpu, GpuDmaBatch *batch,
+                        u64 physical, u64 bytes, bool device_writes,
+                        u64 *iova)
+{
+    RvosIommuMapping *mapping;
+
+    if (batch->count >= GPGPU_IB_MAX_COMMANDS + 1U ||
+        rvos_iommu_map(gpu_state.ordinal, physical, bytes,
+                       device_writes, &mapping, iova) != 0)
+        return -1;
+    batch->maps[batch->count++] = mapping;
+    return 0;
+}
+
+static int gpu_dma_prepare_leaf(GpuDevice *gpu, GpuDmaBatch *batch,
+                                GPGPUCommand *wire)
+{
+    u64 bytes;
+
+    if (wire->opcode == GPGPU_CMD_EVENT_RECORD)
+        bytes = 8;
+    else if (wire->opcode == GPGPU_CMD_DMA)
+        bytes = wire->grid_dim[0];
+    else if (wire->opcode == GPGPU_CMD_DMA_2D)
+        bytes = (u64)(wire->grid_dim[1] - 1U) *
+                wire->grid_dim[2] + wire->grid_dim[0];
+    else
+        return 0;
+    return gpu_dma_bind(gpu, batch, wire->kernel_addr, bytes,
+                        wire->opcode == GPGPU_CMD_EVENT_RECORD ||
+                        (wire->flags & GPGPU_CMD_FLAG_DMA_FROM_VRAM),
+                        &wire->kernel_addr);
+}
+
+static int gpu_dma_prepare(GpuDevice *gpu, GpuDmaBatch *batch,
+                           GPGPUCommand *wire)
+{
+    u64 source = wire->kernel_addr;
+    u32 count = wire->grid_dim[0];
+    GPGPUCommand *embedded;
+
+    if (wire->opcode != GPGPU_CMD_INDIRECT)
+        return gpu_dma_prepare_leaf(gpu, batch, wire);
+    if (source < KERNBASE || source >= PHYSTOP ||
+        (u64)count * sizeof(*embedded) > PHYSTOP - source ||
+        dma_alloc_pages(0, &batch->shadow) != 0)
+        return -1;
+    embedded = batch->shadow.cpu_addr;
+    memcpy(embedded, (void *)source, count * sizeof(*embedded));
+    for (u32 index = 0; index < count; index++) {
+        if (embedded[index].opcode == GPGPU_CMD_INDIRECT ||
+            validate_command(&embedded[index]) != 0 ||
+            gpu_dma_prepare_leaf(gpu, batch, &embedded[index]) != 0)
+            return -1;
+    }
+    mmio_release();
+    return gpu_dma_bind(gpu, batch, batch->shadow.phys_addr,
+                        count * sizeof(*embedded), false,
+                        &wire->kernel_addr);
+}
+
 static int gpu_submit_batch_locked(GpuDevice *gpu,
                                    const GPGPUCommand *commands,
                                    const GpuTraceIdentity *identities,
@@ -977,6 +1150,8 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
     u64 submit_offset;
     u32 *submit_tail;
 
+    if (gpu_state.umd_restore_pending)
+        return -3;
     if (!commands || !count || count > GPU_RING_ENTRIES || !fence ||
         gpu_ring_init(gpu) != 0) {
         return -1;
@@ -1012,8 +1187,28 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
     if ((u32)(*submit_tail - head) > GPU_RING_ENTRIES - count) {
         return -3;
     }
+    if (gpu_dma_retire(gpu, copy_engine ? GPGPU_ENGINE_COPY :
+                            GPGPU_ENGINE_COMPUTE,
+                       read_seqno(gpu, copy_engine
+                         ? GPGPU_REG_COPY_COMPLETED_SEQ_LO
+                         : GPGPU_REG_COMPLETED_SEQ_LO), false) != 0)
+        return -2;
+    memset(gpu_state.dma_staging, 0,
+           count * sizeof(gpu_state.dma_staging[0]));
     for (u32 index = 0; index < count; index++) {
-        GPGPUCommand command = commands[index];
+        u32 slot = (copy_engine ? copy_next_seqno : next_seqno) + index;
+        GpuDmaBatch *staged = &gpu_state.dma_staging[index];
+
+        if (gpu_state.dma_slots[copy_engine ? GPGPU_ENGINE_COPY :
+                                GPGPU_ENGINE_COMPUTE]
+                               [slot % GPU_RING_ENTRIES].active)
+            goto dma_rollback;
+        gpu_state.dma_wire[index] = commands[index];
+        if (gpu_dma_prepare(gpu, staged, &gpu_state.dma_wire[index]) != 0)
+            goto dma_rollback;
+    }
+    for (u32 index = 0; index < count; index++) {
+        GPGPUCommand command = gpu_state.dma_wire[index];
         GpuTraceIdentity identity = identities
                                   ? identities[index]
                                   : (GpuTraceIdentity) { 0 };
@@ -1029,6 +1224,15 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
 
         command.flags |= GPGPU_CMD_FLAG_VM;
         command.seqno = copy_engine ? copy_next_seqno++ : next_seqno++;
+        GpuDmaBatch *slot = &gpu_state.dma_slots[
+            copy_engine ? GPGPU_ENGINE_COPY : GPGPU_ENGINE_COMPUTE]
+            [command.seqno % GPU_RING_ENTRIES];
+        *slot = gpu_state.dma_staging[index];
+        memset(&gpu_state.dma_staging[index], 0,
+               sizeof(gpu_state.dma_staging[index]));
+        slot->seqno = command.seqno;
+        slot->generation = gpu_state.generation;
+        slot->active = true;
         gpu_trace_emit(gpu, GPGPU_TRACE_RING_PUBLISH,
                        gpu_trace_work_kind(&command), &identity,
                        command.seqno, command.opcode, 0, 0, 0, 0);
@@ -1071,6 +1275,16 @@ static int gpu_submit_batch_locked(GpuDevice *gpu,
         ? GPGPU_DOORBELL_COPY_SUBMIT : GPGPU_DOORBELL_SUBMIT),
         *submit_tail);
     return 0;
+
+dma_rollback:
+    for (u32 index = 0; index < count; index++) {
+        if (gpu_state.dma_staging[index].count ||
+            gpu_state.dma_staging[index].shadow.cpu_addr) {
+            if (gpu_dma_discard(&gpu_state.dma_staging[index]) != 0)
+                return -2;
+        }
+    }
+    return -1;
 }
 
 int gpu_submit_batch(GpuDevice *gpu, const GPGPUCommand *commands, u32 count,
@@ -1194,6 +1408,8 @@ static int gpu_check_seqno(GpuDevice *gpu, u32 engine, u64 seqno)
         gpu_state.failed++;
         mmio_write32(control_base + GPGPU_REG_IRQ_ACK, status);
         mmio_write32(control_base + GPGPU_REG_ERROR_STATUS, error);
+        if (gpu_engine_recover_core(gpu) != 0)
+            gpu_dma_failstop("fault reset acknowledgment");
         return -2;
     }
     u64 irq_completed = engine == GPGPU_ENGINE_COPY
@@ -1218,6 +1434,8 @@ static int gpu_check_seqno(GpuDevice *gpu, u32 engine, u64 seqno)
             mmio_write32(control_base + GPGPU_REG_IRQ_ACK, done_irq);
             mmio_mb();
         }
+        if (gpu_dma_retire(gpu, engine, completed, false) != 0)
+            gpu_dma_failstop("completed DMA unmap");
         return 1;
     }
     return 0;
@@ -1277,10 +1495,9 @@ static int gpu_timeout_recover(GpuDevice *gpu, u32 engine, u64 seqno)
            mmio_read32(control_base + GPGPU_REG_GLOBAL_STATUS),
            mmio_read32(control_base + GPGPU_REG_ERROR_STATUS));
     gpu_state.failed++;
-    if (ring_offset != VRAM_ALLOC_FAIL && gpu_engine_recover(gpu) == 0) {
-        return -3;
-    }
-    return -1;
+    if (gpu_engine_recover(gpu) != 0)
+        gpu_dma_failstop("timeout reset acknowledgment");
+    return -3;
 }
 
 static int gpu_wait_idle(GpuDevice *gpu, u32 engine, u64 seqno,
@@ -1416,6 +1633,11 @@ int gpu_wait_done(GpuDevice *gpu, u64 timeout_spins)
 int gpu_dma_copy(GpuDevice *gpu, u64 guest_pa, u64 vram_offset, u32 length,
                  bool to_vram, u64 timeout_spins)
 {
+    RvosIommuMapping *mapping;
+    u64 iova;
+
+    if (gpu_state.umd_restore_pending)
+        return -3;
     if (!length || length > GPGPU_DMA_MAX_BYTES ||
         (guest_pa & 3) || (vram_offset & 3) || (length & 3) ||
         guest_pa < KERNBASE || guest_pa + length < guest_pa ||
@@ -1423,12 +1645,15 @@ int gpu_dma_copy(GpuDevice *gpu, u64 guest_pa, u64 vram_offset, u32 length,
         length > vram_size - vram_offset) {
         return -1;
     }
+    if (rvos_iommu_map(gpu_state.ordinal, guest_pa, length, !to_vram,
+                       &mapping, &iova) != 0)
+        return -1;
 
     mmio_write32(control_base + GPGPU_REG_IRQ_ACK, GPGPU_IRQ_DMA_DONE);
     mmio_write_pair(gpu, GPGPU_REG_DMA_SRC_LO,
-                    to_vram ? guest_pa : vram_offset);
+                    to_vram ? iova : vram_offset);
     mmio_write_pair(gpu, GPGPU_REG_DMA_DST_LO,
-                    to_vram ? vram_offset : guest_pa);
+                    to_vram ? vram_offset : iova);
     mmio_write32(control_base + GPGPU_REG_DMA_SIZE, length);
     mmio_release();
     mmio_write32(control_base + GPGPU_REG_DMA_CTRL,
@@ -1443,6 +1668,11 @@ int gpu_dma_copy(GpuDevice *gpu, u64 guest_pa, u64 vram_offset, u32 length,
             gpu_state.last_error = mmio_read32(
                 control_base + GPGPU_REG_ERROR_STATUS);
             gpu_state.failed++;
+            rvos_iommu_drain_faults();
+            if (gpu_engine_recover(gpu) != 0)
+                gpu_dma_failstop("direct DMA fault reset acknowledgment");
+            if (rvos_iommu_unmap(mapping) != 0)
+                gpu_dma_failstop("direct DMA fault unmap");
             return -2;
         }
         if (status & GPGPU_DMA_COMPLETE) {
@@ -1450,10 +1680,16 @@ int gpu_dma_copy(GpuDevice *gpu, u64 guest_pa, u64 vram_offset, u32 length,
             mmio_write32(control_base + GPGPU_REG_IRQ_ACK,
                          GPGPU_IRQ_DMA_DONE);
             gpu_state.dma_completed++;
+            if (rvos_iommu_unmap(mapping) != 0)
+                gpu_dma_failstop("direct DMA completion unmap");
             return 0;
         }
     }
     gpu_state.failed++;
+    if (gpu_engine_recover(gpu) != 0)
+        gpu_dma_failstop("direct DMA timeout reset acknowledgment");
+    if (rvos_iommu_unmap(mapping) != 0)
+        gpu_dma_failstop("direct DMA timeout unmap");
     return -3;
 }
 
@@ -1658,3 +1894,285 @@ void gpu_shared_irq_selftest(void)
     }
     printk("GPU SHARED IRQ PASS pairs=0/4,1/5 lines=15,16 ack=all\n");
 }
+
+#if RVOS_IOMMU_FIXTURE
+#define IOMMU_FIXTURE_BYTES 32768U
+extern char kernelend[];
+static u8 iommu_fixture_vram[IOMMU_FIXTURE_BYTES];
+static GPGPUCommand iommu_fixture_ib[2] __attribute__((aligned(64)));
+
+static void iommu_fixture_idle(GpuDevice *gpu)
+{
+    reg_t flags = spin_lock_irqsave(&ring_submit_lock);
+
+    if (gpu_dma_retire(gpu, GPGPU_ENGINE_COPY,
+                       read_seqno(gpu, GPGPU_REG_COPY_COMPLETED_SEQ_LO),
+                       false) ||
+        gpu_dma_retire(gpu, GPGPU_ENGINE_COMPUTE,
+                       read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO), false))
+        panic("IOMMU fixture retirement failed");
+    for (u32 engine = 0; engine < GPGPU_ENGINE_COUNT; engine++) {
+        for (u32 slot = 0; slot < GPU_RING_ENTRIES; slot++) {
+            GpuDmaBatch *batch = &gpu_state.dma_slots[engine][slot];
+            if (batch->active || batch->count || batch->shadow.cpu_addr)
+                panic("IOMMU fixture occupied DMA slot");
+        }
+    }
+    for (u32 slot = 0; slot < GPU_RING_ENTRIES; slot++) {
+        GpuDmaBatch *batch = &gpu_state.dma_staging[slot];
+        if (batch->active || batch->count || batch->shadow.cpu_addr)
+            panic("IOMMU fixture retained staging");
+    }
+    spin_unlock_irqrestore(&ring_submit_lock, flags);
+}
+
+static void iommu_fixture_baseline(GpuDevice *gpu,
+                                   RvosIommuSnapshot baseline)
+{
+    RvosIommuSnapshot now;
+
+    iommu_fixture_idle(gpu);
+    now = rvos_iommu_snapshot(gpu_state.ordinal);
+    if (now.occupied_pages != baseline.occupied_pages ||
+        now.active_maps != baseline.active_maps)
+        panic("IOMMU fixture mapping leak");
+    if (rvos_iommu_drain_faults() != 0)
+        panic("IOMMU fixture unexpected fault");
+}
+
+static void iommu_fixture_published_maps(GpuDevice *gpu, DmaBuffer *host,
+                                         const GpuFence *fence, u32 host_pitch,
+                                         bool from_vram, bool indirect)
+{
+    u64 span = (u64)2 * host_pitch + 64U;
+    u32 pages = ((host->phys_addr & (RV_IOMMU_PAGE_SIZE - 1U)) +
+                 span + RV_IOMMU_PAGE_SIZE - 1U) / RV_IOMMU_PAGE_SIZE;
+    reg_t flags = spin_lock_irqsave(&ring_submit_lock);
+    GpuDmaBatch *batch;
+    RvosIommuMapping *host_map;
+    RvosIommuMapping *ib_map;
+
+    if (fence->engine >= GPGPU_ENGINE_COUNT)
+        panic("IOMMU fixture invalid fence engine");
+    batch = &gpu_state.dma_slots[fence->engine]
+                                [fence->seqno % GPU_RING_ENTRIES];
+    host_map = batch->maps[0];
+    ib_map = indirect ? batch->maps[1] : NULL;
+
+    /* This boot-time fixture runs before task/timer progress can reap a slot. */
+    if (fence->device != gpu || !fence->seqno ||
+        fence->engine != (indirect ? GPGPU_ENGINE_COMPUTE : GPGPU_ENGINE_COPY) ||
+        fence->generation != gpu_state.generation || !batch->active ||
+        batch->seqno != fence->seqno ||
+        batch->generation != fence->generation ||
+        batch->count != (indirect ? 2U : 1U) || !host_map ||
+        !host_map->active || host_map->domain != gpu_state.ordinal ||
+        host_map->physical != host->phys_addr || host_map->pages != pages ||
+        host_map->write != from_vram ||
+        host_map->iova < RV_IOMMU_IOVA_BASE ||
+        host_map->iova == host_map->physical ||
+        (host_map->iova & (RV_IOMMU_PAGE_SIZE - 1U)) !=
+            (host->phys_addr & (RV_IOMMU_PAGE_SIZE - 1U)) ||
+        (indirect && (!ib_map || !ib_map->active ||
+                      !batch->shadow.cpu_addr ||
+                      ib_map->domain != gpu_state.ordinal ||
+                      ib_map->physical != batch->shadow.phys_addr ||
+                      ib_map->pages != 1U || ib_map->write ||
+                      ib_map->iova < RV_IOMMU_IOVA_BASE ||
+                      ib_map->iova == ib_map->physical)))
+        panic("IOMMU fixture published map metadata mismatch");
+    spin_unlock_irqrestore(&ring_submit_lock, flags);
+}
+
+static void iommu_fixture_copy(GpuDevice *gpu, DmaBuffer *host,
+                               u64 vram, u32 host_pitch, u32 vram_pitch,
+                               bool from_vram, bool indirect,
+                               RvosIommuSnapshot baseline)
+{
+    GPGPUCommand command = {0};
+    GpuFence fence = {0};
+    u8 *host_bytes = host->cpu_addr;
+
+    memset(host_bytes, 0xa5, IOMMU_FIXTURE_BYTES);
+    memset(iommu_fixture_vram, 0x5a, IOMMU_FIXTURE_BYTES);
+    for (u32 row = 0; row < 3; row++) {
+        for (u32 byte = 0; byte < 64; byte++) {
+            u8 value = (u8)(0x30U + row * 37U + byte);
+            if (from_vram)
+                iommu_fixture_vram[row * vram_pitch + byte] = value;
+            else
+                host_bytes[row * host_pitch + byte] = value;
+        }
+    }
+    gpu_upload(gpu, vram, iommu_fixture_vram, IOMMU_FIXTURE_BYTES);
+    command.version = GPGPU_CMD_VERSION;
+    command.opcode = GPGPU_CMD_DMA_2D;
+    command.kernel_addr = host->phys_addr;
+    command.kernel_args = vram;
+    command.grid_dim[0] = 64;
+    command.grid_dim[1] = 3;
+    command.grid_dim[2] = host_pitch;
+    command.block_dim[0] = vram_pitch;
+    command.flags = GPGPU_CMD_FLAG_VM |
+                    (from_vram ? GPGPU_CMD_FLAG_DMA_FROM_VRAM : 0);
+    if (indirect) {
+        iommu_fixture_ib[0] = command;
+        if (gpu_submit_indirect(gpu, (u64)iommu_fixture_ib, 1, 0,
+                                &fence))
+            panic("IOMMU fixture IB submit failed");
+    } else if (gpu_submit_batch(gpu, &command, 1, &fence)) {
+        panic("IOMMU fixture Ring submit failed");
+    }
+    iommu_fixture_published_maps(gpu, host, &fence, host_pitch,
+                                 from_vram, indirect);
+    if (gpu_wait_fence(gpu, &fence, GPU_TIMEOUT_SPINS))
+        panic("IOMMU fixture fence failed");
+    gpu_download(gpu, iommu_fixture_vram, vram, IOMMU_FIXTURE_BYTES);
+    for (u32 byte = 0; byte < IOMMU_FIXTURE_BYTES; byte++) {
+        u32 row = byte / host_pitch;
+        bool selected = row < 3 && byte % host_pitch < 64;
+        u8 value = (u8)(0x30U + row * 37U + byte % host_pitch);
+        if (host_bytes[byte] != (from_vram && selected ? value :
+                                 (!from_vram && selected ? value : 0xa5)))
+            panic("IOMMU fixture host byte/padding mismatch");
+    }
+    for (u32 byte = 0; byte < IOMMU_FIXTURE_BYTES; byte++) {
+        u32 row = byte / vram_pitch;
+        bool selected = row < 3 && byte % vram_pitch < 64;
+        u8 value = (u8)(0x30U + row * 37U + byte % vram_pitch);
+        if (iommu_fixture_vram[byte] != (selected ? value : 0x5a))
+            panic("IOMMU fixture VRAM byte/padding mismatch");
+    }
+    iommu_fixture_baseline(gpu, baseline);
+}
+
+static void iommu_fixture_reject(GpuDevice *gpu, DmaBuffer *host,
+                                 u64 vram, bool indirect,
+                                 RvosIommuSnapshot baseline)
+{
+    GPGPUCommand commands[2] = {0};
+    GpuFence fence;
+    u8 fence_before[sizeof(fence)];
+    u32 old_tail = ring_tail;
+    u32 old_copy_tail = copy_ring_tail;
+    u32 old_hw_tail = mmio_read32(control_base + GPGPU_REG_RING_TAIL);
+    u32 old_hw_copy_tail = mmio_read32(control_base +
+                                      GPGPU_REG_COPY_RING_TAIL);
+    u64 old_next = next_seqno;
+    u64 old_copy_next = copy_next_seqno;
+    u64 old_done = read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO);
+    u64 old_copy_done = read_seqno(gpu, GPGPU_REG_COPY_COMPLETED_SEQ_LO);
+
+    memset(host->cpu_addr, 0xa5, IOMMU_FIXTURE_BYTES);
+    memset(iommu_fixture_vram, 0x5a, IOMMU_FIXTURE_BYTES);
+    gpu_upload(gpu, vram, iommu_fixture_vram, IOMMU_FIXTURE_BYTES);
+    memset(&fence, 0x5c, sizeof(fence));
+    memcpy(fence_before, &fence, sizeof(fence));
+
+    commands[0].version = GPGPU_CMD_VERSION;
+    commands[0].opcode = GPGPU_CMD_DMA_2D;
+    commands[0].kernel_addr = host->phys_addr;
+    commands[0].kernel_args = vram;
+    commands[0].grid_dim[0] = 64;
+    commands[0].grid_dim[1] = 3;
+    commands[0].grid_dim[2] = 8192;
+    commands[0].block_dim[0] = 128;
+    commands[0].flags = GPGPU_CMD_FLAG_VM;
+    commands[1] = commands[0];
+    commands[1].grid_dim[1] = 2;
+    commands[1].grid_dim[2] = 0xfffffff0U;
+    commands[1].block_dim[0] = 64;
+    if (indirect) {
+        iommu_fixture_ib[0] = commands[0];
+        iommu_fixture_ib[1] = commands[1];
+        iommu_fixture_ib[1].opcode = 0xffU;
+        if (gpu_submit_indirect(gpu, (u64)iommu_fixture_ib, 2, 0,
+                                &fence) != -1)
+            panic("IOMMU fixture malformed IB accepted");
+    } else if (gpu_submit_batch(gpu, commands, 2, &fence) != -1) {
+        panic("IOMMU fixture overflow batch accepted");
+    }
+    if (ring_tail != old_tail || copy_ring_tail != old_copy_tail ||
+        mmio_read32(control_base + GPGPU_REG_RING_TAIL) != old_hw_tail ||
+        mmio_read32(control_base + GPGPU_REG_COPY_RING_TAIL) !=
+            old_hw_copy_tail || next_seqno != old_next ||
+        copy_next_seqno != old_copy_next ||
+        read_seqno(gpu, GPGPU_REG_COMPLETED_SEQ_LO) != old_done ||
+        read_seqno(gpu, GPGPU_REG_COPY_COMPLETED_SEQ_LO) != old_copy_done)
+        panic("IOMMU fixture prepublish state changed");
+    for (u32 byte = 0; byte < sizeof(fence); byte++) {
+        if (((u8 *)&fence)[byte] != fence_before[byte])
+            panic("IOMMU fixture rejected fence changed");
+    }
+    gpu_download(gpu, iommu_fixture_vram, vram, IOMMU_FIXTURE_BYTES);
+    for (u32 byte = 0; byte < IOMMU_FIXTURE_BYTES; byte++) {
+        if (((u8 *)host->cpu_addr)[byte] != 0xa5U ||
+            iommu_fixture_vram[byte] != 0x5aU)
+            panic("IOMMU fixture reject canary changed");
+    }
+    iommu_fixture_baseline(gpu, baseline);
+}
+
+void gpu_iommu_dma_fixture(void)
+{
+    GpuDevice *gpu = gpu_device_get(0);
+    DmaBuffer host;
+    u64 vram;
+    u64 highwater = 0;
+    u32 fq_count;
+    RvosIommuSnapshot baseline, warm;
+
+    if (dma_alloc_pages(3, &host))
+        panic("IOMMU fixture 32K allocation failed");
+    vram = vram_alloc_ctrl_aligned(gpu, IOMMU_FIXTURE_BYTES, 64U);
+    if (vram == VRAM_ALLOC_FAIL)
+        panic("IOMMU fixture VRAM allocation failed");
+    iommu_fixture_idle(gpu);
+    if (rvos_iommu_drain_faults() != 0)
+        panic("IOMMU fixture preexisting fault");
+    baseline = rvos_iommu_snapshot(0);
+    for (u32 shape = 0; shape < 2; shape++) {
+        u32 host_pitch = shape ? 128 : 8192;
+        u32 vram_pitch = shape ? 8192 : 128;
+        for (u32 direction = 0; direction < 2; direction++) {
+            for (u32 path = 0; path < 2; path++)
+                iommu_fixture_copy(gpu, &host, vram, host_pitch,
+                                   vram_pitch, direction, path, baseline);
+        }
+    }
+    iommu_fixture_reject(gpu, &host, vram, false, baseline);
+    iommu_fixture_reject(gpu, &host, vram, true, baseline);
+    for (u32 cycle = 0; cycle < 32; cycle++) {
+        iommu_fixture_copy(gpu, &host, vram, 8192, 128, false,
+                           true, baseline);
+        if ((cycle & 7U) == 7U) {
+            if (gpu_engine_recover(gpu))
+                panic("IOMMU fixture reset failed");
+            iommu_fixture_baseline(gpu, baseline);
+        }
+        if (cycle == 7U) {
+            warm = rvos_iommu_snapshot(0);
+            highwater = frame_allocator_highwater();
+        } else if (cycle > 7U &&
+                   (rvos_iommu_snapshot(0).retained_leaf_pages !=
+                        warm.retained_leaf_pages ||
+                    frame_allocator_highwater() != highwater)) {
+            panic("IOMMU fixture allocation plateau changed");
+        }
+    }
+    if (vram_free_ctrl(gpu, vram, IOMMU_FIXTURE_BYTES))
+        panic("IOMMU fixture VRAM free failed");
+    dma_free_pages(&host);
+    fq_count = rvos_iommu_drain_faults();
+    if (fq_count != 0)
+        panic("IOMMU fixture unexpected fault");
+    printk("IOMMU DMA FIXTURE PASS paths=ring,ib directions=2 "
+           "shapes=5pages,1page rollback=overflow,malformed "
+           "replays=32 resets=4 fq_count=%d occupied=%d active=%d retained_l0=%d "
+           "host_kib=32 kernelend=%lx phys_limit=%lx "
+           "allocator_highwater=%lx alloc_budget_mib=8 headroom=%lx\n",
+           fq_count, baseline.occupied_pages, baseline.active_maps,
+           warm.retained_leaf_pages, (u64)kernelend, (u64)PHYSTOP,
+           highwater, (u64)PHYSTOP - highwater);
+}
+#endif

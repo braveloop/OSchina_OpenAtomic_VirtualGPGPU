@@ -1,4 +1,4 @@
-/* U34: one Warp parks on Managed LW; its peer and prior SW run once. */
+/* U22: one Warp parks on Managed LW; its peer and prior SW run once. */
     .option norvc
     .option norelax
     .section .text

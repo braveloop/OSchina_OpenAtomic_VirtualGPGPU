@@ -8,7 +8,7 @@
 #define TU_POOL_BLOCK_BYTES 65536ULL
 
 typedef struct TuPool TuPool;
-#if TU_UNIT >= 30
+#if TU_UNIT >= 18
 typedef struct TuPoolFreeToken {
     TuPool *pool;
     TuContext *context;
@@ -33,7 +33,7 @@ int tu_pool_span_check(const TuPool *pool, const TuContext *context,
 int tu_pool_scope_preflight(TuContext *context);
 int tu_pool_scope_drop(TuContext *context);
 int tu_pool_drop_owner(TuTask *owner);
-#if TU_UNIT >= 30
+#if TU_UNIT >= 18
 int tu_pool_free_async_prepare(TuTask *owner, u64 context_handle,
                                 u64 pool_handle, u64 block_handle,
                                 TuPoolFreeToken *token);

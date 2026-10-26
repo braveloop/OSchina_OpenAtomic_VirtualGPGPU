@@ -1,4 +1,4 @@
-/* U09: one output per lane using only this CTA's two shared banks. */
+/* U11: one output per lane using only this CTA's two shared banks. */
     .option norvc
     .option norelax
     .section .text

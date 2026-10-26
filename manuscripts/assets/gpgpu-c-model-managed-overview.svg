@@ -1,0 +1,259 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 2440" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">RVOS 与 QEMU GPGPU C-model：命令执行和 Managed 软件一致性</title>
+  <desc id="diagram-desc">A 层保留客体 RVOS KMD 经 BAR 提交、设备 COPY 或 RV32 SIMT 与 Host Fast 计算、正常终结和终止错误的路径。B 层从 RV32 的 M 续接展示 Managed lease 撤 CPU 映射、GPU 缺页等待、独立控制路径 DMA 迁入、GPU PTE 发布与 RESUME，以及 CPU 再访时同步 Context、按驻留状态选择只恢复映射或整块回迁。迁移或 GPU 失效故障可能进入 POISONED；该图不声称硬件缓存一致性。</desc>
+  <defs>
+    <marker id="blue-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#315d94"/></marker>
+    <marker id="teal-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#147c79"/></marker>
+    <marker id="red-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#a24a56"/></marker>
+  </defs>
+  <style>
+    text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; fill: #1d3046; }
+    .title { font-size: 26px; font-weight: 700; }
+    .band-title { font-size: 24px; font-weight: 700; }
+    .node-title { font-size: 21px; font-weight: 700; }
+    .body { font-size: 18px; }
+    .small { font-size: 16px; }
+    .edge-label { font-size: 16px; font-weight: 600; fill: #315d94; }
+    .data-label { font-size: 16px; font-weight: 600; fill: #147c79; }
+    .fault-label { font-size: 16px; font-weight: 600; fill: #a24a56; }
+    .command { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#blue-arrow); }
+    .command-join { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .data { fill: none; stroke: #147c79; stroke-width: 3; stroke-dasharray: 8 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#teal-arrow); }
+    .fault { fill: none; stroke: #a24a56; stroke-width: 3; stroke-dasharray: 7 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#red-arrow); }
+    .label-bg { fill: #fff; }
+    .b-node-title { font-size: 22px; font-weight: 700; }
+    .b-body { font-size: 19px; }
+    .b-edge { font-size: 18px; font-weight: 600; fill: #315d94; }
+    .b-data { font-size: 18px; font-weight: 600; fill: #147c79; }
+    .b-fault { font-size: 18px; font-weight: 600; fill: #a24a56; }
+    .b-command { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#blue-arrow); }
+    .b-join { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .b-fault-line { fill: none; stroke: #a24a56; stroke-width: 3; stroke-dasharray: 7 6; marker-end: url(#red-arrow); }
+  </style>
+
+  <rect width="1260" height="2440" fill="#fff"/>
+  <text class="title" x="42" y="41">A · GPGPU C-model：一次命令穿过客体与设备</text>
+  <rect x="30" y="65" width="1200" height="210" rx="18" fill="#f4f8fc" stroke="#b9cbe0" stroke-width="2"/>
+  <text class="band-title" x="55" y="104">客体：RVOS（虚拟 RV64）</text>
+  <rect x="30" y="320" width="1200" height="845" rx="18" fill="#f6f8fa" stroke="#c4cdd6" stroke-width="2"/>
+  <text class="band-title" x="55" y="360">宿主：QEMU 进程</text>
+  <rect x="350" y="380" width="565" height="735" rx="18" fill="#f0f8f7" stroke="#73a8a5" stroke-width="2"/>
+  <text class="band-title" x="375" y="414">GPGPU C-model（设备内）</text>
+
+  <!-- The three independent BAR writes meet at command fetch. -->
+  <path class="command" d="M510 230 V425"/>
+  <path class="command" d="M645 230 V425"/>
+  <path class="command" d="M780 230 V425"/>
+  <rect class="label-bg" x="437" y="278" width="146" height="25" rx="4"/><text class="edge-label" x="510" y="297" text-anchor="middle">BAR2 写命令环</text>
+  <rect class="label-bg" x="579" y="307" width="132" height="25" rx="4"/><text class="edge-label" x="645" y="326" text-anchor="middle">BAR0 发布 TAIL</text>
+  <rect class="label-bg" x="704" y="338" width="152" height="25" rx="4"/><text class="edge-label" x="780" y="357" text-anchor="middle">BAR4 doorbell</text>
+
+  <!-- Valid command branches; the two compute backends are alternatives. -->
+  <path class="command" d="M520 535 V582 H497 V635"/>
+  <path class="command" d="M742 535 V582 H762 V635"/>
+  <rect class="label-bg" x="442" y="578" width="80" height="24" rx="4"/><text class="edge-label" x="482" y="596" text-anchor="middle">COPY</text>
+  <rect class="label-bg" x="696" y="578" width="111" height="24" rx="4"/><text class="edge-label" x="751" y="596" text-anchor="middle">DISPATCH</text>
+  <path class="command-join" d="M762 745 V780 H690 M762 780 H820"/>
+  <path class="command" d="M690 780 V815"/>
+  <path class="command" d="M820 780 V815"/>
+  <rect class="label-bg" x="680" y="753" width="166" height="23" rx="4"/><text class="edge-label" x="763" y="771" text-anchor="middle">按命令选择后端</text>
+
+  <!-- Host memory DMA uses PCI/IOMMU; device memory and GPUVA are separate. -->
+  <path class="data" d="M185 230 V600"/>
+  <path class="data" d="M200 600 V230"/>
+  <rect class="label-bg" x="92" y="443" width="202" height="24" rx="4"/><text class="data-label" x="193" y="462" text-anchor="middle">主存 DMA 地址与数据</text>
+  <path class="data" d="M315 675 H385"/>
+  <path class="data" d="M385 705 H315"/>
+  <path class="data" d="M497 745 V970"/>
+  <path class="data" d="M513 970 V745"/>
+  <rect class="label-bg" x="516" y="847" width="98" height="24" rx="4"/><text class="data-label" x="565" y="866" text-anchor="middle">显存偏移</text>
+  <path class="data" d="M694 920 V970"/>
+  <path class="data" d="M820 920 V970"/>
+  <rect class="label-bg" x="729" y="935" width="111" height="23" rx="4"/><text class="data-label" x="784" y="953" text-anchor="middle">使用 GPUVA 时</text>
+  <path class="data" d="M650 1017 H610"/>
+  <path class="data" d="M610 1040 H650"/>
+
+  <!-- Completed commands join one success path; fault reporting stays separate. -->
+  <path class="command-join" d="M610 695 H625 V1090 H925 V805"/>
+  <path class="command-join" d="M690 920 V939 H925 M875 865 H925"/>
+  <path class="command" d="M925 805 H960"/>
+  <rect class="label-bg" x="886" y="777" width="81" height="25" rx="4"/><text class="edge-label" x="926" y="796" text-anchor="middle">成功</text>
+  <path class="fault" d="M410 505 H335 V1129 H1072 V1065"/>
+  <rect class="label-bg" x="425" y="1116" width="144" height="24" rx="4"/><text class="fault-label" x="497" y="1134" text-anchor="middle">校验或执行失败</text>
+
+  <!-- Return paths are status reads and conditional interrupts. -->
+  <path class="command" d="M1185 805 H1200 V174 H925"/>
+  <path class="fault" d="M1185 1010 H1215 V201 H925"/>
+  <rect class="label-bg" x="979" y="157" width="180" height="23" rx="4"/><text class="edge-label" x="1069" y="175" text-anchor="middle">回读完成状态 / 可选 IRQ</text>
+  <rect class="label-bg" x="979" y="195" width="180" height="23" rx="4"/><text class="fault-label" x="1069" y="213" text-anchor="middle">回读故障状态 / IRQ</text>
+
+  <!-- Twelve named functional nodes, with generous text padding. -->
+  <rect x="70" y="125" width="270" height="105" rx="12" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="node-title" x="205" y="163" text-anchor="middle">客体 RAM</text>
+  <text class="body" x="205" y="194" text-anchor="middle">DMA 可访问的主存缓冲区</text>
+
+  <rect x="385" y="120" width="540" height="110" rx="12" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="node-title" x="655" y="159" text-anchor="middle">RVOS KMD：对象与提交</text>
+  <text class="body" x="655" y="190" text-anchor="middle">BO / GPUVA 映射 · 所有权 · 命令</text>
+
+  <rect x="60" y="600" width="255" height="140" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="187" y="640" text-anchor="middle">PCI DMA / IOMMU</text>
+  <text class="body" x="187" y="673" text-anchor="middle">主存地址翻译</text>
+  <text class="small" x="187" y="706" text-anchor="middle">pci_dma_read / write</text>
+
+  <rect x="410" y="425" width="445" height="110" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="632" y="464" text-anchor="middle">设备取命令与校验</text>
+  <text class="body" x="632" y="495" text-anchor="middle">显存 ring → opcode / seqno / 参数</text>
+
+  <rect x="385" y="635" width="225" height="110" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="497" y="674" text-anchor="middle">COPY：主存 DMA</text>
+  <text class="body" x="497" y="705" text-anchor="middle">按方向搬运数据</text>
+
+  <rect x="650" y="635" width="225" height="110" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="762" y="674" text-anchor="middle">COMPUTE</text>
+  <text class="body" x="762" y="705" text-anchor="middle">DISPATCH 计算</text>
+
+  <rect x="635" y="815" width="110" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="690" y="854" text-anchor="middle">RV32</text>
+  <text class="small" x="690" y="886" text-anchor="middle">软件 SIMT</text>
+  <path class="command-join" d="M651 920 V929"/>
+  <circle cx="651" cy="943" r="15" fill="#315d94"/>
+  <text x="651" y="949" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">M</text>
+
+  <rect x="765" y="815" width="110" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="820" y="854" text-anchor="middle">Host Fast</text>
+  <text class="small" x="820" y="886" text-anchor="middle">宿主 C 算子</text>
+
+  <rect x="385" y="970" width="225" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="497" y="1009" text-anchor="middle">本卡 VRAM</text>
+  <text class="body" x="497" y="1040" text-anchor="middle">QEMU 管理的显存</text>
+
+  <rect x="650" y="970" width="225" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="762" y="1009" text-anchor="middle">GPUVM</text>
+  <text class="body" x="762" y="1040" text-anchor="middle">GPUVA 翻译与权限</text>
+
+  <rect x="960" y="750" width="225" height="110" rx="12" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="node-title" x="1072" y="790" text-anchor="middle">正常终结</text>
+  <text class="body" x="1072" y="821" text-anchor="middle">completed_seq / fence</text>
+  <text class="small" x="1072" y="845" text-anchor="middle">按配置触发 IRQ</text>
+
+  <rect x="960" y="955" width="225" height="110" rx="12" fill="#fff" stroke="#c68c95" stroke-width="2"/>
+  <text class="node-title" x="1072" y="995" text-anchor="middle">终止错误上报</text>
+  <text class="body" x="1072" y="1026" text-anchor="middle">fault / 错误状态</text>
+  <text class="small" x="1072" y="1050" text-anchor="middle">不发布成功完成</text>
+
+  <!-- Managed is a cross-layer protocol callout, not another device datapath. -->
+  <rect x="60" y="805" width="255" height="285" rx="12" fill="#fff" stroke="#9aafc5" stroke-width="2"/>
+  <text class="node-title" x="187" y="843" text-anchor="middle">Managed 软件一致性</text>
+  <text class="small" x="187" y="871" text-anchor="middle">客体 KMD ↔ 设备</text>
+  <path d="M83 884 H292" fill="none" stroke="#c4cdd6" stroke-width="1.5"/>
+  <text class="body" x="187" y="906" text-anchor="middle">撤映射 / 失效</text>
+  <text class="body" x="187" y="929" text-anchor="middle" style="fill:#315d94">↓</text>
+  <text class="body" x="187" y="951" text-anchor="middle">缺页迁移 H2D / D2H</text>
+  <text class="body" x="187" y="974" text-anchor="middle" style="fill:#315d94">↓</text>
+  <text class="body" x="187" y="996" text-anchor="middle">发布映射 / 失效</text>
+  <text class="body" x="187" y="1019" text-anchor="middle" style="fill:#315d94">↓</text>
+  <text class="body" x="187" y="1041" text-anchor="middle">原访问重试</text>
+  <text class="small" x="187" y="1071" text-anchor="middle">RV32 · M 路径，详见 B</text>
+
+  <text class="body" x="630" y="1203" text-anchor="middle">M：相关 Warp 等待缺页恢复，不推进该命令的成功 Fence。</text>
+
+  <rect x="30" y="1240" width="1200" height="1085" rx="18" fill="#f6f8fa" stroke="#c4cdd6" stroke-width="2"/>
+  <text class="band-title" x="55" y="1282">B · M：Managed 通过撤映射、缺页迁移和重试交接访问权</text>
+  <text class="b-body" x="630" y="1323" text-anchor="middle">CPU VA 与 GPUVA 数值相同；CPU/GPU 页表和 guest RAM/本卡 VRAM backing 独立。</text>
+  <text class="b-body" x="630" y="1356" text-anchor="middle">CPU：16 × 4 KiB PTE → guest RAM　｜　GPU：1 × 64 KiB PTE → 本卡 VRAM</text>
+  <text class="b-body" x="630" y="1395" text-anchor="middle">初始 CPU_RESIDENT：CPU 映射有效，GPU 叶子为 managed marker。</text>
+
+  <!-- Top row: a GPU lease revokes CPU access before any per-block copy. -->
+  <path class="b-command" d="M305 1530 H350"/>
+  <path class="b-command" d="M610 1530 H655"/>
+  <path class="b-command" d="M915 1530 H960"/>
+  <text class="b-edge" x="327" y="1435" text-anchor="middle">GPU 首次访问该块</text>
+  <text class="b-edge" x="632" y="1435" text-anchor="middle">KMD 服务</text>
+  <text class="b-edge" x="937" y="1435" text-anchor="middle">搬运成功后</text>
+  <path class="b-fault-line" d="M825 1615 V1655"/>
+  <path class="b-fault-line" d="M1135 1615 V1655"/>
+  <text class="b-fault" x="825" y="1683" text-anchor="middle">F</text>
+  <text class="b-fault" x="1135" y="1683" text-anchor="middle">F</text>
+
+  <!-- Both an untouched CPU-resident block and a returned GPU block enter CPU fault service. -->
+  <path class="b-join" d="M175 1615 V1800"/>
+  <path class="b-command" d="M1090 1615 V1800 H175 V1845"/>
+  <rect x="62" y="1662" width="236" height="29" rx="4" fill="#f6f8fa"/>
+  <text class="b-edge" x="180" y="1685" text-anchor="middle">该块未被 GPU 触及</text>
+  <text class="b-edge" x="1027" y="1788" text-anchor="middle">CPU 再次访问</text>
+  <text class="b-data" x="780" y="1718" text-anchor="middle">H2D 数据：guest RAM → PCI/IOMMU → 本卡 VRAM</text>
+  <text class="b-body" x="630" y="1751" text-anchor="middle">迁移由独立 DMA 控制寄存器完成，不能排在被缺页阻塞的同一 Ring 后。</text>
+  <text class="b-body" x="630" y="1779" text-anchor="middle">“独立”指控制路径，不额外声称物理 DMA 引擎。</text>
+
+  <!-- Lower row: synchronize the context before checking residence. -->
+  <path class="b-command" d="M305 1925 H350"/>
+  <path class="b-command" d="M610 1925 H655"/>
+  <path class="b-command" d="M915 1925 H960"/>
+  <text class="b-edge" x="327" y="1833" text-anchor="middle">若在 GPU</text>
+  <text class="b-edge" x="632" y="1833" text-anchor="middle">失效成功</text>
+  <text class="b-edge" x="937" y="1833" text-anchor="middle">搬运成功</text>
+  <path class="b-fault-line" d="M565 2010 V2042"/>
+  <path class="b-fault-line" d="M870 2010 V2042"/>
+  <text class="b-fault" x="565" y="2071" text-anchor="middle">F</text>
+  <text class="b-fault" x="870" y="2071" text-anchor="middle">F</text>
+  <path class="b-command" d="M175 2010 V2120 H1090 V2010"/>
+  <rect x="414" y="2084" width="430" height="28" rx="4" fill="#fff"/>
+  <text class="b-edge" x="629" y="2105" text-anchor="middle">仍 CPU_RESIDENT：只恢复映射，无 D2H</text>
+
+  <!-- Eight state/owner nodes; arrows are behind them. -->
+  <rect x="45" y="1450" width="260" height="165" rx="13" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="b-node-title" x="175" y="1485" text-anchor="middle">GPU lease</text>
+  <text class="b-body" x="175" y="1518" text-anchor="middle">先撤该 Context 全部</text>
+  <text class="b-body" x="175" y="1548" text-anchor="middle">managed CPU 映射</text>
+  <text class="b-body" x="175" y="1578" text-anchor="middle">sfence；块仍在 RAM</text>
+
+  <rect x="350" y="1450" width="260" height="165" rx="13" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="b-node-title" x="480" y="1485" text-anchor="middle">RV32 缺页 → WAITING</text>
+  <text class="b-body" x="480" y="1518" text-anchor="middle">相关 Warp 保留 PC / mask</text>
+  <text class="b-body" x="480" y="1548" text-anchor="middle">KMD 校验身份、地址</text>
+  <text class="b-body" x="480" y="1578" text-anchor="middle">权限与代次</text>
+
+  <rect x="655" y="1450" width="260" height="165" rx="13" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="b-node-title" x="785" y="1485" text-anchor="middle">迁入 GPU</text>
+  <text class="b-body" x="785" y="1518" text-anchor="middle">MIGRATING_TO_GPU</text>
+  <text class="b-body" x="785" y="1548" text-anchor="middle">独立寄存器 DMA</text>
+  <text class="b-body" x="785" y="1578" text-anchor="middle">H2D 整块 64 KiB</text>
+
+  <rect x="960" y="1450" width="260" height="165" rx="13" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="b-node-title" x="1090" y="1485" text-anchor="middle">发布 GPU 访问权</text>
+  <text class="b-body" x="1090" y="1518" text-anchor="middle">GPU PTE → invalidate</text>
+  <text class="b-body" x="1090" y="1548" text-anchor="middle">GPU_RESIDENT</text>
+  <text class="b-body" x="1090" y="1578" text-anchor="middle">RESUME 原访问重试</text>
+
+  <rect x="45" y="1845" width="260" height="165" rx="13" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="b-node-title" x="175" y="1882" text-anchor="middle">CPU 缺页</text>
+  <text class="b-body" x="175" y="1915" text-anchor="middle">先同步 Context</text>
+  <text class="b-body" x="175" y="1945" text-anchor="middle">再判该块驻留</text>
+
+  <rect x="350" y="1845" width="260" height="165" rx="13" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="b-node-title" x="480" y="1882" text-anchor="middle">若在 GPU：先撤映射</text>
+  <text class="b-body" x="480" y="1915" text-anchor="middle">GPU PTE → marker</text>
+  <text class="b-body" x="480" y="1945" text-anchor="middle">GPU invalidate</text>
+  <text class="b-body" x="480" y="1975" text-anchor="middle">MIGRATING_TO_CPU</text>
+
+  <rect x="655" y="1845" width="260" height="165" rx="13" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="b-node-title" x="785" y="1882" text-anchor="middle">迁回 RAM</text>
+  <text class="b-body" x="785" y="1915" text-anchor="middle">独立寄存器 DMA</text>
+  <text class="b-body" x="785" y="1945" text-anchor="middle">整块 D2H 64 KiB</text>
+
+  <rect x="960" y="1845" width="260" height="165" rx="13" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="b-node-title" x="1090" y="1882" text-anchor="middle">恢复 CPU 访问权</text>
+  <text class="b-body" x="1090" y="1915" text-anchor="middle">CPU_RESIDENT</text>
+  <text class="b-body" x="1090" y="1945" text-anchor="middle">恢复 16 CPU PTE</text>
+  <text class="b-body" x="1090" y="1975" text-anchor="middle">sfence → 原访问重试</text>
+
+  <rect x="165" y="2170" width="930" height="100" rx="13" fill="#fff6f6" stroke="#c68c95" stroke-width="2"/>
+  <text class="b-node-title" x="630" y="2207" text-anchor="middle" style="fill:#a24a56">F · 迁移 / GPU 失效失败可进入 POISONED</text>
+  <text class="b-body" x="630" y="2242" text-anchor="middle">停止发布目标侧可访问映射；不代表 DMA 已停或 backing 可立即回收。</text>
+  <text class="b-body" x="630" y="2304" text-anchor="middle">范围：受控单 active hart / RV32 SIMT 软件协议；非硬件 cache coherence 或完整 SMP。</text>
+
+  <path d="M60 2380 H99" class="command"/><text class="b-body" x="112" y="2386">蓝实线：控制、状态及 M 续接</text>
+  <path d="M447 2380 H486" class="data"/><text class="b-body" x="499" y="2386">青虚线：数据访问</text>
+  <path d="M747 2380 H786" class="fault"/><text class="b-body" x="799" y="2386">红虚线：终止故障或 F 续接</text>
+</svg>

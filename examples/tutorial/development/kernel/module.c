@@ -60,7 +60,7 @@ bool tu_module_upload_authorized(TuTask *owner, u64 context_handle,
     return false;
 }
 
-#if TU_UNIT >= 54
+#if TU_UNIT >= 56
 int tu_module_job_prepare(TuTask *owner, u64 context_handle,
                           u64 function_handle, const void *params,
                           u32 param_bytes, u32 grid, u32 block,

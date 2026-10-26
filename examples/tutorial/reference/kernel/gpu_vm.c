@@ -1,13 +1,16 @@
 #include "gpu_vm.h"
 #include <rvos/mmio.h>
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 #include "fence.h"
 #endif
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
 #include "stream.h"
 #endif
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
 #include "managed.h"
+#endif
+#if TU_IOMMU
+#include "iommu.h"
 #endif
 
 #define TU_VM_PT_BYTES (17ULL * 65536ULL)
@@ -19,7 +22,7 @@ typedef struct TuVmSpace {
     u64 root;
     u32 device;
     u32 generation;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     u32 device_generation; /* Ring epoch, distinct from VM PTE generation. */
 #endif
     bool allocated;
@@ -27,7 +30,7 @@ typedef struct TuVmSpace {
     bool configured;
     bool poisoned;
     bool unsafe;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     bool pool_touched; /* No generic Reset recovery for this Context. */
 #endif
 } TuVmSpace;
@@ -43,16 +46,16 @@ typedef struct TuVmMapping {
     u32 owner_slot;
     u32 owner_generation;
     bool active;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     u32 copy_refs;
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     u32 graph_refs;
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     bool module_private;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     TuPool *pool;
 #endif
 } TuVmMapping;
@@ -60,10 +63,10 @@ typedef struct TuVmMapping {
 static TuVmSpace tu_vm_spaces[TU_VM_MAX_CONTEXTS];
 static TuVmMapping tu_vm_mappings[TU_GPUVA_CAPACITY];
 static u32 tu_vm_last_generation[TU_CARD_COUNT];
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 static u32 tu_vm_execution_holds[TU_VM_MAX_CONTEXTS];
 #endif
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_25
 /* One hart enters the private UAPI at a time; never put 64 records on its stack. */
 static TuVmMapping tu_vm_bind_result[TU_GPUVA_CAPACITY];
 static bool tu_vm_bind_new[TU_GPUVA_CAPACITY];
@@ -77,7 +80,7 @@ typedef struct TuVmBindPending {
     bool active;
 } TuVmBindPending;
 static TuVmBindPending tu_vm_bind_pending[TU_VM_BIND_MAX_OPS];
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 typedef enum TuAsyncState {
     TU_ASYNC_NONE,
     TU_ASYNC_PREPARED,
@@ -98,12 +101,23 @@ static TuAsyncBind tu_vm_async;
 #endif
 #endif
 
+#if TU_HAS_UNIT_26
+bool tu_gpu_vm_bind_pending_for(TuTask *owner, u64 context_handle)
+{
+    return owner && tu_vm_async.state != TU_ASYNC_NONE &&
+           tu_vm_async.owner == owner &&
+           tu_vm_async.owner_slot == owner->slot &&
+           tu_vm_async.owner_generation == owner->generation &&
+           tu_vm_async.context_handle == context_handle;
+}
+#endif
+
 static volatile u32 *tu_vm_regs(u32 device)
 {
     return (volatile u32 *)tu_devices[device].bar[0].addr;
 }
 
-#if TU_UNIT >= 33
+#if TU_HAS_UNIT_21
 static u64 tu_vm_reg64(volatile u32 *regs, u32 low, u32 high)
 {
     u32 first;
@@ -165,7 +179,7 @@ int tu_gpu_vm_fault_query(TuTask *owner, u64 context_handle,
 }
 #endif
 
-#if TU_UNIT >= 34
+#if TU_HAS_UNIT_22
 int tu_gpu_vm_wait_query(TuTask *owner, u64 context_handle,
                          TuGpuWaitInfo *info)
 {
@@ -411,7 +425,7 @@ static int tu_vm_dma_page(TuVmSpace *space, u64 offset, bool from_vram,
         return TU_UAPI_OK;
     /* A failed Fence cannot authorize freeing the bounce or PT extent. */
     if (!recover ||
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
         tu_ring_recover(ring) != 0)
 #else
         tu_ring_init(ring, &tu_devices[space->device],
@@ -446,7 +460,7 @@ static int tu_vm_reserve(TuVmSpace *space, TuContext *context)
     space->allocated = true;
     generation = ++tu_vm_last_generation[device];
     space->generation = generation;
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     space->device_generation = ring->generation;
 #endif
     return TU_UAPI_OK;
@@ -568,11 +582,11 @@ static int tu_vm_write_tables(TuVmSpace *space, u64 address, u64 bytes,
 
 static void tu_vm_release_mapping(TuVmMapping *mapping)
 {
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (mapping->copy_refs)
         panic("tutorial VM mapping Copy reference still live");
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
     if (mapping->graph_refs)
         panic("tutorial VM mapping Graph reference still live");
 #endif
@@ -581,7 +595,7 @@ static void tu_vm_release_mapping(TuVmMapping *mapping)
     *mapping = (TuVmMapping){0};
 }
 
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 int tu_gpu_vm_copy_endpoint_acquire(TuTask *owner, TuContext *context,
                                      u64 address, u64 bytes, u32 access,
                                      TuVmCopyEndpoint *endpoint)
@@ -616,7 +630,7 @@ int tu_gpu_vm_copy_endpoint_acquire(TuTask *owner, TuContext *context,
             return TU_UAPI_INVALID;
         if (mapping->module_private)
             return TU_UAPI_BUSY;
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (mapping->pool) {
             status = tu_pool_span_check(mapping->pool, context,
                                           address - mapping->address,
@@ -663,7 +677,7 @@ void tu_gpu_vm_copy_poison(TuContext *context)
 }
 #endif
 
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
 int tu_gpu_vm_graph_acquire(TuTask *owner, TuContext *context,
                             u64 address, TuVmMapping **token)
 {
@@ -699,15 +713,23 @@ void tu_gpu_vm_graph_release(TuVmMapping *mapping)
 }
 #endif
 
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_17
 bool tu_gpu_vm_external_busy(TuContext *context)
 {
     u32 slot = tu_context_slot(context);
 
-    return slot >= TU_VM_MAX_CONTEXTS ||
-           tu_vm_execution_holds[slot] != 0;
+    if (slot >= TU_VM_MAX_CONTEXTS)
+        return true;
+#if TU_HAS_UNIT_26
+    return tu_vm_execution_holds[slot] != 0;
+#else
+    /* Before Async VM_BIND there is no external VM-hold producer. */
+    return false;
+#endif
 }
+#endif
 
+#if TU_HAS_UNIT_26
 static int tu_gpu_vm_hold_begin_inner(TuContext *context,
                                       bool allow_unmapped_copy)
 {
@@ -735,7 +757,7 @@ int tu_gpu_vm_hold_begin(TuContext *context)
     return tu_gpu_vm_hold_begin_inner(context, false);
 }
 
-#if TU_UNIT >= 24
+#if TU_HAS_UNIT_33
 int tu_gpu_vm_copy_hold_begin(TuContext *context)
 {
     return tu_gpu_vm_hold_begin_inner(context, true);
@@ -752,7 +774,7 @@ void tu_gpu_vm_hold_end(TuContext *context)
 }
 #endif
 
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_25
 static int tu_vm_bind_publish(TuVmSpace *space)
 {
     volatile u32 *regs = tu_vm_regs(space->device);
@@ -851,6 +873,8 @@ static int tu_vm_bind_prepare(TuTask *owner, u64 handle,
         if (op->operation == TU_VM_BIND_MAP) {
             TuVmBindPending *pending = &tu_vm_bind_pending[opno];
 
+            if (tu_managed_owns_bo(owner, handle, op->bo_handle))
+                return TU_UAPI_BUSY;
             status = tu_bo_map_acquire(owner, handle, op->bo_handle,
                                        op->bo_offset, op->bytes,
                                        &pending->bo, &pending->physical);
@@ -866,6 +890,8 @@ static int tu_vm_bind_prepare(TuTask *owner, u64 handle,
             pending->active = true;
             continue;
         }
+        if (tu_managed_owns_va(owner, handle, op->address, op->bytes))
+            return TU_UAPI_BUSY;
         for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
             TuVmMapping *entry = &tu_vm_mappings[i];
 
@@ -876,15 +902,15 @@ static int tu_vm_bind_prepare(TuTask *owner, u64 handle,
         }
         if (!match)
             return TU_UAPI_INVALID;
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
         if (match->module_private)
             return TU_UAPI_BUSY;
 #endif
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_38
         if (match->graph_refs)
             return TU_UAPI_BUSY;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         if (match->pool)
             return TU_UAPI_BUSY;
 #endif
@@ -935,22 +961,104 @@ static int tu_vm_bind_prepare(TuTask *owner, u64 handle,
     return TU_UAPI_OK;
 }
 
+/* Read the live root at commit time: a WAIT fault may have changed a Managed
+ * leaf after async prepare.  Only canonical leaves may enter the shadow. */
+static u64 tu_vm_managed_leaf(u64 physical);
+
+static int tu_vm_bind_copy_existing(TuVmSpace *old, TuVmSpace *shadow,
+                                     const TuVmMapping *prior,
+                                     const TuVmMapping *result, bool recover)
+{
+    u64 end = result->address + result->bytes;
+
+    if (!prior->active || prior->context != result->context ||
+        prior->bo != result->bo || prior->range != result->range ||
+        prior->address != result->address || prior->bytes != result->bytes ||
+        prior->physical != result->physical ||
+        prior->owner_slot != result->owner_slot ||
+        prior->owner_generation != result->owner_generation)
+        return TU_UAPI_EXECUTION;
+    for (u64 va = result->address; va < end;) {
+        u32 l1 = (u32)(va >> 24);
+        u64 old_table = old->root + TU_VM_TABLE_ALIGN * (1U + l1);
+        u64 new_table = shadow->root + TU_VM_TABLE_ALIGN * (1U + l1);
+        u64 next = ((va >> 24) + 1U) << 24;
+        u8 *at;
+        int status = tu_vm_dma_page(old, old->root, true, recover);
+
+        if (status != TU_UAPI_OK)
+            return status;
+        at = (u8 *)old->bounce.cpu_addr + l1 * sizeof(u64);
+        if (tu_vm_load_le64(at) != (old_table | TU_VM_PTE_VALID))
+            return TU_UAPI_EXECUTION;
+        status = tu_vm_dma_page(old, old_table, true, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+        status = tu_vm_dma_page(shadow, new_table, true, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+        if (next > end)
+            next = end;
+        for (u64 page = va; page < next; page += TU_VM_PAGE_BYTES) {
+            u32 l2 = ((u32)page >> TU_VM_PAGE_SHIFT) & 0xffU;
+            u64 physical = prior->physical + page - prior->address;
+            u64 previous = tu_vm_load_le64((u8 *)old->bounce.cpu_addr +
+                                           l2 * sizeof(u64));
+            u64 wanted;
+
+            at = (u8 *)shadow->bounce.cpu_addr + l2 * sizeof(u64);
+            if (tu_vm_load_le64(at) != 0)
+                return TU_UAPI_EXECUTION;
+            if (previous == tu_vm_leaf(physical, prior->permissions))
+                wanted = tu_vm_leaf(physical, result->permissions);
+            else if (previous == tu_vm_managed_leaf(physical))
+                wanted = tu_vm_managed_leaf(physical);
+            else
+                return TU_UAPI_EXECUTION;
+            tu_vm_store_le64(at, wanted);
+        }
+        status = tu_vm_dma_page(shadow, new_table, false, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+        status = tu_vm_dma_page(shadow, shadow->root, true, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+        at = (u8 *)shadow->bounce.cpu_addr + l1 * sizeof(u64);
+        if (tu_vm_load_le64(at) != 0 &&
+            tu_vm_load_le64(at) != (new_table | TU_VM_PTE_VALID))
+            return TU_UAPI_EXECUTION;
+        tu_vm_store_le64(at, new_table | TU_VM_PTE_VALID);
+        status = tu_vm_dma_page(shadow, shadow->root, false, recover);
+        if (status != TU_UAPI_OK)
+            return status;
+        va = next;
+    }
+    return TU_UAPI_OK;
+}
+
 static int tu_vm_bind_execute(TuTask *owner, u64 context_handle,
                               TuContext *context, bool reserved)
 {
     TuVmSpace *old = &tu_vm_spaces[tu_context_slot(context)];
     TuVmSpace *shadow = &tu_vm_bind_shadow;
     bool updating = false;
-#if TU_UNIT >= 29
+    bool existing = false;
+#if TU_HAS_UNIT_17
     bool recover = !shadow->pool_touched;
 #else
     bool recover = true;
 #endif
     int status;
 
+    for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i)
+        if (tu_vm_bind_result[i].active &&
+            tu_vm_bind_result[i].context == context && !tu_vm_bind_new[i])
+            existing = true;
     status = tu_vm_quiet(shadow);
+    if (status == TU_UAPI_OK && existing && old->allocated)
+        status = tu_vm_quiet(old);
     if (status != TU_UAPI_OK) {
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
         if (reserved && shadow->allocated) {
             if (tu_bo_backing_free(shadow->device, shadow->root,
                                     TU_VM_PT_BYTES) != TU_UAPI_OK)
@@ -972,14 +1080,23 @@ static int tu_vm_bind_execute(TuTask *owner, u64 context_handle,
     status = tu_vm_initialize(shadow, recover);
     if (status != TU_UAPI_OK)
         goto failed_update;
+    if (existing && (!old->allocated || !old->enabled ||
+                     !old->configured || old->context != context ||
+                     old->unsafe || old->poisoned)) {
+        status = TU_UAPI_EXECUTION;
+        goto failed_update;
+    }
     for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
         TuVmMapping *mapping = &tu_vm_bind_result[i];
 
         if (!mapping->active || mapping->context != context)
             continue;
-        status = tu_vm_write_tables(shadow, mapping->address,
-                                     mapping->bytes, mapping->physical,
-                                     mapping->permissions, true, recover);
+        status = tu_vm_bind_new[i] ?
+            tu_vm_write_tables(shadow, mapping->address,
+                                mapping->bytes, mapping->physical,
+                                mapping->permissions, true, recover) :
+            tu_vm_bind_copy_existing(old, shadow, &tu_vm_mappings[i],
+                                      mapping, recover);
         if (status != TU_UAPI_OK)
             goto failed_update;
     }
@@ -1000,7 +1117,7 @@ static int tu_vm_bind_execute(TuTask *owner, u64 context_handle,
     if (status != TU_UAPI_OK)
         goto failed_update;
     for (u32 i = 0; i < TU_GPUVA_CAPACITY; ++i) {
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
         if (!tu_vm_bind_new[i] &&
             (!tu_vm_mappings[i].active ||
              tu_vm_mappings[i].context != context))
@@ -1084,7 +1201,7 @@ int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
     status = tu_context_acquire(owner, context_handle, &context);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_external_busy(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -1096,7 +1213,7 @@ int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (tu_stream_device_busy(tu_context_device(context))) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -1117,7 +1234,7 @@ int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
     }
     tu_vm_bind_shadow = (TuVmSpace){.context = context,
                                    .device = tu_context_device(context)};
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     tu_vm_bind_shadow.pool_touched = old->pool_touched;
 #endif
     status = tu_vm_bind_execute(owner, context_handle, context, false);
@@ -1125,7 +1242,7 @@ int tu_gpu_vm_bind(TuTask *owner, u64 context_handle,
     return status;
 }
 
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 static void tu_vm_async_discard(int result, bool armed)
 {
     TuAsyncBind pending = tu_vm_async;
@@ -1187,7 +1304,7 @@ int tu_gpu_vm_async_prepare(TuTask *owner, u64 context_handle,
         if (status != TU_UAPI_OK)
             goto put_context;
     }
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (tu_stream_device_busy(tu_context_device(context))) {
         if (input)
             tu_fence_input_put(input);
@@ -1203,7 +1320,7 @@ int tu_gpu_vm_async_prepare(TuTask *owner, u64 context_handle,
         goto release_prepared;
     tu_vm_bind_shadow = (TuVmSpace){.context = context,
                                    .device = tu_context_device(context)};
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     tu_vm_bind_shadow.pool_touched = old->pool_touched;
 #endif
     status = tu_vm_reserve(&tu_vm_bind_shadow, context);
@@ -1277,7 +1394,7 @@ int tu_gpu_vm_async_progress(void)
     }
     if (tu_gpu_vm_external_busy(pending->context))
         return TU_UAPI_OK;
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (tu_stream_device_busy(tu_context_device(pending->context)))
         return TU_UAPI_OK;
 #endif
@@ -1338,14 +1455,18 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
         (permissions & ~(TU_VM_ACCESS_R | TU_VM_ACCESS_W |
                          TU_VM_ACCESS_X)))
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_25
+    if (tu_managed_owns_bo(owner, context_handle, bo_handle))
+        return TU_UAPI_BUSY;
+#endif
+#if TU_HAS_UNIT_26
     if (tu_vm_bind_busy)
         return TU_UAPI_BUSY;
 #endif
     status = tu_context_acquire(owner, context_handle, &context);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_external_busy(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -1357,7 +1478,7 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
         return TU_UAPI_EXECUTION;
     }
     space = &tu_vm_spaces[slot];
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     recover = recover && !space->pool_touched;
 #endif
     if (space->unsafe || space->poisoned ||
@@ -1365,7 +1486,7 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (!module_private &&
         tu_stream_device_busy(tu_context_device(context))) {
         tu_context_put(context);
@@ -1382,7 +1503,7 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_NO_MEMORY;
     }
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     status = pool_token ?
         tu_bo_pool_map_acquire(owner, context_handle, bo_handle,
                                bo_offset, bytes, pool_token, &bo, &physical) :
@@ -1396,7 +1517,7 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return status;
     }
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     status = pool_token ?
         tu_gpuva_pool_map_acquire(owner, context_handle, address,
                                   bytes, pool_token, &range) :
@@ -1411,7 +1532,7 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return status;
     }
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (pool_token)
         space->pool_touched = true;
 #endif
@@ -1456,12 +1577,12 @@ static int tu_gpu_vm_map_inner(TuTask *owner, u64 context_handle,
     *mapping = (TuVmMapping){context, bo, range, address, bytes,
                              physical, permissions, owner->slot,
                              owner->generation, true};
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     mapping->module_private = module_private;
 #else
     (void)module_private;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     mapping->pool = pool_token;
 #endif
     tu_context_put(context);
@@ -1479,10 +1600,10 @@ release_new:
         *mapping = (TuVmMapping){context, bo, range, address, bytes,
                                  physical, permissions, owner->slot,
                                  owner->generation, true};
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
         mapping->module_private = module_private;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
         mapping->pool = pool_token;
 #endif
     } else {
@@ -1500,7 +1621,7 @@ int tu_gpu_vm_map(TuTask *owner, u64 context_handle, u64 address,
                                 bo_offset, bytes, permissions, false, NULL);
 }
 
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 int tu_gpu_vm_module_map(TuTask *owner, u64 context_handle,
                          u64 address, u64 bo_handle, u64 bytes,
                          u32 permissions)
@@ -1510,7 +1631,7 @@ int tu_gpu_vm_module_map(TuTask *owner, u64 context_handle,
 }
 #endif
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_gpu_vm_pool_map(TuTask *owner, u64 context_handle, u64 address,
                        u64 bo_handle, u64 bytes, TuPool *pool)
 {
@@ -1527,13 +1648,13 @@ static int tu_vm_quiet_or_recover(TuVmSpace *space)
     TuRing *ring = tu_bo_device_ring(space->device);
     int status = tu_vm_quiet(space);
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (space->pool_touched)
         return status;
 #endif
 
     if ((status == TU_UAPI_STALE || status == TU_UAPI_EXECUTION) && ring &&
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
         tu_ring_recover(ring) == 0)
 #else
         tu_ring_init(ring, &tu_devices[space->device],
@@ -1543,7 +1664,7 @@ static int tu_vm_quiet_or_recover(TuVmSpace *space)
     return status;
 }
 
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
 /* An explicit Reset joined the old worker; its PTEs are no longer installed. */
 static bool tu_vm_retired_generation_quiet(TuVmSpace *space)
 {
@@ -1574,14 +1695,14 @@ static int tu_gpu_vm_unmap_inner(TuTask *owner, u64 context_handle,
 
     if (!tu_vm_valid_range(address, bytes))
         return TU_UAPI_INVALID;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_vm_bind_busy)
         return TU_UAPI_BUSY;
 #endif
     status = tu_context_resolve(owner, context_handle, &context);
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_external_busy(context)) {
         return TU_UAPI_BUSY;
     }
@@ -1598,18 +1719,22 @@ static int tu_gpu_vm_unmap_inner(TuTask *owner, u64 context_handle,
     if (!mapping) {
         return TU_UAPI_INVALID;
     }
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_25
+    if (tu_managed_owns_va(owner, context_handle, address, bytes))
+        return TU_UAPI_BUSY;
+#endif
+#if TU_HAS_UNIT_38
     if (mapping->graph_refs)
         return TU_UAPI_BUSY;
 #endif
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
     if (mapping->module_private != module_private) {
         return TU_UAPI_BUSY;
     }
 #else
     (void)module_private;
 #endif
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     if (mapping->pool != pool_token) {
         return TU_UAPI_BUSY;
     }
@@ -1617,19 +1742,19 @@ static int tu_gpu_vm_unmap_inner(TuTask *owner, u64 context_handle,
     (void)pool_token;
 #endif
     space = &tu_vm_spaces[tu_context_slot(context)];
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
     recover = recover && !space->pool_touched;
 #endif
     if (!space->allocated || space->unsafe) {
         return TU_UAPI_EXECUTION;
     }
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (!module_private &&
         tu_stream_device_busy(tu_context_device(context))) {
         return TU_UAPI_BUSY;
     }
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (space->device_generation !=
         tu_bo_device_ring(space->device)->generation) {
         if (!tu_vm_retired_generation_quiet(space)) {
@@ -1714,7 +1839,7 @@ int tu_gpu_vm_unmap(TuTask *owner, u64 context_handle,
                                   false, NULL);
 }
 
-#if TU_UNIT >= 20
+#if TU_HAS_UNIT_29
 int tu_gpu_vm_module_unmap(TuTask *owner, u64 context_handle,
                            u64 address, u64 bytes)
 {
@@ -1723,7 +1848,7 @@ int tu_gpu_vm_module_unmap(TuTask *owner, u64 context_handle,
 }
 #endif
 
-#if TU_UNIT >= 29
+#if TU_HAS_UNIT_17
 int tu_gpu_vm_pool_unmap(TuTask *owner, u64 context_handle, u64 address,
                          u64 bytes, TuPool *pool)
 {
@@ -1742,7 +1867,7 @@ bool tu_gpu_vm_pool_retained(const TuPool *pool)
 }
 #endif
 
-#if TU_UNIT >= 31
+#if TU_HAS_UNIT_19
 static int tu_vm_managed_mapping(TuTask *owner, u64 context_handle,
                                  u64 address, u64 bytes,
                                  TuContext **out_context,
@@ -1762,7 +1887,7 @@ static int tu_vm_managed_mapping(TuTask *owner, u64 context_handle,
 
         if (!mapping->active || mapping->context != context ||
             !((mapping->address == address && mapping->bytes == bytes)
-#if TU_UNIT >= 34
+#if TU_HAS_UNIT_22
               || (bytes == TU_VM_PAGE_BYTES &&
                   !(address & (TU_VM_PAGE_BYTES - 1U)) &&
                   mapping->bytes >= TU_VM_PAGE_BYTES &&
@@ -1774,7 +1899,10 @@ static int tu_vm_managed_mapping(TuTask *owner, u64 context_handle,
             continue;
         if (mapping->owner_slot != owner->slot ||
             mapping->owner_generation != owner->generation ||
-            mapping->module_private || mapping->pool) {
+#if TU_HAS_UNIT_29
+            mapping->module_private ||
+#endif
+            mapping->pool) {
             tu_context_put(context);
             return TU_UAPI_STALE;
         }
@@ -1828,7 +1956,7 @@ static int tu_vm_managed_rewrite(TuVmSpace *space, TuVmMapping *mapping,
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 34
+#if TU_HAS_UNIT_22
 int tu_gpu_vm_fault_publish_page(TuTask *owner, u64 context_handle,
                                   u64 address, u64 bytes,
                                   const TuGpuWaitInfo *info)
@@ -1892,7 +2020,7 @@ int tu_gpu_vm_fault_publish_page(TuTask *owner, u64 context_handle,
     tu_context_put(context);
     return TU_UAPI_OK;
 }
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
 int tu_gpu_vm_fault_dma_page(TuTask *owner, u64 context_handle,
                               u64 guest_physical, u64 vram_physical,
                               const TuGpuWaitInfo *info)
@@ -1901,6 +2029,10 @@ int tu_gpu_vm_fault_dma_page(TuTask *owner, u64 context_handle,
     TuContext *context;
     volatile u32 *regs;
     int status;
+#if TU_IOMMU
+    TuIommuMap *dma_mapping = NULL;
+    u64 dma_iova;
+#endif
 
     if (!info || !info->token ||
         (guest_physical & (TU_VM_PAGE_BYTES - 1U)) ||
@@ -1924,10 +2056,22 @@ int tu_gpu_vm_fault_dma_page(TuTask *owner, u64 context_handle,
         tu_context_put(context);
         return TU_UAPI_NOT_READY;
     }
+#if TU_IOMMU
+    /* WAIT_DMA_EXEC completes pci_dma_read inside its MMIO write. */
+    if (tu_iommu_map(tu_context_device(context), guest_physical,
+                     TU_VM_PAGE_BYTES, false, &dma_mapping, &dma_iova)) {
+        tu_context_put(context);
+        return TU_UAPI_BUSY;
+    }
+#endif
     status = TU_UAPI_OK;
     for (u64 offset = 0; offset < TU_VM_PAGE_BYTES;
          offset += TU_DMA_PAGE_BYTES) {
+#if TU_IOMMU
+        u64 guest = dma_iova + offset;
+#else
         u64 guest = guest_physical + offset;
+#endif
         u64 vram = vram_physical + offset;
 
         regs[TU_REG_VM_WAIT_DMA_GUEST_LO / sizeof(u32)] = (u32)guest;
@@ -1945,6 +2089,11 @@ int tu_gpu_vm_fault_dma_page(TuTask *owner, u64 context_handle,
             break;
         }
     }
+#if TU_IOMMU
+    mmio_acquire();
+    if (tu_iommu_unmap(dma_mapping))
+        tu_iommu_failstop("managed WAIT DMA unmap");
+#endif
     tu_context_put(context);
     return status;
 }
@@ -1962,11 +2111,20 @@ int tu_gpu_vm_managed_set_gpu(TuTask *owner, u64 context_handle,
 
     if (status != TU_UAPI_OK)
         return status;
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, context_handle)) {
+        tu_context_put(context);
+        return TU_UAPI_BUSY;
+    }
+#endif
     space = &tu_vm_spaces[tu_context_slot(context)];
     if (!space->allocated || !space->enabled || space->context != context ||
         space->unsafe || space->poisoned ||
-        tu_gpu_vm_external_busy(context) ||
-        tu_stream_device_busy(space->device)) {
+        tu_gpu_vm_external_busy(context)
+#if TU_HAS_UNIT_30
+        || tu_stream_device_busy(space->device)
+#endif
+        ) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
@@ -1998,7 +2156,13 @@ int tu_gpu_vm_managed_unmap(TuTask *owner, u64 context_handle,
 
     if (status != TU_UAPI_OK)
         return status;
-#if TU_UNIT >= 36
+#if TU_HAS_UNIT_26
+    if (tu_gpu_vm_bind_pending_for(owner, context_handle)) {
+        tu_context_put(context);
+        return TU_UAPI_BUSY;
+    }
+#endif
+#if TU_HAS_UNIT_38
     if (mapping->graph_refs) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -2007,8 +2171,11 @@ int tu_gpu_vm_managed_unmap(TuTask *owner, u64 context_handle,
     space = &tu_vm_spaces[tu_context_slot(context)];
     if (!space->allocated || !space->enabled || space->context != context ||
         space->unsafe || space->poisoned ||
-        tu_gpu_vm_external_busy(context) ||
-        tu_stream_device_busy(space->device)) {
+        tu_gpu_vm_external_busy(context)
+#if TU_HAS_UNIT_30
+        || tu_stream_device_busy(space->device)
+#endif
+        ) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
     }
@@ -2128,12 +2295,12 @@ int tu_gpu_vm_drop_context(TuContext *context)
     if (slot >= TU_VM_MAX_CONTEXTS)
         return TU_UAPI_INVALID;
     space = &tu_vm_spaces[slot];
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (tu_gpu_vm_external_busy(context))
         return TU_UAPI_BUSY;
 #endif
     if (!space->allocated) {
-#if TU_UNIT >= 16
+#if TU_HAS_UNIT_25
         if (space->unsafe)
             return TU_UAPI_EXECUTION;
         /* A failed first shadow may poison a slot without owning a PT. */
@@ -2147,11 +2314,11 @@ int tu_gpu_vm_drop_context(TuContext *context)
         if (tu_vm_mappings[i].active &&
             tu_vm_mappings[i].context == context)
             return TU_UAPI_BUSY;
-#if TU_UNIT >= 21
+#if TU_HAS_UNIT_30
     if (tu_stream_device_busy(space->device))
         return TU_UAPI_BUSY;
 #endif
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
     if (space->device_generation !=
         tu_bo_device_ring(space->device)->generation) {
         if (!tu_vm_retired_generation_quiet(space))
@@ -2186,12 +2353,12 @@ int tu_gpu_vm_drop_owner(TuTask *owner)
         if (!mapping->active || mapping->owner_slot != owner->slot ||
             mapping->owner_generation != owner->generation)
             continue;
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
         if (tu_gpu_vm_external_busy(mapping->context))
             return TU_UAPI_EXECUTION;
 #endif
         space = &tu_vm_spaces[tu_context_slot(mapping->context)];
-#if TU_UNIT >= 26
+#if TU_HAS_UNIT_35
         if (space->device_generation !=
             tu_bo_device_ring(space->device)->generation) {
             if (!tu_vm_retired_generation_quiet(space))
@@ -2208,7 +2375,7 @@ int tu_gpu_vm_drop_owner(TuTask *owner)
     return TU_UAPI_OK;
 }
 
-#if TU_UNIT >= 19
+#if TU_HAS_UNIT_28
 int tu_gpu_vm_scope_preflight(TuContext *context)
 {
     u32 slot = tu_context_slot(context);
@@ -2292,7 +2459,7 @@ static int tu_vm_submit_inner(TuTask *owner, u64 context_handle,
                               u64 code_va, u64 args_va, u32 grid,
                               u32 block, u32 shared, u64 *seqno,
                               bool held
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
                               , TuEngineTicket *engine_ticket
 #endif
                               )
@@ -2301,7 +2468,7 @@ static int tu_vm_submit_inner(TuTask *owner, u64 context_handle,
     TuVmSpace *space;
     TuRing *ring;
     GPGPUCommand command = {0};
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     u32 revoked_mask = 0;
 #endif
     int status;
@@ -2318,7 +2485,7 @@ static int tu_vm_submit_inner(TuTask *owner, u64 context_handle,
         return status;
     space = &tu_vm_spaces[tu_context_slot(context)];
     ring = tu_bo_device_ring(tu_context_device(context));
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
     if (!held && tu_gpu_vm_external_busy(context)) {
         tu_context_put(context);
         return TU_UAPI_BUSY;
@@ -2341,14 +2508,14 @@ static int tu_vm_submit_inner(TuTask *owner, u64 context_handle,
     command.block_dim[0] = block;
     command.block_dim[1] = command.block_dim[2] = 1U;
     command.shared_mem_size = shared;
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     status = tu_managed_submit_begin(owner, context_handle, &revoked_mask);
     if (status != TU_UAPI_OK) {
         tu_context_put(context);
         return status;
     }
 #endif
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     if (engine_ticket) {
         status = tu_ring_submit_engine(ring, &command, engine_ticket);
         if (status == TU_UAPI_OK)
@@ -2357,7 +2524,7 @@ static int tu_vm_submit_inner(TuTask *owner, u64 context_handle,
 #endif
         status = tu_ring_submit(ring, &command, seqno) == 0 ?
                  TU_UAPI_OK : TU_UAPI_EXECUTION;
-#if TU_UNIT >= 35
+#if TU_HAS_UNIT_23
     tu_managed_submit_end(owner, context_handle, revoked_mask,
                            status == TU_UAPI_OK,
                            status == TU_UAPI_OK ? *seqno : 0);
@@ -2372,13 +2539,13 @@ int tu_gpu_vm_submit(TuTask *owner, u64 context_handle, u64 code_va,
 {
     return tu_vm_submit_inner(owner, context_handle, code_va, args_va,
                                grid, block, shared, seqno, false
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
                                , NULL
 #endif
                                );
 }
 
-#if TU_UNIT >= 17
+#if TU_HAS_UNIT_26
 int tu_gpu_vm_submit_fenced(TuTask *owner, u64 context_handle,
                             u64 code_va, u64 args_va, u32 grid,
                             u32 block, u32 shared, u64 *handle)
@@ -2387,7 +2554,7 @@ int tu_gpu_vm_submit_fenced(TuTask *owner, u64 context_handle,
     TuFence *fence;
     TuRing *ring;
     u64 seqno;
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     TuEngineTicket engine_ticket = {0};
 #endif
     int status;
@@ -2406,7 +2573,7 @@ int tu_gpu_vm_submit_fenced(TuTask *owner, u64 context_handle,
     ring = tu_bo_device_ring(tu_context_device(context));
     status = tu_vm_submit_inner(owner, context_handle, code_va, args_va,
                                 grid, block, shared, &seqno, true
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
                                 , &engine_ticket
 #endif
                                 );
@@ -2414,7 +2581,7 @@ int tu_gpu_vm_submit_fenced(TuTask *owner, u64 context_handle,
         tu_gpu_vm_hold_end(context);
         goto put;
     }
-#if TU_UNIT >= 27
+#if TU_HAS_UNIT_36
     tu_fence_arm_engine(fence, ring, &engine_ticket);
 #else
     tu_fence_arm_ring(fence, ring, seqno);
