@@ -171,6 +171,8 @@
 #define GPGPU_REG_SIMT_MODEL_VERSION                0x0800
 #define GPGPU_REG_RESIDENT_WARPS_PER_SM             0x0804
 #define GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES         0x0808
+#define GPGPU_REG_MODEL_CLOCK_HZ                     0x080c
+#define GPGPU_MODEL_CLOCK_HZ_DEFAULT                 1000000000U
 #define GPGPU_REG_DISPATCH_SIM_CYCLES_LO            0x0810
 #define GPGPU_REG_DISPATCH_SIM_CYCLES_HI            0x0814
 #define GPGPU_REG_SM_CYCLES_SUM_LO                   0x0818

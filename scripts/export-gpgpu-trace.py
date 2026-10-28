@@ -79,14 +79,17 @@ def validate_record(item: dict, location: str) -> str:
     if not isinstance(item, dict):
         raise ValueError(f"{location}: expected JSON object")
     if item.get("summary") is True:
-        if set(item) != {"summary", "device_id", "records", "dropped", "errors"} \
-                and set(item) != {"summary", "device_id", "records", "dropped", "errors", "cycle_records", "cycle_dropped"}:
+        fields = set(item) - {"model_clock_hz"}
+        if fields != {"summary", "device_id", "records", "dropped", "errors"} \
+                and fields != {"summary", "device_id", "records", "dropped", "errors", "cycle_records", "cycle_dropped"}:
             raise ValueError(f"{location}: invalid summary fields")
         if not all(unsigned(item, field) and item[field] <=
-                   (0xffffffff if field == "device_id" else
+                   (0xffffffff if field in ("device_id", "model_clock_hz") else
                     0xffffffffffffffff)
                    for field in item if field != "summary"):
             raise ValueError(f"{location}: invalid summary integer")
+        if "model_clock_hz" in item and not item["model_clock_hz"]:
+            raise ValueError(f"{location}: invalid model clock frequency")
         return "summary"
     if item.get("version") == 2:
         if set(item) != CYCLE_FIELDS or item.get("record_type") != "cycle" or \
@@ -217,7 +220,8 @@ def engine_lane(engine: int, seqno: int, node: int, phase: int) -> int:
             seqno * 100 + node)
 
 
-def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
+def analyze_cycles(cycles: list[dict], incomplete: list[dict],
+                   model_hz: dict[int, int]) -> dict:
     grouped: dict[tuple[int, ...], list[dict]] = defaultdict(list)
     identity = ("device_id", "reset_generation", "context_id",
                 "dispatch_id", "work_id", "seqno", "node_index",
@@ -227,6 +231,8 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
     kernels = []
     for key, records in sorted(grouped.items()):
         summary = dict(zip(identity, key))
+        frequency = model_hz.get(summary["device_id"])
+        summary["model_clock_hz"] = frequency
         workers: dict[int, dict] = defaultdict(
             lambda: {"issues": 0, "active_lanes": 0,
                      "scoreboard_stall_cycles": 0,
@@ -249,6 +255,7 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
         fault_host_ns = []
         kernel_begin = kernel_end = 0
         cancelled = False
+        worker_ended: set[int] = set()
         for item in records:
             event = item["event"]
             worker = item["worker_id"]
@@ -263,6 +270,7 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
                 cancelled = True
             elif event == "worker_end":
                 workers[worker]["model_cycles"] = clock
+                worker_ended.add(worker)
             elif event == "issue":
                 lanes = item["lane_mask"].bit_count()
                 workers[worker]["issues"] += 1
@@ -356,10 +364,17 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
         }
         summary["workers"] = [
             {"worker_id": worker, **values,
+             "model_clock_hz": frequency,
+             "model_duration_ns": values["model_cycles"] * 1_000_000_000
+                                  // frequency if frequency and
+                                  worker in worker_ended else None,
              "active_lane_ratio": values["active_lanes"] /
                                   (32 * values["issues"])
                                   if values["issues"] else 0}
             for worker, values in sorted(workers.items())]
+        summary["model_duration_ns"] = (
+            summary["model_cycles"] * 1_000_000_000 // frequency
+            if frequency and "model_cycles" in summary else None)
         summary["warps"] = [
             {"worker_id": worker, "warp_id": warp,
              "slot_generation": generation, **values,
@@ -735,7 +750,9 @@ def export(records: list[dict], summaries: list[dict],
                     "reset_generation": copy["reset_generation"],
                     "duration_ns": end_ns - begin_ns,
                 })
-    cycle_analysis = analyze_cycles(cycles, incomplete)
+    model_hz = {item["device_id"]: item["model_clock_hz"]
+                for item in summaries if "model_clock_hz" in item}
+    cycle_analysis = analyze_cycles(cycles, incomplete, model_hz)
     integrity = {
         "devices": devices,
         "records": len(records),

@@ -115,9 +115,12 @@ python3 website/build_site.py --serve
 RVOSGPGPU_DEVICE_COUNT=1 ./rvosgpgpu.sh run
 RVOSGPGPU_TRACE=1 ./rvosgpgpu.sh run
 RVOSGPGPU_TRACE_INTERRUPTS=1 ./rvosgpgpu.sh run
+RVOSGPGPU_MODEL_CLOCK_HZ=500000000 ./rvosgpgpu.sh run
 ```
 
 设备数可设为 1–6，默认 6。`RVOSGPGPU_TRACE=1` 将每设备 NDJSON 保存到 `logs/gpgpu-trace.*`，正常结束后导出 Chrome/Perfetto 可打开的 `gpgpu-trace.json`，并打印 `GPU_TRACE_PATH`。`RVOSGPGPU_TRACE_INTERRUPTS=1` 独立开启 QEMU 中断日志。时间线按宿主时间绘制，QEMU 虚拟时间、RVOS tick 和模型 cycle 不能与它直接混算。
+
+`RVOSGPGPU_MODEL_CLOCK_HZ` 同时设置 rscvos 每个 hart 和 GPU 的只读名义模型频率，默认 1 GHz；也可直接指定 `-M rscvos,model-clock-hz=500000000`。在 500 MHz 下一个模型 cycle 换算为 2 ns，默认 1 GHz 下为 1 ns。GPU BAR0 `0x080c` 和设备 trace summary 可读出该频率，导出器据此换算 RV32 kernel/worker 模型时长；旧 trace 若无频率字段则保留未知。RVOS `mtime` 仍使用 10 MHz 时基，宿主运行耗时和 Host Fast 执行速度不受这个配置约束。
 
 正式 Qwen 的吞吐命令、单次结果及测量边界见 [U60：正式 Qwen 性能运行](manuscripts/part-12-integrated-system/61-integrated-system-workload.md#正式-qwen-性能运行)。
 

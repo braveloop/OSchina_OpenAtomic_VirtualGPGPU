@@ -538,6 +538,7 @@ struct GPGPUState {
     uint32_t warp_workers;
     uint32_t resident_warps_per_sm;
     uint32_t global_mem_latency_cycles;
+    uint32_t model_clock_hz;
 
     /*-- 显存后端存储 --*/
     uint8_t *vram_ptr;              /* 显存数据指针 */

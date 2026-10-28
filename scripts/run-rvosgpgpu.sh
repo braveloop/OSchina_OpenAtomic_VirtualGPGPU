@@ -23,6 +23,13 @@ GPU_TRACE=${RVOSGPGPU_TRACE:-0}
 CYCLE_TRACE=${RVOSGPGPU_CYCLE_TRACE:-0}
 DEVICE_COUNT=${RVOSGPGPU_DEVICE_COUNT:-6}
 QWEN_DIAGNOSTIC=${RVOSGPGPU_QWEN_DIAGNOSTIC:-0}
+MODEL_CLOCK_HZ=${RVOSGPGPU_MODEL_CLOCK_HZ:-1000000000}
+
+if ! [[ "$MODEL_CLOCK_HZ" =~ ^[1-9][0-9]{0,9}$ ]] ||
+   (( MODEL_CLOCK_HZ > 4294967295 )); then
+    echo 'ERROR: RVOSGPGPU_MODEL_CLOCK_HZ must be in 1..4294967295' >&2
+    exit 1
+fi
 
 if ! [[ "$DEVICE_COUNT" =~ ^[1-6]$ ]]; then
     echo 'ERROR: RVOSGPGPU_DEVICE_COUNT must be in 1..6' >&2
@@ -86,7 +93,7 @@ serial_text() {
     # match.  Treat only that expected SIGPIPE as a successful producer exit.
     [ "$status" -eq 0 ] || [ "$status" -eq 141 ]
 }
-"$QEMU" -M rscvos,iommu=on -m 1G -smp 8 -bios none \
+"$QEMU" -M "rscvos,iommu=on,model-clock-hz=$MODEL_CLOCK_HZ" -m 1G -smp 8 -bios none \
     -drive if=pflash,bus=0,unit=0,format=raw,file="$FW" \
     "${device_args[@]}" -display none \
     -serial "file:$SERIAL" -serial null -serial null \
@@ -230,6 +237,8 @@ if [ -r "/proc/$qemu_pid/status" ]; then
         "$FAST_THREADS" "$WARP_WORKERS" "$RESIDENT_WARPS_PER_SM" \
         "$GLOBAL_MEM_LATENCY_CYCLES" "$memory_metrics"
 fi
+printf 'RVOSGPGPU_MODEL_CLOCK cpu_model_hz=%s gpu_model_hz=%s timer_timebase_hz=10000000\n' \
+    "$MODEL_CLOCK_HZ" "$MODEL_CLOCK_HZ"
 sched_deadline=$((SECONDS + 15))
 until serial_text |
     grep -Eq '^GPUWAIT USER PASS status=0$'; do

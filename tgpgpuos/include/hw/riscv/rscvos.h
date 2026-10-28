@@ -21,6 +21,8 @@ struct RscvosState {
     DeviceState *plic[RSCVOS_SOCKETS_MAX];
     DeviceState *pcie;
     bool iommu;
+    uint32_t model_clock_hz;
+    bool model_clock_locked;
 };
 
 enum {

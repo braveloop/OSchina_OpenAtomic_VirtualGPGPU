@@ -17,6 +17,7 @@
 #include "hw/pci/msix.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "hw/core/boards.h"
 
 #include "gpgpu.h"
 #include "gpgpu_core.h"
@@ -1034,6 +1035,8 @@ static uint64_t gpgpu_ctrl_read(void *opaque, hwaddr addr, unsigned size)
             return s->resident_warps_per_sm;
         case GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES:
             return s->global_mem_latency_cycles;
+        case GPGPU_REG_MODEL_CLOCK_HZ:
+            return s->model_clock_hz;
         READ64(GPGPU_REG_DISPATCH_SIM_CYCLES_LO,
                GPGPU_REG_DISPATCH_SIM_CYCLES_HI,
                s->perf.dispatch_sim_cycles);
@@ -1697,6 +1700,12 @@ static void gpgpu_realize(PCIDevice *pdev, Error **errp)
     GPGPUState *s = GPGPU(pdev);
     uint8_t *pci_conf = pdev->config;
 
+    if (current_machine &&
+        object_property_find(OBJECT(current_machine), "model-clock-hz")) {
+        s->model_clock_hz = object_property_get_uint(
+            OBJECT(current_machine), "model-clock-hz", &error_abort);
+    }
+
     pci_config_set_interrupt_pin(pci_conf, 1);
 
     if (!GPGPU_WARP_WORKERS_VALID(s->warp_workers)) {
@@ -1921,10 +1930,20 @@ static void gpgpu_class_init(ObjectClass *klass, const void *data)
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
 }
 
+static void gpgpu_instance_init(Object *obj)
+{
+    GPGPUState *s = GPGPU(obj);
+
+    s->model_clock_hz = GPGPU_MODEL_CLOCK_HZ_DEFAULT;
+    object_property_add_uint32_ptr(obj, "model-clock-hz", &s->model_clock_hz,
+                                   OBJ_PROP_FLAG_READ);
+}
+
 static const TypeInfo gpgpu_type_info = {
     .name          = TYPE_GPGPU,
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(GPGPUState),
+    .instance_init = gpgpu_instance_init,
     .class_init    = gpgpu_class_init,
     .interfaces    = (InterfaceInfo[]) {
         { INTERFACE_PCIE_DEVICE },

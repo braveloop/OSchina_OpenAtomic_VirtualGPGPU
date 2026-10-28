@@ -247,7 +247,7 @@ D2H 完成：RAM=20，VRAM=20（staging 还需完成应用缓冲区回拷）
 
 普通 DISPATCH 进入 `gpgpu_core_start_kernel` 的 RV32 软件 SIMT 路径。一个 Warp 有 32 个 lane，每个 lane 有自己的寄存器和 PC；`min-PC` 选择当前同址的活跃 lane 组发射指令。分支后各 lane 可走不同 PC，是否再相遇由实际控制流决定。完整的 CTA shared/Barrier 闭环只在 `examples/tutorial/reference/device/tu_cta.c`，不能归给当前正式 RV32 后端。
 
-Scoreboard 阻止尚未就绪的 RAW/WAW 依赖，等待时 Worker 可切换到其他 Warp slot。Load 在 issue 时读值，但目标寄存器要等 `ready_cycle` 对应的 completion 才写回；旧 slot 或 reset 代次的结果不能写入新工作。这是软件模型周期，不是物理 GPU 的 SM、硬件线程或实测 DRAM 延迟。第 07 章会从基本指令推进继续展开这些软件状态。
+Scoreboard 阻止尚未就绪的 RAW/WAW 依赖，等待时 Worker 可切换到其他 Warp slot。Load 在 issue 时读值，但目标寄存器要等 `ready_cycle` 对应的 completion 才写回；旧 slot 或 reset 代次的结果不能写入新工作。`-M rscvos,model-clock-hz=500000000` 为各 hart 和 GPU 指定同一个 500 MHz 名义模型频率，此时一个模型 cycle 可换算为 2 ns；默认 1 GHz 则为 1 ns。该换算不改变软件调度周期、宿主执行速度或独立的 10 MHz `mtime` 时基，也不代表物理 GPU 的 SM、硬件线程或实测 DRAM 延迟。第 07 章会从基本指令推进继续展开这些软件状态。
 
 Host Fast 是同一条 DISPATCH 合同下的另一种执行方式：`shared_mem_size` 中的 Fast magic 选择 QEMU 进程里的宿主 C 算子，并非 `flags` 或一个上传到 VRAM 的 C 函数。它仍经过命令、参数和 GPUVM 权限/范围检查，`fast_map` 才取得可用的宿主指针；算子可 inline 或交给 Host Worker，完成后仍走原有 Fence/错误路径。Host Fast 也使用公共的 `kernel_offset` 和代码 EXEC 映射准备，但真正运算不解释这些 RV32 字节；它不接 RV32 Managed fault 恢复，也没有 RV32 Cycle 事件。
 

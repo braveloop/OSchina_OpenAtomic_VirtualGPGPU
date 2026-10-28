@@ -204,9 +204,10 @@ static void gpgpu_trace_flush(GPGPUState *s)
     if (!failed && fprintf(output,
             "{\"summary\":true,\"device_id\":%u,\"records\":%" PRIu64
             ",\"dropped\":%" PRIu64 ",\"errors\":%" PRIu64
-            ",\"cycle_records\":%" PRIu64 ",\"cycle_dropped\":%" PRIu64 "}\n",
+            ",\"cycle_records\":%" PRIu64 ",\"cycle_dropped\":%" PRIu64
+            ",\"model_clock_hz\":%u}\n",
             trace->device_id, trace->count, trace->dropped, trace->errors,
-            cycle_count, cycle_dropped) < 0) {
+            cycle_count, cycle_dropped, s->model_clock_hz) < 0) {
         failed = true;
     }
     if (fflush(output) != 0) {

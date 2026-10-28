@@ -3638,6 +3638,9 @@ static void gpgpu_test_simt_scheduler(void *obj, void *data,
         g_assert_cmpuint(qpci_io_readl(pdev, bar0,
                           GPGPU_REG_GLOBAL_MEM_LATENCY_CYCLES), ==,
                          GPGPU_GLOBAL_MEM_LATENCY_MAX);
+        g_assert_cmpuint(qpci_io_readl(pdev, bar0,
+                                      GPGPU_REG_MODEL_CLOCK_HZ), ==,
+                         GPGPU_MODEL_CLOCK_HZ_DEFAULT);
     } else if (which == SIMT_ZERO_LATENCY ||
                which == SIMT_LOAD_INDEPENDENT) {
         simt_run_load_chain(pdev, bar0, bar2);

@@ -2,6 +2,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/core/boards.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/qdev-properties.h"
@@ -19,6 +20,7 @@
 #include "hw/riscv/iommu.h"
 #include "chardev/char.h"
 #include "system/system.h"
+#include "../../../shared/gpgpu_abi.h"
 
 #define RSCVOS_FLASH_SECTOR_SIZE (256 * KiB)
 
@@ -77,6 +79,10 @@ static void create_harts(MachineState *ms)
         object_property_set_int(OBJECT(&s->soc[i]), "resetvec",
                     memmap[RSCVOS_MROM].base, &error_abort);
         sysbus_realize(SYS_BUS_DEVICE(&s->soc[i]), &error_fatal);
+        for (int hart = 0; hart < count; hart++) {
+            object_property_add_uint32_ptr(OBJECT(&s->soc[i].harts[hart]),
+                "model-clock-hz", &s->model_clock_hz, OBJ_PROP_FLAG_READ);
+        }
     }
 }
 
@@ -248,6 +254,7 @@ static void create_pcie(MachineState *ms)
 static void rscvos_init(MachineState *ms)
 {
     RscvosState *s = RISCV_RSCVOS_MACHINE(ms);
+    s->model_clock_locked = true;
     create_harts(ms);
     create_memory(ms);
     create_flash(ms);
@@ -281,12 +288,49 @@ static void rscvos_set_iommu(Object *obj, bool value, Error **errp)
     RISCV_RSCVOS_MACHINE(obj)->iommu = value;
 }
 
+static void rscvos_get_model_clock_hz(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    uint64_t value = RISCV_RSCVOS_MACHINE(obj)->model_clock_hz;
+
+    visit_type_uint64(v, name, &value, errp);
+}
+
+static void rscvos_set_model_clock_hz(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    RscvosState *s = RISCV_RSCVOS_MACHINE(obj);
+    uint64_t value;
+
+    if (!visit_type_uint64(v, name, &value, errp)) {
+        return;
+    }
+
+    if (s->model_clock_locked) {
+        error_setg(errp, "rscvos: model-clock-hz is immutable after init");
+    } else if (value == 0 || value > UINT32_MAX) {
+        error_setg(errp, "rscvos: model-clock-hz must be in [1, 4294967295]");
+    } else {
+        s->model_clock_hz = value;
+    }
+}
+
+static void rscvos_instance_init(Object *obj)
+{
+    RISCV_RSCVOS_MACHINE(obj)->model_clock_hz = GPGPU_MODEL_CLOCK_HZ_DEFAULT;
+}
+
 static void rscvos_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
 
     object_class_property_add_bool(oc, "iommu", rscvos_get_iommu,
                                    rscvos_set_iommu);
+    object_class_property_add(oc, "model-clock-hz", "uint64",
+                              rscvos_get_model_clock_hz,
+                              rscvos_set_model_clock_hz, NULL, NULL);
 
     mc->desc = "RISC-V RSCVOS board";
     mc->init = rscvos_init;
@@ -305,6 +349,7 @@ static const TypeInfo rscvos_type = {
     .name = TYPE_RISCV_RSCVOS_MACHINE,
     .parent = TYPE_MACHINE,
     .class_init = rscvos_class_init,
+    .instance_init = rscvos_instance_init,
     .instance_size = sizeof(RscvosState),
 };
 

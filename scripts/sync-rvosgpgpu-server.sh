@@ -17,6 +17,7 @@ RUN_TRACE=${RVOSGPGPU_TRACE:-0}
 RUN_DIAGNOSTIC=${RVOSGPGPU_QWEN_DIAGNOSTIC:-0}
 RUN_LABEL=${RVOSGPGPU_RUN_LABEL:-}
 RUN_DEVICES=${RVOSGPGPU_DEVICE_COUNT:-6}
+RUN_MODEL_CLOCK_HZ=${RVOSGPGPU_MODEL_CLOCK_HZ:-1000000000}
 
 usage() {
     printf 'Usage: %s [--dry-run|--sync|--build|--run|--build-and-run]\n' "${0##*/}"
@@ -38,6 +39,9 @@ die() {
     die 'RVOSGPGPU_RUN_LABEL must contain lowercase letters, digits or hyphens'
 [[ "$RUN_DEVICES" =~ ^[1-6]$ ]] ||
     die 'RVOSGPGPU_DEVICE_COUNT must be in 1..6'
+[[ "$RUN_MODEL_CLOCK_HZ" =~ ^[1-9][0-9]{0,9}$ ]] &&
+    (( RUN_MODEL_CLOCK_HZ <= 4294967295 )) ||
+    die 'RVOSGPGPU_MODEL_CLOCK_HZ must be in 1..4294967295'
 
 mode=sync
 if [ "$#" -gt 1 ]; then
@@ -359,7 +363,7 @@ run_remote_gate() {
             log_name="build-$run_id.log"
             ;;
         run)
-            remote_command="RVOSGPGPU_TRACE=$RUN_TRACE RVOSGPGPU_QWEN_DIAGNOSTIC=$RUN_DIAGNOSTIC RVOSGPGPU_RUN_LABEL=$RUN_LABEL RVOSGPGPU_DEVICE_COUNT=$RUN_DEVICES ./rvosgpgpu.sh run"
+            remote_command="RVOSGPGPU_TRACE=$RUN_TRACE RVOSGPGPU_QWEN_DIAGNOSTIC=$RUN_DIAGNOSTIC RVOSGPGPU_RUN_LABEL=$RUN_LABEL RVOSGPGPU_DEVICE_COUNT=$RUN_DEVICES RVOSGPGPU_MODEL_CLOCK_HZ=$RUN_MODEL_CLOCK_HZ ./rvosgpgpu.sh run"
             log_name="run-$run_id.log"
             ;;
         *) die "unknown remote gate: $action" ;;

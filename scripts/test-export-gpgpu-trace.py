@@ -197,6 +197,8 @@ with tempfile.TemporaryDirectory() as directory:
     assert any(item["event"] == "load_issue" and
                item["cycle_begin"] == 1 for item in result["cycleEvents"])
     kernel = result["metadata"]["gpgpu_cycle_analysis"]["kernels"][0]
+    assert kernel["model_clock_hz"] is None
+    assert kernel["model_duration_ns"] is None
     assert kernel["issue_mix"]["issues"] == 2
     assert kernel["issue_mix"]["active_lane_ratio"] == 0.75
     assert kernel["workers"][0]["scoreboard_stall_cycles"] == 1
@@ -206,6 +208,38 @@ with tempfile.TemporaryDirectory() as directory:
         "samples": 1, "sum": 32, "max": 32}
     assert kernel["fault_host_wait_ns"] == {
         "samples": 1, "sum": 5_000, "max": 5_000}
+    original_events = result["traceEvents"]
+    original_cycles = result["cycleEvents"]
+    for frequency, duration in ((1_000_000_000, 37),
+                                (500_000_000, 74)):
+        rows[-1]["model_clock_hz"] = frequency
+        source.write_text("".join(json.dumps(row) + "\n" for row in rows),
+                          encoding="utf-8")
+        run_export(source, output, "--expect-devices", "1")
+        scaled = json.loads(output.read_text(encoding="utf-8"))
+        scaled_kernel = scaled["metadata"]["gpgpu_cycle_analysis"]["kernels"][0]
+        assert scaled_kernel["model_clock_hz"] == frequency
+        assert scaled_kernel["model_duration_ns"] == duration
+        assert scaled_kernel["workers"][0]["model_duration_ns"] == duration
+        assert scaled["traceEvents"] == original_events
+        assert scaled["cycleEvents"] == original_cycles
+    del rows[-1]["model_clock_hz"]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows),
+                      encoding="utf-8")
+    truncated = root / "truncated-cycle.ndjson"
+    truncated_rows = cycle_rows[:2] + [cycle("issue", 1)] + [{
+        "summary": True, "device_id": 0, "records": 0, "dropped": 0,
+        "errors": 0, "cycle_records": 3, "cycle_dropped": 0,
+        "model_clock_hz": 1_000_000_000,
+    }]
+    truncated.write_text("".join(json.dumps(row) + "\n"
+                                 for row in truncated_rows), encoding="utf-8")
+    truncated_output = root / "truncated-cycle.json"
+    run_export(truncated, truncated_output)
+    incomplete_kernel = json.loads(truncated_output.read_text(
+        encoding="utf-8"))["metadata"]["gpgpu_cycle_analysis"]["kernels"][0]
+    assert incomplete_kernel["model_duration_ns"] is None
+    assert incomplete_kernel["workers"][0]["model_duration_ns"] is None
     assert not any(event["work_kind"] in (1, 3, 4, 5) and
                    event["cycle_valid"] for event in rows if
                    event.get("version") == 1)
@@ -278,6 +312,10 @@ with tempfile.TemporaryDirectory() as directory:
                         "records": 1, "dropped": 0, "errors": 0}
     reject("summary-count", [record(1, 1), {**complete_summary,
                                              "records": 2}])
+    for bad_frequency in (0, -1, True, 1 << 32, "1000000000"):
+        reject(f"model-frequency-{str(bad_frequency).lower()}",
+               [record(1, 1),
+                {**complete_summary, "model_clock_hz": bad_frequency}])
     reject("missing-summary", [record(1, 1)])
     reject("duplicate-summary", [record(1, 1), complete_summary,
                                  complete_summary])
