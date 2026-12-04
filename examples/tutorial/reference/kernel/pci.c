@@ -1,7 +1,7 @@
 #include "tu_contract.h"
 
-/* S01 deliberately implements ECAM/BAR discovery instead of calling RVOS's
- * production pci_find_devices().  The early board scans bus zero only. */
+/* S01 implements its own ECAM/BAR discovery; the production path uses
+ * DT-backed pci_host_probe().  This fixed board scans bus zero only. */
 static volatile u8 *tu_cfg(u8 bus, u8 dev, u8 function, u16 offset)
 {
     return (volatile u8 *)(PCIE_ECAM_BASE + ((u64)bus << 20) +

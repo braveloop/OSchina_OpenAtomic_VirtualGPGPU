@@ -25,12 +25,8 @@
 /rscvos/output/
 /rscvos/opensbi-1.2/build/
 /rscvos/os/gpu-kernel-build/
-/rscvos/os/user/bin/
+/rscvos/userspace/bin/
 /linux-gpgpu-driver/build/
-# Offline QEMU8 build.sh materializes these headers when transported
-# subproject symlinks were lost; they are reproducible build inputs.
-/rscvos/qemu-8.0.2/subprojects/libvduse/include/
-/rscvos/qemu-8.0.2/subprojects/libvhost-user/include/
 
 # RVOS/OpenSBI project-local build products.  Do not globally ignore *.bin:
 # QEMU's pc-bios and imported test trees contain required source assets.
@@ -39,7 +35,7 @@
 /rscvos/os/*.bin
 /rscvos/os/*.map
 /rscvos/os/*.out
-/rscvos/os/user/*.map
+/rscvos/userspace/*.map
 /rscvos/lowlevelboot/*.o
 /rscvos/lowlevelboot/*.elf
 /rscvos/lowlevelboot/*.bin

@@ -4,6 +4,8 @@
 
 [U43](44-multi-device-contexts.md) 已核对端点的 device、Context、epoch 与 BO，U44 将它们接到真实跨卡数据路径。源卡先 D2H 到 Task 所有的 64 KiB pinned host window，源 Stream 完成后目标卡才 H2D，两个设备操作各有可观察的静止边界。四个窗口在固定验证中并存，权限与 pin 引用随窗口状态转移而保留。
 
+正式工程中，staging Context 的 HostAlloc 和两个端点各自的 HostRegister handle 可附着于同一连续物理 backing。共享 backing 会为冲突的 GPU Copy 自动建立跨卡完成依赖；本章固定 `tu_*` 状态机仍由 Progress 显式等待 D2H 完成后推进 H2D，不能省略这个可观察的传输阶段。对象、容量和 CPU 同步边界见[第34章正式工程对照](../part-06-asynchronous-runtime/34-host-pinning.md)。
+
 ## 七项传输操作
 
 Endpoint 保存已验证的卡号、Context、epoch 和 BO；Window 固定一段页对齐的用户内存；Post 只提交源 D2H；Progress 等源 Stream 完成后才提交目标 H2D。Complete 必须等两个 Stream 静止，再释放临时 Stream 并把窗口恢复到 READY。Abort 无论发生在 D2H 还是 H2D，先等待已经接纳的 DMA 静止，才允许窗口再次被使用；Unregister 只接受 READY。这个分层使用户态能够观察到传输的两个阶段，不能把一次异步接纳误写成完整跨卡完成。

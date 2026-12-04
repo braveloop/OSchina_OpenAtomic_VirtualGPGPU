@@ -22,12 +22,16 @@ U00 使用的主要文件如下：
 
 | 文件 | 作用 |
 |---|---|
-| `rscvos/boot/start.s` | 从 pflash 装载固件和 RVOS 镜像 |
-| `rscvos/os/src/entry.S` | 设置 S 态内核栈并进入 `os_main` |
+| `rscvos/os/arch/riscv/boot/loader/start.s` | 从 pflash 装载固件和 RVOS 镜像 |
+| `rscvos/os/arch/riscv/boot/loader/boot.lds` | 定义 low-level boot 的链接布局 |
+| `rscvos/os/arch/riscv/boot/dts/rscvos_sbi.dts` | 定义 OpenSBI domain 与交给 RVOS 的 S 态 DTB |
+| `rscvos/os/arch/riscv/kernel/entry.S` | 设置 S 态内核栈并进入 `os_main` |
 | `examples/tutorial/support/tu_main.c` | 调用 U00 固定检查并输出阶段结果 |
 | `examples/tutorial/support/tu_console.c` | 通过 SBI 输出字符串和数值 |
 | `examples/tutorial/development/kernel/boot.c` | 检查 RVOS 的启动参数与地址模式 |
 | `examples/tutorial/tests/kernel/stage00.c` | 验收正确参数和错误参数路径 |
+
+U00 的 `tu_boot_check` 验证 `a1=0x82200000` 且 `satp=0`（Bare）。正式 RVOS 解析 `a1` 指向的 DTB，单元程序则通过 `support/tu_contract.h` 使用固定拓扑参数。
 
 ## 启动链
 
@@ -57,10 +61,10 @@ RVOS 内核运行在 S 态。S 态可以配置 `satp`、`stvec`、`sstatus` 和 
 
 ### 设备树指定 S 态入口
 
-OpenSBI 从设备树读取下一级程序的入口地址、参数和目标特权级。当前 `rscvos/dts/rscvos_sbi.dts` 为 RVOS 所在 domain 配置：
+OpenSBI 从设备树读取下一级程序的入口地址、参数和目标特权级。当前 `rscvos/os/arch/riscv/boot/dts/rscvos_sbi.dts` 为 RVOS 所在 domain 配置：
 
 ```dts
-next-arg1 = <0x0 0x82000000>;
+next-arg1 = <0x0 0x82200000>;
 next-addr = <0x0 0x80200000>;
 next-mode = <0x1>;
 ```
@@ -68,10 +72,10 @@ next-mode = <0x1>;
 三个字段的含义是：
 
 - `next-addr=0x80200000`：RVOS S 态入口地址；
-- `next-arg1=0x82000000`：通过寄存器 `a1` 传给 RVOS 的启动参数；
+- `next-arg1=0x82200000`：low-level boot 复制到 RAM 的 S 态设备树（DTB）地址，通过寄存器 `a1` 传给 RVOS；
 - `next-mode=1`：下一级程序以 S 态运行。
 
-构建脚本将 RVOS 的 `os.bin` 放入 pflash，low-level boot 再把它复制到 `0x80200000`。因此 OpenSBI 跳转的 `next-addr` 正好指向 RVOS 镜像入口。
+构建脚本将 RVOS 的 `os.bin` 放入 pflash，low-level boot 再把它复制到 `0x80200000`。同一启动代码把 S 态设备树复制到 `0x82200000`，因此传入 `a1` 的是可供 RVOS 解析的 DTB 物理地址。OpenSBI 跳转的 `next-addr` 则指向 RVOS 镜像入口。
 
 ### OpenSBI特权态交接
 
@@ -93,7 +97,7 @@ asm volatile("mret" : : "r"(a0), "r"(a1));
 
 `MSTATUS.MPP` 记录 `mret` 后进入的特权级，此处写入 S 态；`MEPC` 保存返回地址，此处写入 RVOS 入口 `0x80200000`。OpenSBI 同时把 hart ID 放入 `a0`、把 `next-arg1` 放入 `a1`，并将 `satp` 初始化为 0。执行 `mret` 后，CPU 从 OpenSBI 的 M 态切换到 RVOS 的 S 态，从 `0x80200000` 开始取指。
 
-`rscvos/os/src/entry.S` 此时在 S 态获得控制权，`a0` 保存 hart ID，`a1` 保存当前 domain 的启动参数。它设置内核栈后直接调用：
+`rscvos/os/arch/riscv/kernel/entry.S` 此时在 S 态获得控制权，`a0` 保存 hart ID，`a1` 保存当前 domain 的启动参数。它设置内核栈后直接调用：
 
 > **示意片段**：OpenSBI特权态交接 的阶段性片段；省略或改写了当前源码分支，以本节相邻正文说明为边界。
 
@@ -109,7 +113,7 @@ _start:
 void os_main(unsigned long hart, unsigned long next_arg1)
 ```
 
-当前 QEMU 配置从 hart 0 启动 RVOS，OpenSBI 传入的 `next_arg1` 为 `0x82000000`。U00 的 `satp` 为 0，后面的启动检查会核对这一 Bare 地址模式。
+当前 QEMU 配置从 hart 0 启动 RVOS，OpenSBI 传入的 `next_arg1` 为 `0x82200000`。U00 的 `satp` 为 0，后面的启动检查会核对这一 Bare 地址模式。
 
 ## 启动检查实现
 
@@ -217,7 +221,7 @@ make -C examples/tutorial run UNIT=00 PROFILE=development
 串口日志中应依次出现：
 
 ```text
-TU BOOT SBI hart=0 next_arg1=0x0000000082000000 satp=0x0000000000000000
+TU BOOT SBI hart=0 next_arg1=0x0000000082200000 satp=0x0000000000000000
 TU S00 CHECK boot args, bare satp, rejection paths
 TU STAGE PASS stage=00
 ```

@@ -4,6 +4,19 @@
 #include <rvos/pci.h>
 #include "../../../shared/gpgpu_abi.h"
 #include "tu_device_abi.h"
+
+/* Fixed QEMU topology used only by the independent tutorial kernel. */
+#define PCIE_ECAM_BASE       0x30000000UL
+#define PCIE_ECAM_MAP_SIZE   0x00100000UL
+#define PCIE_MMIO_BASE       0x40000000UL
+#define PCIE_MMIO_SIZE       0x40000000UL
+#define PCIE_MMIO_HIGH_BASE  0x400000000UL
+#define PCIE_MMIO_HIGH_SIZE  0x800000000UL
+#define PCIE_IRQ_BASE        14U
+#define PLIC_BASE            0x0c000000UL
+#define PLIC_SIZE            0x00210000UL
+#define PLIC_HART0_S_CONTEXT 1U
+#define TIMER_TIMEBASE_HZ    10000000ULL
 #if TU_HAS_UNIT_36
 #include "tu_engine_abi.h"
 #endif
@@ -16,7 +29,7 @@
 #define TU_VRAM_PAGE_SIZE 4096ULL
 #define TU_VRAM_EXTENTS 64U
 #define TU_DEVICE_VERSION_BASE 0x54550000U
-#define TU_BOOT_NEXT_ARG1 0x82000000ULL
+#define TU_BOOT_NEXT_ARG1 0x82200000ULL
 #define TU_RING_OFFSET 0x10000ULL
 #if TU_HAS_UNIT_41
 #define TU_RING_ENTRIES 16U
@@ -25,7 +38,16 @@
 #endif
 #define TU_DMA_PAGE_BYTES 4096U
 
-typedef PciDevice TuPciDevice;
+/* Tutorial discovery record; production PciDevice owns driver-core state. */
+typedef struct {
+    u8 bus;
+    u8 dev;
+    u8 func;
+    u16 vendor_id;
+    u16 device_id;
+    u8 int_pin;
+    PciBar bar[6];
+} TuPciDevice;
 
 typedef struct {
     u64 offset;

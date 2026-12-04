@@ -218,17 +218,29 @@ CPU 侧：检查代际/错误/完成序号 → acquire → 读取 D2H 缓冲区
 
 ### PLIC 结构
 
-PLIC 汇集外设的 IRQ 源，每个源有自己的 priority；IRQ 0 保留，claim 读到 0 表示没有可领取的中断。context 由平台按 hart（硬件线程）和特权级组合配置，下面仅示意一种布局。
+PLIC 汇集外设的 IRQ 源，每个源的 priority 和 pending 是所有 context 共享的全局状态。IRQ 0 保留，claim 读到 0 表示当前 context 没有可领取的中断。context 由平台按 hart（硬件线程）和特权级组合配置，各自维护 enable、threshold 和 claim/complete，下面仅示意一种布局。
 
 ```text
 PLIC
-├─ 中断源：IRQ 1、IRQ 2、…、IRQ 15、…（每源 priority）
-└─ context（平台配置的 hart 与特权级组合）
-   ├─ Hart 0 / M：enable、threshold、claim/complete
-   ├─ Hart 0 / S：enable、threshold、claim/complete ← 本章使用
-   ├─ Hart 1 / M：enable、threshold、claim/complete
-   └─ Hart 1 / S：enable、threshold、claim/complete
+├─ 全局中断源状态（所有 context 共享）
+│  ├─ IRQ 1：priority、pending
+│  ├─ IRQ 2：priority、pending
+│  ├─ …
+│  └─ IRQ 15
+│     ├─ priority：该源的优先级
+│     └─ pending：该源是否待处理
+└─ context（平台配置的 hart 与特权级组合，各自独立）
+   ├─ Hart 0 / M
+   │  ├─ enable 位图、threshold、claim/complete
+   │  └─ 中断通知 → CPU mip.MEIP
+   ├─ Hart 0 / S ← 本章使用
+   │  ├─ enable 位图、threshold、claim/complete
+   │  └─ 中断通知 → CPU sip.SEIP
+   ├─ Hart 1 / M：enable 位图、threshold、claim/complete
+   └─ Hart 1 / S：enable 位图、threshold、claim/complete
 ```
+
+同一个 IRQ 源可同时被多个 context 使能，满足各自阈值条件时，PLIC 可向多个 hart 发出中断通知。通知并不为某个 hart 预留 IRQ；其中一个 context 先读 claim，会原子地领取该源并清除其全局 pending。其他 hart 随后读取 claim 时，若已无其他可领取的源，就得到 0，领取结果由实际读 claim 的先后决定。
 
 ```text
 设备触发 INTx → PLIC 对应 IRQ 源 pending=1
@@ -239,12 +251,14 @@ PLIC 查看该源 priority
 ↓
 通知符合条件的 context（U03：Hart 0 S）
 ↓
-CPU 响应 S 态外部中断 → ISR 读 claim 获得 IRQ
+CPU 响应 S 态外部中断 → ISR 读 claim 获得 IRQ，同时原子清除 PLIC pending；claim=0 则退出
 ↓
-ISR 处理同线设备 → 写 ACK 清除设备 pending
+ISR 处理同线设备 → 写 ACK 清除设备 IRQ 状态
 ↓
 MMIO 屏障 → 向 PLIC complete 写回同一 IRQ
 ```
+
+claim 领取的是 PLIC 中的 IRQ 源，并清除该源的全局 pending；它不会替设备清除产生中断的状态。ISR 必须检查同线设备并写 ACK 清除设备 IRQ 状态，然后把领取的 IRQ 号写入 PLIC complete，告知网关这次处理已结束。如果电平触发的设备在 complete 后仍保持中断有效，该源可能再次进入 pending 并触发通知。
 
 ### context 对应中断目标
 
@@ -252,7 +266,7 @@ MMIO 屏障 → 向 PLIC complete 写回同一 IRQ
 
 - `enable`：选择该目标接收哪些 IRQ 源。
 - `threshold`：已使能、待处理且优先级高于阈值的 IRQ 才向该目标发出通知。
-- `claim/complete`：读取该目标已使能、待处理中优先级最高的 IRQ，处理后把同一 IRQ 号写回表示完成。
+- `claim/complete`：读取该目标已使能、待处理中优先级最高的 IRQ，并原子清除该源的全局 pending；处理后把同一 IRQ 号写回表示完成。claim 选择 IRQ 不受该目标的 threshold 限制，threshold 只控制通知。
 
 将下面三个 `part` 依次拼接为 `examples/tutorial/development/kernel/irq.c`。PLIC 向 S 态报告的是 IRQ 源号，不是设备指针；同一源号可能对应多张卡。
 

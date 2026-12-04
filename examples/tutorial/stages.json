@@ -79,9 +79,9 @@
     }
   ],
   "provided_kernel": [
-    "rscvos/os/src/entry.S",
-    "rscvos/os/src/sbi.c",
-    "rscvos/os/src/printk.c",
+    "rscvos/os/arch/riscv/kernel/entry.S",
+    "rscvos/os/drivers/firmware/sbi.c",
+    "rscvos/os/kernel/printk.c",
     "rscvos/os/lib/string.c",
     "rscvos/os/lib/vsprintf.c",
     "examples/tutorial/support/tu_main.c",
@@ -168,10 +168,10 @@
         "kernel/vram.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -216,10 +216,10 @@
         "kernel/tu_irq_entry.S"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -269,10 +269,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -324,10 +324,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -382,10 +382,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -449,10 +449,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -523,10 +523,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -607,10 +607,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -697,10 +697,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -797,10 +797,10 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
         "examples/tutorial/support/tu_stack_stub.c"
       ],
       "fixed_tests": [
@@ -914,12 +914,12 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1035,12 +1035,12 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1165,12 +1165,12 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1300,12 +1300,12 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1440,12 +1440,12 @@
         "kernel/iommu.h"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1591,12 +1591,12 @@
         "kernel/pool.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1744,12 +1744,12 @@
         "kernel/stream.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -1901,12 +1901,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -2062,12 +2062,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -2225,12 +2225,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -2391,12 +2391,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -2560,12 +2560,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -2728,12 +2728,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -2903,12 +2903,12 @@
         "kernel/managed.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -3083,12 +3083,12 @@
         "kernel/fence.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -3267,12 +3267,12 @@
         "kernel/fence.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -3456,12 +3456,12 @@
         "kernel/primary.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -3653,12 +3653,12 @@
         "kernel/module.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -3860,12 +3860,12 @@
         "kernel/module.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -4076,12 +4076,12 @@
         "kernel/event.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -4298,12 +4298,12 @@
         "kernel/event.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -4534,12 +4534,12 @@
         "kernel/copy.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -4772,12 +4772,12 @@
         "kernel/copy.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -5016,12 +5016,12 @@
         "kernel/copy.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -5266,12 +5266,12 @@
         "kernel/copy.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -5524,12 +5524,12 @@
         "kernel/copy.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -5802,12 +5802,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -6083,12 +6083,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -6367,12 +6367,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -6654,12 +6654,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -6944,12 +6944,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -7233,12 +7233,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -7531,12 +7531,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -7832,12 +7832,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -8136,12 +8136,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -8443,12 +8443,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -8756,12 +8756,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -9076,12 +9076,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -9401,12 +9401,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -9737,12 +9737,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S"
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S"
       ],
       "fixed_tests": [
         "tests/kernel/stage00.c",
@@ -10080,12 +10080,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S",
         "examples/tutorial/model_import.py",
         "examples/tutorial/test_model_import.py"
       ],
@@ -10428,12 +10428,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S",
         "examples/tutorial/model_import.py",
         "examples/tutorial/test_model_import.py",
         "examples/tutorial/transformer_oracle.py"
@@ -10794,12 +10794,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S",
         "examples/tutorial/model_import.py",
         "examples/tutorial/test_model_import.py",
         "examples/tutorial/transformer_oracle.py"
@@ -11166,12 +11166,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S",
         "examples/tutorial/model_import.py",
         "examples/tutorial/test_model_import.py",
         "examples/tutorial/transformer_oracle.py"
@@ -11544,12 +11544,12 @@
         "kernel/graph.c"
       ],
       "provided_extra": [
-        "rscvos/os/src/address.c",
-        "rscvos/os/src/stack.c",
-        "rscvos/os/src/spinlock.c",
-        "rscvos/os/src/assert.c",
-        "rscvos/os/src/kerneltrap.S",
-        "rscvos/os/src/switch.S",
+        "rscvos/os/mm/address.c",
+        "rscvos/os/lib/stack.c",
+        "rscvos/os/kernel/spinlock.c",
+        "rscvos/os/lib/assert.c",
+        "rscvos/os/arch/riscv/kernel/kerneltrap.S",
+        "rscvos/os/arch/riscv/kernel/switch.S",
         "examples/tutorial/model_import.py",
         "examples/tutorial/test_model_import.py",
         "examples/tutorial/transformer_oracle.py"

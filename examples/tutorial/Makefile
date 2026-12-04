@@ -4,7 +4,7 @@ STAGE ?=
 PROFILE ?= development
 DEVICES ?=
 
-.PHONY: build run run-implemented run-all final qwen-perf
+.PHONY: build run run-implemented run-all final qwen-perf formal
 build:
 	$(PYTHON) build.py $(if $(UNIT),--unit $(UNIT),) $(if $(STAGE),--stage $(STAGE),) --profile $(PROFILE)
 run:
@@ -17,3 +17,5 @@ final:
 	$(PYTHON) run.py --final --profile $(PROFILE)
 qwen-perf:
 	$(PYTHON) real_model_gate.py --mode performance --devices $(DEVICES)
+formal:
+	$(if $(strip $(DEVICES)),RVOSGPGPU_DEVICE_COUNT="$(DEVICES)" ,)../../rvosgpgpu.sh all

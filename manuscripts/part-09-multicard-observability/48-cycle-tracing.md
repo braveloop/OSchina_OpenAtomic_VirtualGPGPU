@@ -848,7 +848,7 @@ void tu_scoreboard_issue(TuPendingLoad *pending, uint32_t issue_mask,
 
 ### v2 格式严格性
 
-`scripts/export-gpgpu-trace.py` 将共享 v1 时间线与 v2 Cycle 放在不同校验分支。v2 要求精确字段集合、非负整数、合法事件及正向区间。生产 Trace 与 U47 fixture 使用同一解析入口，但仍按各自记录类型校验。
+`scripts/export-gpgpu-trace.py` 将共享 v1 时间线与 v2 Cycle 放在不同校验分支。v2 数据行要求精确字段集合、非负整数、合法事件及 cycle_end 不早于 cycle_begin。逐卡 summary 可选填 model_clock_hz，填写时必须是正的 32 位无符号整数。该频率不属于单条 Cycle 数据行。生产 Trace 与 U47 fixture 使用同一解析入口，并按记录类型校验。
 
 ```python
 CYCLE_EVENTS = {
@@ -878,14 +878,17 @@ def validate_record(item: dict, location: str) -> str:
     if not isinstance(item, dict):
         raise ValueError(f"{location}: expected JSON object")
     if item.get("summary") is True:
-        if set(item) != {"summary", "device_id", "records", "dropped", "errors"} \
-                and set(item) != {"summary", "device_id", "records", "dropped", "errors", "cycle_records", "cycle_dropped"}:
+        fields = set(item) - {"model_clock_hz"}
+        if fields != {"summary", "device_id", "records", "dropped", "errors"} \
+                and fields != {"summary", "device_id", "records", "dropped", "errors", "cycle_records", "cycle_dropped"}:
             raise ValueError(f"{location}: invalid summary fields")
         if not all(unsigned(item, field) and item[field] <=
-                   (0xffffffff if field == "device_id" else
+                   (0xffffffff if field in ("device_id", "model_clock_hz") else
                     0xffffffffffffffff)
                    for field in item if field != "summary"):
             raise ValueError(f"{location}: invalid summary integer")
+        if "model_clock_hz" in item and not item["model_clock_hz"]:
+            raise ValueError(f"{location}: invalid model clock frequency")
         return "summary"
     if item.get("version") == 2:
         if set(item) != CYCLE_FIELDS or item.get("record_type") != "cycle" or \
@@ -901,17 +904,17 @@ def validate_record(item: dict, location: str) -> str:
         return "cycle"
     if item.get("version") != 1:
         raise ValueError(f"{location}: unknown trace version")
-    if set(item) != RECORD_FIELDS or item.get("stage") not in STAGES or \
 ```
 
-record_type 必须为 cycle，version 必须为 2，slot_id 与 worker_id 有上限。U47 固定探针使用两 Worker，生产设备可配置八 Worker；两者分别按各自的配置校验。未提供字段或多出字段都会失败，避免版本漂移被静默吞掉。状态机不变量还由对应的完成与顺序断言检验。
+v2 数据行的 record_type 必须为 cycle，version 必须为 2，worker_id 小于 9，slot_id 小于 32。U47 固定探针使用两 Worker，生产设备可配置八 Worker，但两者通过相同的字段与取值范围校验。未提供字段或多出字段都会失败，避免版本漂移被静默吞掉。状态机不变量还由对应的完成与顺序断言检验。
 
 ### 按身份聚合
 
-`scripts/export-gpgpu-trace.py` 以 device、reset、context、dispatch、work、seq、node 和 epoch 组成捕获身份。Worker、Warp 与 PC 的计数分别在这一身份内聚合。这样不同卡或 Reset 后同名 PC 不会混成同一运行。
+`scripts/export-gpgpu-trace.py` 以 device、reset、context、dispatch、work、seq、node 和 epoch 组成捕获身份。Worker、Warp 与 PC 的计数分别在这一身份内聚合，逐卡 summary 中的 model_clock_hz 也按 device 查找。这样不同卡或 Reset 后同名 PC 不会混成同一运行。
 
 ```python
-def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
+def analyze_cycles(cycles: list[dict], incomplete: list[dict],
+                   model_hz: dict[int, int]) -> dict:
     grouped: dict[tuple[int, ...], list[dict]] = defaultdict(list)
     identity = ("device_id", "reset_generation", "context_id",
                 "dispatch_id", "work_id", "seqno", "node_index",
@@ -921,6 +924,8 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
     kernels = []
     for key, records in sorted(grouped.items()):
         summary = dict(zip(identity, key))
+        frequency = model_hz.get(summary["device_id"])
+        summary["model_clock_hz"] = frequency
         workers: dict[int, dict] = defaultdict(
             lambda: {"issues": 0, "active_lanes": 0,
                      "scoreboard_stall_cycles": 0,
@@ -943,6 +948,7 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
         fault_host_ns = []
         kernel_begin = kernel_end = 0
         cancelled = False
+        worker_ended: set[int] = set()
         for item in records:
             event = item["event"]
             worker = item["worker_id"]
@@ -957,18 +963,20 @@ def analyze_cycles(cycles: list[dict], incomplete: list[dict]) -> dict:
                 cancelled = True
             elif event == "worker_end":
                 workers[worker]["model_cycles"] = clock
+                worker_ended.add(worker)
             elif event == "issue":
                 lanes = item["lane_mask"].bit_count()
                 workers[worker]["issues"] += 1
 ```
 
-kernel_begin/end 与 worker_end 给出模型周期边界，issue 才增加指令与活跃 lane 计数。指令种类取实际 insn opcode，不靠最终统计寄存器猜测。相同 PC 的多次执行会聚合在一行，但原始事件仍保留在 cycleEvents 中。活跃 lane 比例按软件解释器的发射宽度计算。
+kernel_begin、kernel_end 与 worker_end 给出模型周期边界，issue 才增加指令与活跃 lane 计数。只有存在逐卡 model_clock_hz 和对应的 kernel_end 或 worker_end 时，汇总才将模型周期换算为 model_duration_ns，否则内部值为 None，写入 JSON 后为 null。这个时长由模型周期换算得出，host_ns 是主机时间戳，两者不能直接相减。指令种类取实际 insn opcode，不靠最终统计寄存器猜测。相同 PC 的多次执行会聚合在一行，原始事件仍保留在 cycleEvents 中。活跃 lane 比例按软件解释器的发射宽度计算。
 
 ### 驻留与响应配对
 
-`scripts/export-gpgpu-trace.py` 维护 resident Warp、pending load 与 fault 的活动集合。kernel_end 时集合未清空就报告 incomplete，不能用行数相符替代状态闭合。U47 的固定单 CTA 正常运行应使各集合归零。
+`scripts/export-gpgpu-trace.py` 维护 resident Warp、pending load 与 fault 的活动集合。读完同一捕获身份的全部记录后，未取消且仍有未退休驻留、未完成 load 或未恢复 fault 时报告 incomplete。检查不在遇到 kernel_end 的瞬间执行，不能用行数相符替代状态闭合。U47 的固定单 CTA 正常运行应使各集合归零。
 
 ```python
+            elif event in ("fault_resume", "fault_abort"):
                 fault_key = (worker, item["slot_id"],
                              item["slot_generation"])
                 if pending_faults[fault_key]:
@@ -1009,10 +1017,17 @@ kernel_begin/end 与 worker_end 给出模型周期边界，issue 才增加指令
         }
         summary["workers"] = [
             {"worker_id": worker, **values,
+             "model_clock_hz": frequency,
+             "model_duration_ns": values["model_cycles"] * 1_000_000_000
+                                  // frequency if frequency and
+                                  worker in worker_ended else None,
              "active_lane_ratio": values["active_lanes"] /
                                   (32 * values["issues"])
                                   if values["issues"] else 0}
             for worker, values in sorted(workers.items())]
+        summary["model_duration_ns"] = (
+            summary["model_cycles"] * 1_000_000_000 // frequency
+            if frequency and "model_cycles" in summary else None)
         summary["warps"] = [
             {"worker_id": worker, "warp_id": warp,
              "slot_generation": generation, **values,
@@ -1020,10 +1035,9 @@ kernel_begin/end 与 worker_end 给出模型周期边界，issue 才增加指令
                                   (32 * values["issues"])
                                   if values["issues"] else 0}
             for (worker, warp, generation), values in sorted(warps.items())]
-        summary["pcs"] = [
 ```
 
-resident_peak 统计文件中可配对的模型 Warp 驻留事件。load latency 是同 Worker、slot、代和 PC 的模型周期差，跨时钟域换算须另有标定。取消路径使用明确的 kernel_cancel 终结未正常退休的队列项。严格模式核对本章声明的事件配对与状态规则，其他生命周期由对应门禁验收。
+resident_peak 统计文件中可配对的模型 Warp 驻留事件。load latency 是同 Worker、slot、代和 PC 的模型周期差，保持模型周期单位。逐卡 model_clock_hz 只用于汇总中的模型时长换算，不用于推算 host_ns。取消路径使用明确的 kernel_cancel 终结未正常退休的队列项。严格模式核对本章声明的事件配对与状态规则，其他生命周期由对应门禁验收。
 
 ### 导出门禁
 

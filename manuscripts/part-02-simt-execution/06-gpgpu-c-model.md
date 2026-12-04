@@ -56,11 +56,11 @@
 
 向量加的输入 A、B 先在客体 RAM 中，输出 C 需要一块设备可写的 VRAM。KMD 为每块显存分配 BO，记录位置、大小、归属与使用期；再为 Context 预留 GPUVA 区间，并通过 VMA 把该区间绑定到 BO。BO 是存储，GPUVA 是程序使用的地址，VMA/PTE 才让地址指向存储；只做其中一步，Kernel 还不能安全访问。不同 Context 有各自 GPU 地址空间，页表根与映射代次参与解析和隔离。
 
-搬运还需要 DMA 可访问的客体页。普通异步复制可能使用注册且物理连续的 host 区域，也可能使用 KMD staging 页；KMD 通过 `rvos_iommu_map` 把物理页映射成 IOVA，并按方向给设备读或写权限。写完 IOMMU PTE 后，必须经过 `IOTINVAL.VMA` 和 `IOFENCE.C` 确认旧翻译失效。CPU 自己写 staging 走 Sv39，设备稍后访问同一页走 IOMMU，这不是同一条地址链；相关路径见 `rscvos/os/src/gpgpu_runtime.c` 的 `gpu_dma_bind`。
+搬运还需要 DMA 可访问的客体页。普通异步复制可能使用注册且物理连续的 host 区域，也可能使用 KMD staging 页；KMD 通过 `rvos_iommu_map` 把物理页映射成 IOVA，并按方向给设备读或写权限。写完 IOMMU PTE 后，必须经过 `IOTINVAL.VMA` 和 `IOFENCE.C` 确认旧翻译失效。CPU 自己写 staging 走 Sv39，设备稍后访问同一页走 IOMMU，这不是同一条地址链；相关路径见 `rscvos/os/drivers/gpu/rvos/gpgpu_runtime.c` 的 `gpu_dma_bind`。
 
 程序代码也要在设备可取指的位置。当前内置 Kernel 的首次上传发生在 `gpgpu_umd.c` 的 `kernel_launch → kernel_offset` 内：按卡和 Kernel ID 查缓存，未上传则分配控制区 VRAM，用 `gpu_upload` 写入内置 blob，再给当前 Context 建立可执行、可读映射。它不是名为 `module_load` 的独立正式步骤，也不需要 CPU 先等普通输入 H2D 完成才调用 Launch。前提是代码在设备真正执行前就绪；对尚未确认的 VM_BIND，当前 `kernel_launch` 会返回 `NOT_READY`，不会盲目接收依赖它的 DISPATCH。
 
-下面是 `rscvos/os/src/gpgpu_umd.c` 中完整的 `kernel_offset`，展示首次上传及后续复用同一偏移的两个分支。
+下面是 `rscvos/os/drivers/gpu/rvos/gpgpu_umd.c` 中完整的 `kernel_offset`，展示首次上传及后续复用同一偏移的两个分支。
 
 ```c
 static int kernel_offset(GpuDevice *device, u32 kernel_id, u64 *offset)
@@ -115,22 +115,35 @@ static int kernel_offset(GpuDevice *device, u32 kernel_id, u64 *offset)
 
 H2D 和 D2H 的 opcode 都是 `GPGPU_CMD_DMA`；D2H 设置 `GPGPU_CMD_FLAG_DMA_FROM_VRAM`，H2D 不设置。描述符初始的 RAM 地址在提交前由 `gpu_dma_prepare_leaf → gpu_dma_bind → rvos_iommu_map` 转成 IOVA，写入的是 wire 副本的 `kernel_addr`。表里的 GPUVA 则留给计算指令访问 VRAM，不能把 DMA 的 IOVA 或 VRAM offset 当成它。
 
-下面的正式提交摘录来自 `rscvos/os/src/gpgpu_runtime.c` 的 `gpu_submit_batch_locked`。它按原执行顺序选取一条命令的上传和循环后的发布语句，省略前置验证、循环内的 Fence/Trace 记账；复制工作使用 Copy Ring，计算工作使用 Compute Ring。
+下面是 `rscvos/os/drivers/gpu/rvos/gpgpu_runtime.c` 中 `gpu_submit_batch_locked` 的连续源码片段。它从循环内的环槽上传处开始，接着给批次 Fence 记录末条命令的 seqno、设备、代次、引擎、Context 与状态，再发布 TAIL 和门铃。前面的批量验证、DMA 准备与 Trace 记账见同一函数。复制工作使用 Copy Ring，计算工作使用 Compute Ring。
 
 ```c
-gpu_upload(gpu, submit_offset +
-           (*submit_tail & (GPU_RING_ENTRIES - 1)) * GPGPU_CMD_SIZE,
-           &command, sizeof(command));
-(*submit_tail)++;
-mmio_write32(control_base + (copy_engine
-    ? GPGPU_REG_COPY_RING_TAIL : GPGPU_REG_RING_TAIL), *submit_tail);
-mmio_release();
-mmio_write32(doorbell_base + (copy_engine
-    ? GPGPU_DOORBELL_COPY_SUBMIT : GPGPU_DOORBELL_SUBMIT),
-    *submit_tail);
+        gpu_upload(gpu, submit_offset +
+                   (*submit_tail & (GPU_RING_ENTRIES - 1)) * GPGPU_CMD_SIZE,
+                   &command, sizeof(command));
+        (*submit_tail)++;
+        last_seqno = command.seqno;
+    }
+
+    pending_seqno = last_seqno;
+    gpu_state.submitted += count;
+    fence->seqno = last_seqno;
+    fence->device = gpu;
+    fence->generation = gpu_state.generation;
+    fence->engine = copy_engine ? GPGPU_ENGINE_COPY : GPGPU_ENGINE_COMPUTE;
+    fence->context_id = commands[count - 1].flags &
+                        GPGPU_CMD_CONTEXT_MASK;
+    fence->status = 0;
+    mmio_write32(control_base + (copy_engine
+        ? GPGPU_REG_COPY_RING_TAIL : GPGPU_REG_RING_TAIL), *submit_tail);
+    mmio_release();
+    mmio_write32(doorbell_base + (copy_engine
+        ? GPGPU_DOORBELL_COPY_SUBMIT : GPGPU_DOORBELL_SUBMIT),
+        *submit_tail);
+    return 0;
 ```
 
-`gpu_upload` 逐字写 BAR2 的环槽，并在函数尾执行 `mmio_mb()`；之后驱动发布 BAR0 的 TAIL，再以 `mmio_release()` 排序并写 BAR4 门铃。门铃让 QEMU 安排后续处理，返回时并不代表数据搬运或 Kernel 已完成。屏障建立的是当前提交路径所需的访问顺序，不能称为自动刷新所有 CPU cache 或保证一切寄存器副作用都已完成。这里也没有“每次提交都写 RING_CTRL”的步骤。
+循环按环槽上传每条 64 字节命令并推进软件尾指针，循环结束后为这一批次填好 Fence 字段。`gpu_upload` 逐字写 BAR2 环槽，并在函数尾执行 `mmio_mb()`。驱动随后写 BAR0 的 TAIL，以 `mmio_release()` 排序，再写 BAR4 门铃。门铃让 QEMU 安排后续处理，返回时数据搬运或 Kernel 仍可能在进行。屏障建立当前提交路径所需的访问顺序。RING_CTRL 在环准备或复位路径配置，批量提交此处发布的是 TAIL 与门铃。
 
 设备只在没有待续命令时才从环里取新槽：空环直接返回，有 active continuation 则复用保存的 outer 命令。下面是 `tgpgpuos/hw/gpgpu/gpgpu.c` 的 `gpgpu_ring_process_one` 中“取新槽”分支内的连续摘录，不是完整函数；它从显存中读 64 字节，并建立后续可能继续执行的状态。
 
@@ -303,6 +316,8 @@ Host Fast 在宿主 CPU 上可使用 SIMD：一条指令处理多个浮点数，
 
 下面是依据 `tgpgpuos/hw/gpgpu/gpgpu_fast.c` 计算关系写的说明性重写，不是原函数连续源码或完整热循环。它预设宿主支持指令、范围有效、`j+8<=N` 且输入输出不重叠。正式路径由 `fast_gemm_impl` 在热循环前经 `fast_f32_map`/`fast_map` 核对 GPUVM 范围与权限并取得宿主指针，不是每一轮 K 累加都重新查 GPUVM。
 
+> **示意片段**：AVX2 八列累加示意，省略正式 `fast_gemv_tile_avx2_64_kblock` 的 64 列分块、对齐分支与尾列处理。
+
 ```c
 __attribute__((target("avx2")))
 static void explain_eight_columns(const float *x, const float *w,
@@ -341,11 +356,11 @@ Gate/Up 则把一次广播的输入送往两组权重，分别累加后按列求
 
 ## GPUVM 与访问权
 
-Kernel 使用 GPUVA 访问程序、参数和输入/输出 BO。设备用当前 Context 的 GPUVM 两级页表把 GPUVA 译成 VRAM 偏移，取指要求 X，Load 要 R，Store 要 W；同数值地址在另一个 Context 下可能映到别的 BO。GPU 页是 64 KiB，TLB 缓存还须匹配 Context 与映射代次。修改 PTE 后要失效旧 GPU TLB 项，再允许依赖新映射的工作执行；VM_BIND 先做软件预检，但不承诺意外硬件发布失败能完整回滚。源码入口可从 `tgpgpuos/hw/gpgpu/gpgpu_vm.c` 的翻译/失效与 `rscvos/os/src/gpgpu_umd.c` 的 VM_BIND 连着看。
+Kernel 使用 GPUVA 访问程序、参数和输入/输出 BO。设备用当前 Context 的 GPUVM 两级页表把 GPUVA 译成 VRAM 偏移，取指要求 X，Load 要 R，Store 要 W；同数值地址在另一个 Context 下可能映到别的 BO。GPU 页是 64 KiB，TLB 缓存还须匹配 Context 与映射代次。修改 PTE 后要失效旧 GPU TLB 项，再允许依赖新映射的工作执行；VM_BIND 先做软件预检，但不承诺意外硬件发布失败能完整回滚。源码入口可从 `tgpgpuos/hw/gpgpu/gpgpu_vm.c` 的翻译/失效与 `rscvos/os/drivers/gpu/rvos/gpgpu_umd.c` 的 VM_BIND 连着看。
 
 BAR0 控制回调和 BAR2 显存窗口回调都属于同一张卡的 `GPGPUState`，但承担不同工作。CPU 写 BAR0 的 GPUVM 控制寄存器会要求设备清除缓存的地址翻译；CPU 经 BAR2 访问显存 backing，不经过设备执行器的 GPU TLB，也不存在“BAR2 自带一张 TLB”。GPU TLB 缓存的是当前 Context、GPUVA 页到 VRAM 偏移及权限的翻译，供设备侧 RV32 访存复用。
 
-例如同一 Context 的 GPUVA `0x200000` 原先映向 VRAM 偏移 `0x10000`，随后 PTE 改成偏移 `0x50000`；三个地址均按 64 KiB 页对齐。若只写新 PTE，旧 TLB 项仍可能命中 `0x10000`，所以修改映射后还要针对该 Context 和这一页发失效。以 `gpu_vm_range_invalidate(gpu, context_id, 0x200000, 1)` 为例，客体在 `rscvos/os/src/gpgpu_runtime.c` 中先验证范围，再执行如下原代码的完整加锁/发布段；这里省略的是函数前面的参数检查。
+例如同一 Context 的 GPUVA `0x200000` 原先映向 VRAM 偏移 `0x10000`，随后 PTE 改成偏移 `0x50000`；三个地址均按 64 KiB 页对齐。若只写新 PTE，旧 TLB 项仍可能命中 `0x10000`，所以修改映射后还要针对该 Context 和这一页发失效。以 `gpu_vm_range_invalidate(gpu, context_id, 0x200000, 1)` 为例，客体在 `rscvos/os/drivers/gpu/rvos/gpgpu_runtime.c` 中先验证范围，再执行如下原代码的完整加锁/发布段；这里省略的是函数前面的参数检查。
 
 ```c
     flags = spin_lock_irqsave(&vm_mmio_lock);

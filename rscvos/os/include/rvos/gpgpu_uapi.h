@@ -399,8 +399,16 @@ typedef struct {
 } TgpuMemcpy2DAsyncRequest;
 
 /* HOST_ALLOC returns a KMD-created, page-locked user mapping.  REGISTER pins
- * an existing mapping in the no-swap RVOS address space.  The opaque handle
- * remains private to the explicit UMD and CUDA-style facade registries. */
+ * an existing mapping in the no-swap RVOS address space.  A same-task
+ * registration wholly contained in an existing contiguous physical backing
+ * joins that backing across contexts/devices.  Partially overlapping or
+ * page-overlapping noncontiguous registrations are unsupported.  GPU copy
+ * ordering is automatic for joined backings.  Before a CPU read, callers
+ * wait for GPU writes; before a CPU write, they wait for all prior GPU reads
+ * and writes, then exclude conflicting submissions during CPU access.  The
+ * backing/completion tables and each backing's reader frontier are bounded;
+ * exhausted capacity returns BUSY without publishing the new copy.
+ * The opaque handle remains private to the explicit UMD/facade registries. */
 typedef struct {
     u32 version;
     TgpuContext context;

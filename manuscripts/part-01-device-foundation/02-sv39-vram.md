@@ -47,7 +47,7 @@ U01 已经完成 PCI 设备发现和 BAR 地址分配，程序在 `satp=0` 的�
    - `PTE.V=1`：读取当前项的 PPN，得到已有的三级页表地址。
 5. 用 `vpn0` 索引三级页表中的空项，写入叶子 PTE：`PPN=pa/4096`，权限为 `V|R|W`。
 
-这些操作对应 `rscvos/os/src/address.c` 中已有的 `find_pte_create` 和 `PageTable_map`，U02 直接调用它们。
+这些操作对应 `rscvos/os/mm/address.c` 中已有的 `find_pte_create` 和 `PageTable_map`，U02 直接调用它们。
 
 ### Sv39 计算例子
 

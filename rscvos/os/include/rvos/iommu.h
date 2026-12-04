@@ -15,8 +15,9 @@ typedef struct RvosIommuMapping {
     u8 active;
 } RvosIommuMapping;
 
-int rvos_iommu_init(void);
-int rvos_iommu_attach(const PciDevice *device);
+int iommu_register_platform_driver(void);
+int rvos_iommu_attach(const PciDevice *device, u32 ordinal);
+void rvos_iommu_detach(u32 ordinal);
 int rvos_iommu_map(u32 ordinal, u64 physical, u64 bytes, bool device_writes,
                    RvosIommuMapping **mapping, u64 *iova);
 int rvos_iommu_unmap(RvosIommuMapping *mapping);

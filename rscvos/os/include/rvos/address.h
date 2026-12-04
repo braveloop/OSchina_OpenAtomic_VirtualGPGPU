@@ -93,6 +93,7 @@ void frame_alloctor_init();
 void kvminit();
 void kvminithart();
 PhysPageNum kalloc(void);
+void kfree_page(PhysPageNum page);
 int dma_alloc_pages(u32 order, DmaBuffer *buffer);
 void dma_free_pages(DmaBuffer *buffer);
 #if RVOS_IOMMU_FIXTURE

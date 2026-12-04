@@ -462,7 +462,7 @@ cd "$ROOT"
 find examples/tutorial manuscripts website -type f \
     ! -name '*.pyc' ! -name '*.log' ! -path '*/__pycache__/*' \
     ! -path '*/build/*' | LC_ALL=C sort >"$files"
-printf '%s\n' README.md Items_tobe_optimized.md GPU_operator_optimized.md \
+printf '%s\n' README.md \
     scripts/run-rvosgpgpu.sh \
     scripts/compare-qwen-hidden.sh \
     scripts/sync-tutorial-server.sh \
@@ -470,7 +470,7 @@ printf '%s\n' README.md Items_tobe_optimized.md GPU_operator_optimized.md \
 LC_ALL=C sort -u -o "$files" "$files"
 while IFS= read -r path; do
     case "$path" in
-        examples/tutorial/*|manuscripts/*|website/*|README.md|Items_tobe_optimized.md|GPU_operator_optimized.md|scripts/run-rvosgpgpu.sh|scripts/compare-qwen-hidden.sh|scripts/sync-tutorial-server.sh|skills/rvosgpgpu-engineering/references/test-failure-ledger.md) ;;
+        examples/tutorial/*|manuscripts/*|website/*|README.md|scripts/run-rvosgpgpu.sh|scripts/compare-qwen-hidden.sh|scripts/sync-tutorial-server.sh|skills/rvosgpgpu-engineering/references/test-failure-ledger.md) ;;
         *) echo "refusing path: $path" >&2; exit 1 ;;
     esac
     test -f "$path" || { echo "missing source: $path" >&2; exit 1; }
@@ -677,7 +677,7 @@ with (state / 'operation.lock').open('a+') as lock:
     }
     tutorial_scope = (lambda name: name.startswith(
         ('examples/tutorial/', 'manuscripts/', 'website/')) or name in {
-        'README.md', 'Items_tobe_optimized.md', 'GPU_operator_optimized.md',
+        'README.md',
         'scripts/run-rvosgpgpu.sh',
         'scripts/compare-qwen-hidden.sh',
         'scripts/sync-tutorial-server.sh',

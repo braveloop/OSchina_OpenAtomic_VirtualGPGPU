@@ -31,9 +31,8 @@ extern void __restore(TrapContext *next);
 extern void __switch(TaskContext *current_task_cx_ptr,TaskContext* next_task_cx_ptr );
 
 /* timer.c */
-#define TIMER_TIMEBASE_HZ 10000000ULL
 #define TIMER_TICKS_PER_SEC 100ULL
-void sbi_set_timer(uint64_t stime_value);
+int timer_configure_from_dt(void);
 void timer_init();
 void set_next_trigger();
 extern uint64_t get_time_us();

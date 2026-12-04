@@ -190,11 +190,11 @@ def main():
             source = source_digest(
                 ["shared/riscv_iommu_abi.h",
                  "scripts/run-iommu-strict-fixtures.py",
-                 "rscvos/os/src/iommu.c" if family == "prod" else
+                 "rscvos/os/drivers/iommu/riscv_iommu.c" if family == "prod" else
                  "examples/tutorial/reference/kernel/iommu.c",
                  "rscvos/os/Makefile" if family == "prod" else
                  "examples/tutorial/build.py",
-                 "rscvos/os/src/main.c" if family == "prod" else
+                 "rscvos/os/init/main.c" if family == "prod" else
                  "examples/tutorial/support/tu_main.c"])
             boot(family, mode, name, firmware, qemu)
             print(f"IOMMU STRICT EXPECTED_FAILSTOP_PASS case={name} "

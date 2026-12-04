@@ -882,7 +882,7 @@ reset 静止边界。并且跨页 DMA 如果前一页可写、
 
 ### CQ 失败时的严格停止
 
-本项目生产路径的 `rscvos/os/src/iommu.c` 与 U05 reference 的
+本项目生产路径的 `rscvos/os/drivers/iommu/riscv_iommu.c` 与 U05 reference 的
 `examples/tutorial/reference/kernel/iommu.c`
 各有编译守卫的失效失败探针；正常构建的 mode 为 0，
 不会提交探针命令。mode 1 在 map 写好叶项和占用位后、
@@ -896,8 +896,8 @@ if (iommu_queue(0xffU, 0) == 0)
     iommu_failstop("strict illegal command returned success");
 printk("IOMMU STRICT INJECT mode=%d cqcsr=%x cmd_ill=%d\n",
        RVOS_IOMMU_STRICT_MODE,
-       mmio_read32(RV_IOMMU_BASE + RV_IOMMU_REG_CQCSR),
-       !!(mmio_read32(RV_IOMMU_BASE + RV_IOMMU_REG_CQCSR) & (1U << 10)));
+       mmio_read32(iommu_regs_base + RV_IOMMU_REG_CQCSR),
+       !!(mmio_read32(iommu_regs_base + RV_IOMMU_REG_CQCSR) & (1U << 10)));
 ```
 
 这段来自生产 `strict_inject` 的实际 CQ 故障触发点，

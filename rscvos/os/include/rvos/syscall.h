@@ -13,6 +13,11 @@ uint64_t __SYSCALL(size_t syscall_id, reg_t arg1, reg_t arg2, reg_t arg3);
 #define __NR_gpu 452
 #define __NR_task_barrier 453
 #define __NR_gpu_stats 454
+#define GPU_WAIT_SHARED_HOST_HOLD 1U
+#define GPU_WAIT_SHARED_HOST_SNAPSHOT 2U
+#define GPU_WAIT_SHARED_HOST_RELEASE 3U
+#define GPU_WAIT_SHARED_HOST_FORCE_PREPUB_ERROR 4U
+#define GPU_WAIT_SHARED_HOST_FORCE_SUBMIT_ERROR 5U
 
 
 

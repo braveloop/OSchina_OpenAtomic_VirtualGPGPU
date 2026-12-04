@@ -2,7 +2,7 @@
 
 [![Project docs: 12 parts](https://img.shields.io/badge/Project%20docs-12%20parts-2ea44f)](manuscripts/start.md) [![license: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE) [![Star on Gitee](https://img.shields.io/badge/Star-Gitee?logo=gitee&style=social)](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU)
 
-**简体中文** · [从这里开始](#从这里开始) · [本项目目录](#内容目录) · [本地阅读](#本地构建)
+**简体中文** · [从这里开始](#从这里开始) · [章节目录](#内容目录) · [仓库结构](#仓库结构) · [本地阅读](#本地构建)
 
 > **阅读与实践**
 >
@@ -10,34 +10,34 @@
 > - **本地阅读网站**：[构建步骤](#本地构建) · [网站依赖](website/requirements.txt)
 > - **完整系统**：[QEMU qtest](#配套计算与实验) · [Qwen 资产](model-assets/README.md) · [构建与运行](#完整系统构建与运行)
 
-本项目以 2026 QEMU Camp GPGPU 方向实验为原型，在 QEMU RISC-V RV64 平台上构建了由 RVOS 管理 1–6 个 GPGPU 软件 PCI 设备的系统。一次用户请求经 Runtime、Driver 接口和内核驱动提交，由设备执行，再经 fence、IRQ 和任务唤醒返回；每卡独立的 context、内存对象、地址空间与完成时间线限定资源归属。
+本项目源于 2026 QEMU Camp GPGPU 实验，在 QEMU RV64 平台上由 RVOS 管理 1–6 个软件 PCI GPU。请求经 Runtime、Driver 和内核驱动提交，设备完成后通过 fence、IRQ 唤醒任务。每卡独立管理 context、内存、地址空间与完成时间线。
 
 ## 从这里开始
 
-先在仓库页面切换到 **`tutorial/gpgpu-os` 分支并直接 Fork**，该分支就是后续自主实现使用的起点，克隆后沿 `examples/tutorial/development/` 累计完成 U00–U60，不需要修改主仓的生产实现。
+在仓库页面切换到 **`tutorial/gpgpu-os` 分支并 Fork**，克隆后沿 `examples/tutorial/development/` 完成 U00–U60。
 
 ```bash
 git clone --branch tutorial/gpgpu-os <你的-fork-URL> virtual-gpgpu
 cd virtual-gpgpu
 ```
 
-然后阅读[项目文档入口](manuscripts/start.md#从这里开始)，在 Ubuntu 24.04 中从 U00 开始。仓库已包含 RVOS、QEMU 软件设备、固定测试和逐章实现目录，第一条命令是：
+在 Ubuntu 24.04 中阅读[项目文档入口](manuscripts/start.md#从这里开始)，从 U00 开始：
 
 ```bash
 make -C examples/tutorial run UNIT=00
 ```
 
-默认使用 `PROFILE=development`。随后按 [U01](manuscripts/part-01-device-foundation/01-pci-enumeration.md) 到 U60 的顺序扩展 `development/`；`tests/` 固定每章输入与结果，`support/` 提供启动、链接和共享 ABI，61 个程序沿同一棵源码树累计前进。`PROFILE=reference` 可运行同一组固定程序，用于对照预期行为。
+默认使用 `PROFILE=development`。61 个程序沿同一棵 `development/` 源码树从 U00 累计到 U60。[固定测试](examples/tutorial/tests/)记录每章输入与结果，`support/` 提供启动、链接和共享 ABI。`PROFILE=reference` 运行同一组固定测试，对照预期行为。
 
 ## 适合谁读
 
-具备 C 语言或 RISC-V 基础的读者，可以通过本仓库追踪一次请求从 RVOS 用户任务到 GPGPU 软件设备、再返回任务的全过程。本项目全部运行在 QEMU RISC-V RV64 虚拟平台上，不依赖物理 GPU。正文从 PCI 设备发现、驱动对象管理和 GPUVA 地址翻译逐步展开到异步提交与完成顺序，除真实 Qwen 门禁章节外，其余内容无需准备模型资产。
+具备 C 或 RISC-V 基础即可追踪 RVOS 用户任务与软件 GPU 的请求路径。实验运行在 QEMU RV64 平台上，无需物理 GPU。正文从 PCI 设备发现、驱动对象管理和 GPUVA 地址翻译讲到异步提交与完成。除真实 Qwen 门禁章节外，无需模型资产。
 
-U00 是环境准备；十二个部分包含第 01–61 章，其中第 06 章专门说明 QEMU GPGPU C-model，不分配程序 UNIT，其余 60 章分别对应 U01–U60。内容从 PCI、VRAM、命令环、IOMMU 和 RV32 SIMT 开始，逐步进入 Context、GPUVA、Managed 内存、VM_BIND、异步队列、Graph、多卡通信、时间线与模型周期观测、算子和六卡 Qwen 分片。配套程序章节给出源码位置、固定输入、运行命令和验收标记；第 06 章用于理解设备侧实现边界。
+U00 准备环境，十二个部分含第 01–61 章。第 06 章讲解 QEMU GPGPU C-model，不分配 UNIT，其余 60 章对应 U01–U60。内容涵盖 PCI、VRAM、命令环、IOMMU、RV32 SIMT、Context、GPUVA、Managed 内存、异步队列、Graph、多卡通信与六卡 Qwen 分片。程序章节给出源码、输入、命令和验收标记。
 
 ## 内容目录
 
-十二个单元按依赖顺序排列；每个入口指向该单元的首篇正文，后续章节在文档站导航中继续阅读。
+各单元入口指向首篇正文，后续章节见文档站导航。
 
 <table align="center">
   <thead><tr><th align="center">单元</th><th align="center">主题</th><th align="center">核心问题</th></tr></thead>
@@ -59,7 +59,7 @@ U00 是环境准备；十二个部分包含第 01–61 章，其中第 06 章专
 
 ## 配套计算与实验
 
-章节中的计算从 [U01](manuscripts/part-01-device-foundation/01-pci-enumeration.md) 的 PCI 高地址窗口、[U02](manuscripts/part-01-device-foundation/02-sv39-vram.md) 的 VRAM 区间和 [U03](manuscripts/part-01-device-foundation/03-ring-dma-irq.md) 的 DMA 开始。
+可从 [U01 的 PCI 窗口](manuscripts/part-01-device-foundation/01-pci-enumeration.md)、[U02 的 VRAM](manuscripts/part-01-device-foundation/02-sv39-vram.md) 和 [U03 的 DMA](manuscripts/part-01-device-foundation/03-ring-dma-irq.md) 开始实验。
 
 ```bash
 # 在开发版分支发布并 fork 后，把 URL 换成你自己的 fork
@@ -75,13 +75,13 @@ cd rvos-gpgpu
 
 `smoke` 不需要模型资产，完成时打印 `RVOSGPGPU_SMOKE_PASS device=17/17 kmd=11/11 managed=11/11 simt=21/21`。
 
-完整系统运行需要 Qwen2-0.5B-Instruct 模型资产，准备方法见[模型资产说明](model-assets/README.md)。准备好后，可先用下面的命令检查文件：
+完整系统需按[模型资产说明](model-assets/README.md)准备 Qwen2-0.5B-Instruct，再检查文件：
 
 ```bash
 python3 scripts/prepare-qwen-assets.py --check
 ```
 
-通过时会打印 `QWEN_ASSETS_PASS`。随后按[完整系统构建与运行](#完整系统构建与运行)启动 Qwen 回归。
+通过标记为 `QWEN_ASSETS_PASS`，随后运行[完整系统回归](#完整系统构建与运行)。
 
 ## 本地构建
 
@@ -109,6 +109,10 @@ python3 website/build_site.py --serve
 
 `deps` 安装构建依赖和 tokenizer 环境，`build` 构建 QEMU 与 RVOS 固件，`run` 启动完整回归。成功标记分别为 `RVOSGPGPU_BUILD_PASS` 和 `RVOSGPGPU_RUN_PASS`。
 
+也可从[示例目录的正式系统入口](examples/tutorial/README.md#正式系统入口)执行同一构建与运行链：`make -C examples/tutorial formal DEVICES=6`。
+
+`tgpgpuos/` 是仓库维护的 QEMU 10.2.50 源码。正式系统用 `Makefile.rvosgpgpu` 构建 RISC-V softmmu 和 Linux user。配套程序用 `examples/tutorial/qemu_build.py` 从同一源码生成单元配置。两者共享源码与离线依赖，正式系统构建 GPGPU 设备，配套程序构建 tu-device，产物各自独立。
+
 ### 常用运行选项与 Trace
 
 ```bash
@@ -126,7 +130,7 @@ RVOSGPGPU_MODEL_CLOCK_HZ=500000000 ./rvosgpgpu.sh run
 
 ## 系统架构与驱动栈
 
-用户程序通过 `rscvos/os/lib/` 的用户态接口进入 `sys_gpu`，内核的 `gpgpu_umd.c` 管理 context、BO、GPUVA、Stream、Event 和 Graph 等对象。KMD（Kernel-Mode Driver，内核驱动）核对对象所属 context 与访问权限，再将命令写入 command ring，并通过 doorbell 通知 QEMU 设备。设备完成后，fence 和 IRQ 把完成身份交回 RVOS，等待任务才可以继续读取结果；这条路径也是章节与实验共同追踪的主线。
+用户程序通过 `rscvos/userspace/lib/` 的用户态接口进入 `sys_gpu`，内核的 `rscvos/os/drivers/gpu/rvos/gpgpu_umd.c` 管理 context、BO、GPUVA、Stream、Event 和 Graph 等对象。KMD（Kernel-Mode Driver，内核驱动）核对对象所属 context 与访问权限，再将命令写入 command ring，并通过 doorbell 通知 QEMU 设备。设备完成后，fence 和 IRQ 把完成身份交回 RVOS，等待任务才可以继续读取结果。这条路径也是章节与实验共同追踪的主线。设备发现可沿 [设备树解析](rscvos/os/drivers/device-tree/fdt.c)、[公共设备核心](rscvos/os/drivers/base/core.c)、[platform 绑定](rscvos/os/drivers/base/platform.c)、[ECAM 控制器绑定](rscvos/os/drivers/pci/controller/pci_platform.c)、[PCI 枚举](rscvos/os/drivers/pci/pci.c) 和 [GPU PCI probe](rscvos/os/drivers/gpu/rvos/gpu_pci_driver.c) 顺序查阅。
 
 Runtime 为设备提供隐式 primary context，Driver 接口让应用显式管理 current context；若已有 Driver current，普通 Runtime 调用会使用它。GraphExec 将实例化后的命令保存为 IB（Indirect Buffer，间接命令缓冲区），提交时由 command ring 引用。Compute 与 Copy 各有独立的 ring 和 seqno/fence 时间线，Stream 与 Event 依赖约束跨命令的提交与完成顺序。
 
@@ -135,6 +139,10 @@ Runtime 为设备提供隐式 primary context，Driver 接口让应用显式管�
 ## 内存管理与多设备执行
 
 每个 GPU context 拥有独立的设备虚拟地址空间；BO（内存对象）经 GPUVA（设备虚拟地址）和 VM_BIND 风格映射事务供设备访问。CPU 使用 Sv39 页表，GPU 使用自己的页表，驱动分别管理两侧的映射与访问权。单设备 Managed 内存以 64 KiB 块在 guest RAM 与设备 VRAM 之间排他迁移；GPU 缺页时，相关 warp 等待 KMD 搬运数据并发布映射，再由 `RESUME` 重试故障指令。
+
+同一 RVOS 任务可在不同 GPU Context 中注册同一块物理连续的 pinned host RAM；Host handle 仍归各自 Context，被完整包含的物理别名共用 backing。KMD 按 backing 为各卡 Copy 安排依赖：新 H2D 读等待先前写，新 D2H 写等待先前读写；同步拷贝与 Graph Host Copy 也遵循此顺序。最后一个 Context 引用撤销后，KMD 才回收该 backing；已有共享物理页与非连续注册重叠时拒绝注册，独立的非连续注册仍可走暂存拷贝。普通 CPU 读写不自动加入 GPU 完成点：CPU 读前等 GPU 写，CPU 写前等此前所有 GPU 读写，并在访问期间排除有冲突的新提交。机制见[第34章正式工程对照](manuscripts/part-06-asynchronous-runtime/34-host-pinning.md)。
+
+KMD 的共享 host RAM 记录最多 128 个 backing、512 个完成点，每个 backing 最多保留 32 个未完成读取；容量耗尽时新拷贝返回 `BUSY`，不会发布半个请求。成功完成的记录可在容量紧张时回收，失败记录保留错误状态直到相应 backing 销毁。此机制只约束经 KMD 提交的拷贝，不提供普通 CPU 访问的自动一致性。
 
 Qwen2-0.5B-Instruct 的 24 层可分到 6 个虚拟 GPGPU 设备，每卡四层顺序执行，并各自保存权重、KV 缓存与 GraphExec。相邻分片经 pinned host-staged transport 以 D2H/H2D 交接 hidden，末卡将 next token 显式回送首卡。Trace 可导出 Chrome/Perfetto 时间线，用于观察提交、完成与跨卡交接。
 
@@ -180,19 +188,25 @@ host-thread current stack 由 RVOS `Task` 承载。
 | --- | --- |
 | [manuscripts/](manuscripts/start.md) | 十二个单元的正文、源码解释与程序入口 |
 | [website/](website/requirements.txt)、[conf.py](website/conf.py) | Furo 阅读站的依赖、样式与导航 |
-| [rscvos/os/src/](rscvos/os/src/) | RVOS Task、Trap、KMD，以及 `gpgpu_umd.c` 的内核对象服务 |
-| [rscvos/os/lib/](rscvos/os/lib/) | 用户态 Runtime 与 Driver 接口、跨设备传输 |
-| [rscvos/os/user/](rscvos/os/user/) | 用户程序、接口回归与 Qwen 应用 |
-| [rscvos/os/gpu-kernels/](rscvos/os/gpu-kernels/) | 软件设备执行的 RV32 汇编核 |
+| [examples/tutorial/tests/](examples/tutorial/tests/) | U00–U60 的固定输入、GPU 程序与验收用例 |
+| [rscvos/os/arch/riscv/boot/](rscvos/os/arch/riscv/boot/) | pflash loader、OpenSBI domain 启动代码与设备树；RVOS 启动配置见 [rscvos_sbi.dts](rscvos/os/arch/riscv/boot/dts/rscvos_sbi.dts) |
+| [rscvos/os/arch/riscv/kernel/](rscvos/os/arch/riscv/kernel/) 与 [init/](rscvos/os/init/) | S 态入口、Trap、上下文切换、链接脚本与 `os_main` |
+| [rscvos/os/kernel/](rscvos/os/kernel/) 与 [mm/](rscvos/os/mm/) | Task、syscall、调度及 Sv39 内存管理 |
+| [rscvos/os/drivers/](rscvos/os/drivers/) | 设备树解析、platform/PCI 枚举、PLIC、IOMMU、SBI、计时器和 RVOS GPGPU 驱动 |
+| [rscvos/os/drivers/gpu/rvos/](rscvos/os/drivers/gpu/rvos/) | PCI GPU 驱动、KMD/UMD 对象服务、GPUVA、VRAM 与 Runtime 提交；[kernels/](rscvos/os/drivers/gpu/rvos/kernels/) 存放 RV32 汇编核 |
+| [rscvos/os/drivers/gpu/rvos/tests/](rscvos/os/drivers/gpu/rvos/tests/) | RVOS 驱动侧 DMA、算子与预加载自检 |
+| [rscvos/userspace/](rscvos/userspace/) 与 [lib/](rscvos/userspace/lib/) | 用户程序、Qwen 应用、用户态 Runtime 与 Driver 接口 |
 | [tgpgpuos/hw/gpgpu/](tgpgpuos/hw/gpgpu/) | QEMU PCI 设备、GPUVM、SIMT 与 Host Fast |
 | [tgpgpuos/tests/qtest/](tgpgpuos/tests/qtest/) | 四组设备机制 qtest 的用例 |
 | [shared/](shared/gpgpu_abi.h) | KMD 与 QEMU 设备共用的 wire ABI |
 | [scripts/](scripts/) | 依赖、资产、构建、运行与检查脚本 |
 | [model-assets/](model-assets/README.md) | 模型来源、资产校验与分发边界 |
 
+启动时，[ROM Loader](rscvos/os/arch/riscv/boot/loader/start.s) 把 DTB 放入客体内存，OpenSBI 将它的地址交给 [`os_main`](rscvos/os/init/main.c)。[`drivers/device-tree/fdt.c`](rscvos/os/drivers/device-tree/fdt.c) 校验并保存 DTB；进入 Sv39 后，[驱动初始化](rscvos/os/init/driver.c) 实例化根节点的子设备与一级 `simple-bus` 的子设备，依次注册 PLIC、IOMMU、ECAM 和 GPU 驱动。[`ecam_probe()`](rscvos/os/drivers/pci/controller/pci_platform.c) 核对已绑定的供应者、映射根总线 ECAM，再由 [`pci_host_probe()`](rscvos/os/drivers/pci/pci.c) 探测 BAR、分配地址并发布 PCI 设备。公共设备核心把注册成功、单设备 probe 错误和成功绑定分别记录；GPU 的 [`gpu_probe()`](rscvos/os/drivers/gpu/rvos/gpu_pci_driver.c) 完成资源检查、IOMMU 与 IRQ 初始化后才发布设备序号并开启总线主控。
+
 ## 参与贡献
 
-配套章节和工程实现持续修订。可在 [Gitee 问题页](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/issues)指出具体章节或源码位置，附根仓版本、输入、复现命令、预期结果与实际输出；提出改法时，也请说明它如何改变对象归属、完成条件或实验结论。
+在 [Gitee 问题页](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/issues)报告章节或源码位置，并附版本、复现命令、预期与实际结果。修改机制时说明对象归属和完成条件。
 
 - **修正错误**：发现 [U02](manuscripts/part-01-device-foundation/02-sv39-vram.md) 的 BAR 映射/VRAM 分配断言，或 [U06](manuscripts/part-02-simt-execution/07-rv32-simt.md) 的 GPU 程序数值解释与源码不符，可附原文位置和对应代码、日志。
 - **改进说明**：若 [U01](manuscripts/part-01-device-foundation/01-pci-enumeration.md) 的 BAR 地址或 [U03](manuscripts/part-01-device-foundation/03-ring-dma-irq.md) 的完成条件难以衔接，可指出缺失的前提并给出具体改写。
@@ -201,7 +215,7 @@ host-thread current stack 由 RVOS `Task` 承载。
 - **改进阅读站**：调整[站点配置](website/conf.py)或[阅读样式](website/_static/tutorial.css)时，核对章节导航、代码块与窄屏页面的实际呈现。
 - **组织翻译**：以[简体中文正文](manuscripts/start.md)为来源，先在问题页说明覆盖章节、依据的源码版本与维护方式，避免译文与实验条件脱节。
 
-项目文档正文维护在 `manuscripts/`，网站从同一批文件构建；修改文档后请核对目录链接与站点导航。实验结论应附能复核的输入和最终标记。欢迎加入 OpenAtomic VirtualGPGPU 项目讨论群，交流章节实现、GPGPU OS 机制、运行问题与后续贡献。
+`manuscripts/` 是正文与网站的共同来源，修改后请检查导航。实验结论应附输入和验收标记。欢迎加入 OpenAtomic VirtualGPGPU 项目讨论群。
 <p align="center"><img src=".github/assets/openatomic-virtualgpgpu-group.svg" alt="OpenAtomic VirtualGPGPU 项目讨论群二维码" width="420"></p>
 
 ## 许可

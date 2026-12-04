@@ -1,7 +1,7 @@
 /* Historical user-level observation fixture, not an S01 implementation. */
 #include "tutorial.h"
 
-/* rscvos/os/lib/app.c exports this wrapper; syscall.h does not declare it. */
+/* rscvos/userspace/lib/app.c exports this wrapper; syscall.h does not declare it. */
 uint64_t syscall(size_t id, reg_t arg1, reg_t arg2, reg_t arg3);
 
 int tutorial_lesson_01(void)

@@ -244,7 +244,7 @@
     {
       "document": "part-01-device-foundation/01-pci-enumeration.md",
       "ordinal": 3,
-      "sha256": "f0880527d24b57717a7d8f897c6209b27cb9ac988ebb03e20606b13cb20666c4",
+      "sha256": "aa55827401d996a5737916a602a34ffc1f3553348f1acbb91046591fe4966be1",
       "kind": "historical",
       "path": "kernel/pci.c",
       "part": 1,
@@ -409,7 +409,7 @@
       "sha256": "60947447f5bf235a9038eb0dda06b2e3b2194c98391808c92dab160158e27ae7",
       "kind": "current",
       "path": "examples/tutorial/support/tu_contract.h",
-      "source_line": 30
+      "source_line": 52
     },
     {
       "document": "part-01-device-foundation/02-sv39-vram.md",
@@ -534,14 +534,14 @@
     {
       "document": "part-01-device-foundation/03-ring-dma-irq.md",
       "ordinal": 7,
-      "sha256": "2f2c622cddda266aa357981d5aa6683faac06f4a77a63e220faeda1e1a4c95c3",
+      "sha256": "fb3133d057f41a2a88d5c6939863c8f6fbd5b3725fcf853a1ceade047c8dbdb6",
       "kind": "schematic",
       "reason": "PLIC 中断源与平台 context 配置示意，不对应覆盖源码。"
     },
     {
       "document": "part-01-device-foundation/03-ring-dma-irq.md",
       "ordinal": 8,
-      "sha256": "cb06b3cc856e5c4f53f6b7eea7d4125e700247e7139c0c3d0158043e8b4e6d52",
+      "sha256": "b730504ac946fec7a7d139a0de97e734c1d9dc8b3ff7dac03d74111b06270828",
       "kind": "schematic",
       "reason": "PLIC 从 INTx 通知到设备 ACK 和 complete 的流程示意，不对应覆盖源码。"
     },
@@ -1075,10 +1075,10 @@
     {
       "document": "part-01-device-foundation/05-iommu-dma-faults.md",
       "ordinal": 24,
-      "sha256": "1866432e54b0c0d872ea0ba9154d172c5dbbb93e0f7f3a6e455fdcd93f57f2db",
+      "sha256": "c51e5153eaef2ff876a93e0c1761c2c9ca67795491a64a9e3bfad5005bc45d24",
       "kind": "current",
-      "path": "rscvos/os/src/iommu.c",
-      "source_line": 91
+      "path": "rscvos/os/drivers/iommu/riscv_iommu.c",
+      "source_line": 94
     },
     {
       "document": "part-01-device-foundation/05-iommu-dma-faults.md",
@@ -1100,55 +1100,104 @@
       "sha256": "b78d5028d5e1fb4c9ebaeb2ef0c53c8c5b46436594d9ded8f8a7545bcac05434",
       "kind": "current",
       "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
-      "source_line": 1743
+      "source_line": 1752
     },
     {
       "document": "part-02-simt-execution/06-gpgpu-c-model.md",
       "ordinal": 2,
-      "sha256": "f2d85f4e95a7c22ed7449c98acafc75b7868926e891fe95c903dad17e1c299e2",
+      "sha256": "ecb7922b5f7c4bc01f18cb4e0febd9e581d9e46fa640ba8cc6f5899e46d7b562",
       "kind": "current",
-      "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
-      "source_line": 496
+      "path": "rscvos/os/drivers/gpu/rvos/gpgpu_umd.c",
+      "source_line": 6488
     },
     {
       "document": "part-02-simt-execution/06-gpgpu-c-model.md",
       "ordinal": 3,
-      "sha256": "b069395e33539ea621af7d192d37af6b8e24e65ed56793a616977a7128e41846",
-      "kind": "current",
-      "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
-      "source_line": 730
+      "sha256": "7d11448fe28ca3dcb83a2be656d0b3514f02a000f8e84cb1dc761b32781f0e1a",
+      "kind": "schematic",
+      "reason": "内置 Kernel 首次上传、缓存复用和 Stream 执行依赖的流程示意，合并了多个函数中的步骤。"
     },
     {
       "document": "part-02-simt-execution/06-gpgpu-c-model.md",
       "ordinal": 4,
-      "sha256": "4bade9e846f9a2f43d3c81dfacf6d0ff6dfbd729f018a1500fedde2505327eb3",
+      "sha256": "6634b33e6c4fd597c6e46b7b63ea75c362de22700a9c63ef885a99aa03ff7ccd",
       "kind": "current",
-      "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
-      "source_line": 231
+      "path": "rscvos/os/drivers/gpu/rvos/gpgpu_runtime.c",
+      "source_line": 1275
     },
     {
       "document": "part-02-simt-execution/06-gpgpu-c-model.md",
       "ordinal": 5,
-      "sha256": "7e7214c19ed94dd23f819fa5c848b511d7070eb6893bfd90a526c088a29703a1",
+      "sha256": "8a8d72cbc8169b257ad33241ba2f75b0a1bf38652c4bfd81e0a277adf2fc24af",
       "kind": "current",
-      "path": "tgpgpuos/hw/gpgpu/gpgpu_core.c",
-      "source_line": 808
+      "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
+      "source_line": 503
     },
     {
       "document": "part-02-simt-execution/06-gpgpu-c-model.md",
       "ordinal": 6,
-      "sha256": "f0928e7804ad527006a415094110f6abb6fa80a72418c5b8af7deeca153dd891",
-      "kind": "current",
-      "path": "tgpgpuos/hw/gpgpu/gpgpu_trace.c",
-      "source_line": 473
+      "sha256": "03b7de6afbf1887814d6e92d47467be0d506b322e81e107d060d7cd33bacb8db",
+      "kind": "schematic",
+      "reason": "H2D 与 D2H 数据方向示意，箭头和 QEMU 暂存节点是跨函数概念说明。"
     },
     {
       "document": "part-02-simt-execution/06-gpgpu-c-model.md",
       "ordinal": 7,
-      "sha256": "3bd898e5f3b6245334861caf1006ea5656ee1139c54b6007705bfc841615aaf5",
+      "sha256": "74253ddc1b8772529f3731cd0fb744f114091c6c9bc660aabf0900f2761d4ea9",
       "kind": "current",
-      "path": "tgpgpuos/hw/gpgpu/gpgpu_trace.c",
-      "source_line": 567
+      "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
+      "source_line": 722
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 8,
+      "sha256": "19dea7f0fb6c3c1237b0efa45617ca3ff89176dd31d492f72b61503fd393d822",
+      "kind": "schematic",
+      "reason": "RAM 与 VRAM 副本值的教学例子，数值 10 和 20 不来自固定源码或测试输出。"
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 9,
+      "sha256": "4bade9e846f9a2f43d3c81dfacf6d0ff6dfbd729f018a1500fedde2505327eb3",
+      "kind": "current",
+      "path": "tgpgpuos/hw/gpgpu/gpgpu.c",
+      "source_line": 232
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 10,
+      "sha256": "dedc3a99ee3a6bfffbe1459364c9960106f1e2096b574e660dcc8571589d3e1d",
+      "kind": "schematic",
+      "reason": "AVX2 八列累加示意，省略正式 `fast_gemv_tile_avx2_64_kblock` 的 64 列分块、对齐分支与尾列处理。"
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 11,
+      "sha256": "aad149750940f5a3a995bc46bb8df559fa8d1408dbe523f274066f263ad8076d",
+      "kind": "current",
+      "path": "rscvos/os/drivers/gpu/rvos/gpgpu_runtime.c",
+      "source_line": 426
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 12,
+      "sha256": "140d0d2f482fc264904ea8b55758594b3c5ecfabe60a9d4c5f5968b87d61d74e",
+      "kind": "schematic",
+      "reason": "GPUVM 范围失效的跨客体驱动与设备回调流程示意，非单一连续源码。"
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 13,
+      "sha256": "3ddeaf348cda8236c4827bd42ac8298c0eb78d007e1156792a69c144f9b07e6f",
+      "kind": "schematic",
+      "reason": "Managed 块 CPU/GPU 缺页迁移与访问权交接流程示意，跨多个处理函数。"
+    },
+    {
+      "document": "part-02-simt-execution/06-gpgpu-c-model.md",
+      "ordinal": 14,
+      "sha256": "ce93cf6b26edcd129eaad507a61a7fbac1cdda76a077d397b269934b987428d3",
+      "kind": "schematic",
+      "reason": "向量加应用的 H2D、DISPATCH、D2H 和 Fence 依赖流程示意，非程序输出。"
     },
     {
       "document": "part-02-simt-execution/07-rv32-simt.md",
@@ -4464,6 +4513,22 @@
       "reason": "development 单卡与六卡复现命令；不对应可覆盖的源码文件。"
     },
     {
+      "document": "part-06-asynchronous-runtime/34-host-pinning.md",
+      "ordinal": 26,
+      "sha256": "5b77821b39602a250c561d25d52ef90c39830138bb6d9310177ed73b0ee6d047",
+      "kind": "current",
+      "path": "rscvos/os/drivers/gpu/rvos/gpgpu_umd.c",
+      "source_line": 1510
+    },
+    {
+      "document": "part-06-asynchronous-runtime/34-host-pinning.md",
+      "ordinal": 27,
+      "sha256": "b8bc1992caa3f6244c184c51385b2408ee0a66936785f827327ceaf882283c35",
+      "kind": "current",
+      "path": "rscvos/os/drivers/gpu/rvos/gpgpu_umd.c",
+      "source_line": 1405
+    },
+    {
       "document": "part-07-copy-engines/35-pitched-copies.md",
       "ordinal": 1,
       "sha256": "94da8fb7218e7053ffa6ac00222ba6ef86097fb02a7201ac7b62422def8dc631",
@@ -7042,7 +7107,7 @@
       "sha256": "ec280b0dbc3ecca119a18c7ecadc34c07e0b6745dcce098902b11fa2923cc26c",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 105
+      "source_line": 108
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7050,7 +7115,7 @@
       "sha256": "d54843ec11afeb1a3df1131e982011c9fcb2cda17585c88ee423d44ffc78b577",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 148
+      "source_line": 151
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7058,7 +7123,7 @@
       "sha256": "8605b8802f4cd64139556cf9cae1a5e80485c195f019a5150bf883c546551cdb",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 590
+      "source_line": 605
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7066,7 +7131,7 @@
       "sha256": "8b953176aef06492c3d2188b5446fffe04d588a83a1912d2d6a997781b0a34fe",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 633
+      "source_line": 648
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7074,7 +7139,7 @@
       "sha256": "c2c62f205db90aeb3f9d30d3c86b56457d22b13e255f7f82a835d9e1e4cba3cd",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 676
+      "source_line": 691
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7082,7 +7147,7 @@
       "sha256": "d6298d48de092c2dada5df397f2de136714526fc0121a846dba26d7280c418ba",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 770
+      "source_line": 787
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7090,7 +7155,7 @@
       "sha256": "20a73073dc5a6ab7cc45221e1cf4d63df27104121f2c091a44f6fb7d4322a6d4",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 813
+      "source_line": 830
     },
     {
       "document": "part-09-multicard-observability/47-timeline-tracing.md",
@@ -7253,7 +7318,7 @@
     {
       "document": "part-09-multicard-observability/48-cycle-tracing.md",
       "ordinal": 16,
-      "sha256": "3550ea689502164f6092994c820f065e8d39e5254b59f8381592bc74780b82b3",
+      "sha256": "21852f83851d32bac5085344cdb18e538e412f61259703bdcc43e121c1751cee",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
       "source_line": 55
@@ -7261,18 +7326,18 @@
     {
       "document": "part-09-multicard-observability/48-cycle-tracing.md",
       "ordinal": 17,
-      "sha256": "5a77753e7987893cc63ada350d8697fdfc0d5df328daff3509efdaa8ce67f9d6",
+      "sha256": "ede089e592d8ccf084d69c4a2379378a6e1fdcd5bf2338cf2c1284fe2b9a22c6",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 220
+      "source_line": 223
     },
     {
       "document": "part-09-multicard-observability/48-cycle-tracing.md",
       "ordinal": 18,
-      "sha256": "5fd0792d0f587652b57cc11e376f5f5345a468a6b91aa1077498a93ecc81c537",
+      "sha256": "cc2c66adb2b47220d1f9771e83887cdf2b199d5b2866c5374f8b8855cb208209",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 319
+      "source_line": 326
     },
     {
       "document": "part-09-multicard-observability/48-cycle-tracing.md",
@@ -7280,7 +7345,7 @@
       "sha256": "540f861bde736b48fde5ea9aa63ee0d890c7b7043dbbbb6a4aac859fd2bc5124",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 768
+      "source_line": 785
     },
     {
       "document": "part-09-multicard-observability/48-cycle-tracing.md",
@@ -9409,7 +9474,7 @@
       "sha256": "b0dfcef4efe2a8acd3b75af069a2e550d5e6c0c8a2af9a08f25023db6a2b2bdb",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 780
+      "source_line": 797
     },
     {
       "document": "part-12-integrated-system/61-integrated-system-workload.md",
@@ -9417,7 +9482,7 @@
       "sha256": "8f890e70b8636bdc6f083b9d724a38c7235050247ee3eebb9dc20436dd88d2c3",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 810
+      "source_line": 827
     },
     {
       "document": "part-12-integrated-system/61-integrated-system-workload.md",
@@ -9425,7 +9490,7 @@
       "sha256": "fb86199ee00436a1c2b73a167cfb96636e72ca2706d1b4952e12cbd866fb5b81",
       "kind": "current",
       "path": "scripts/export-gpgpu-trace.py",
-      "source_line": 840
+      "source_line": 857
     },
     {
       "document": "part-12-integrated-system/61-integrated-system-workload.md",
@@ -9465,7 +9530,7 @@
     {
       "document": "preparation.md",
       "ordinal": 2,
-      "sha256": "640d5f22dae9bfac3790f773d633c4e0904f35c3a7678c6e595d544fe379f9fe",
+      "sha256": "185f92f45a465bce136ebd3c18093ca118ad38428d67871910317a40e6e21689",
       "kind": "schematic",
       "reason": "dts 命令、输出或状态示意；不对应可覆盖的源码文件。"
     },
@@ -9541,7 +9606,7 @@
     {
       "document": "preparation.md",
       "ordinal": 12,
-      "sha256": "cece03d22a9ec1b1cfd692c1c18c90df247689202a046bbb09cdccdaca769242",
+      "sha256": "d2eb5f9bd9b1b439c5f06267919b8073a1894424bab4d29c944b657854157d48",
       "kind": "schematic",
       "reason": "text 命令、输出或状态示意；不对应可覆盖的源码文件。"
     },

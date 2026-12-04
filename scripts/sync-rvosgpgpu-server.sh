@@ -387,7 +387,7 @@ if find . -name .git -o -name .gitmodules | grep -q .; then
     echo 'ERROR: Git metadata exists before ${action}' >&2
     exit 101
 fi
-mkdir -p rscvos/os/user/bin '$REMOTE_STATE/logs'
+mkdir -p '$REMOTE_STATE/logs'
 log='$REMOTE_STATE/logs/$log_name'
 set +e
 set -o pipefail

@@ -35,10 +35,12 @@ typedef struct GpuTraceNodeList {
 } GpuTraceNodeList;
 
 GpuDevice *gpu_device_get(u32 ordinal);
+GpuDevice *gpu_device_probe_slot(u32 ordinal);
 u32 gpu_device_count(void);
 u32 gpu_device_ordinal(const GpuDevice *device);
 
-int gpu_init(GpuDevice *device, const PciDevice *pci);
+int gpu_init(GpuDevice *device, const PciDevice *pci, u32 ordinal);
+void gpu_probe_cleanup(GpuDevice *device);
 int gpu_enable_async_ring(GpuDevice *device);
 int gpu_vm_system_init(GpuDevice *device);
 int gpu_vm_context_program(GpuDevice *device, u32 context_id, u64 root, u32 generation,
@@ -120,6 +122,9 @@ void test_float_ops(void);
 void test_gemm(void);
 int gpu_scheduler_wait_selftest(void);
 void gpu_delay_next_async_batch(GpuDevice *device, u32 nanoseconds);
+#if RVOS_SHARED_HOST_FIXTURE
+u64 gpu_umd_shared_host_test_control(u64 action, u64 user_ptr, u64 mask);
+#endif
 int gpu_umd_syscall(u32 operation, u64 user_request, size_t request_size);
 
 #endif

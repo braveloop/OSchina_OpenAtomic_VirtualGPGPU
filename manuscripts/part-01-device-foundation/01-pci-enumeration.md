@@ -6,7 +6,7 @@
 
 ## 本单元的可运行结果
 
-U01 沿用 U00 的启动环境，让 RVOS 发现 QEMU 虚拟 GPGPU 并分配 BAR 地址。PCI 配置空间保存设备身份和资源信息，BAR 保存设备窗口的起始地址和属性。内核通过 ECAM 读写配置，探测窗口容量后分配并写回物理地址。单卡和六卡测试检查设备数量与地址分配。
+U01 沿用 U00 的启动环境，让 RVOS 发现 QEMU 虚拟 GPGPU 并分配 BAR 地址。PCI 配置空间保存设备身份和资源信息，BAR 保存设备窗口的起始地址和属性。内核通过 ECAM 读写配置，探测窗口容量后分配并写回物理地址。单卡和六卡测试检查设备数量与地址分配。正式 RVOS 在 Sv39 启用后，先绑定 PLIC 与 IOMMU，再由 `ecam_probe` 核对供应者并调用 `pci_host_probe` 扫描根总线；BAR 分配与 PCI 设备发布完成后，`gpu_probe` 才按设备 ID 绑定 GPU。注册成功与 probe 成功分别记录，故障卡不占已绑定设备序号。本单元的 ECAM 地址取自 `support/tu_contract.h`。
 
 从内核发现设备到访问设备窗口，可以按下面四步理解：
 
@@ -141,7 +141,7 @@ PCI BAR 的“大小”不是任意写个数字给 guest；设备定义 MemoryRe
 
 ## ECAM地址构造
 
-`rscvos/os/include/rvos/pci.h` 给出 `PCIE_ECAM_BASE=0x30000000`，当前扫描 bus 0、device 0..31，先看 function 0 的 vendor。vendor 为 `0xffff` 表示此位置没有可用设备，于是跳过；若 header type 的多功能位为 1，才继续探 function 1..7。发现 `0x1234:0x1337` 时，`tu_pci_discover` 把 BDF、identity 与后续 BAR 信息写入调用者提供的 `TuPciDevice[]`。
+`examples/tutorial/support/tu_contract.h` 给出本章固定的 `PCIE_ECAM_BASE=0x30000000`，当前扫描 bus 0、device 0..31，先看 function 0 的 vendor。vendor 为 `0xffff` 表示此位置没有可用设备，于是跳过；若 header type 的多功能位为 1，才继续探 function 1..7。发现 `0x1234:0x1337` 时，`tu_pci_discover` 把 BDF、identity 与后续 BAR 信息写入调用者提供的 `TuPciDevice[]`。
 
 下面开始给出 `development/kernel/pci.c` 的全部代码，四块依 `part=1/4` 到 `4/4` 原样拼接并以换行分隔，替换原来只返回零的 TODO 文件；不要在四块之间插入文中的解释文字。第一块包含完整 ECAM 访问与对齐辅助函数，后面三块分别探测 BAR、分配地址和枚举设备。标记只包住可写入源文件的代码，后续固定测试节选不会进入源文件。
 
@@ -153,8 +153,8 @@ PCI BAR 的“大小”不是任意写个数字给 guest；设备定义 MemoryRe
 ```c
 #include "tu_contract.h"
 
-/* S01 deliberately implements ECAM/BAR discovery instead of calling RVOS's
- * production pci_find_devices().  The early board scans bus zero only. */
+/* S01 implements its own ECAM/BAR discovery; the production path uses
+ * DT-backed pci_host_probe().  This fixed board scans bus zero only. */
 static volatile u8 *tu_cfg(u8 bus, u8 dev, u8 function, u16 offset)
 {
     return (volatile u8 *)(PCIE_ECAM_BASE + ((u64)bus << 20) +

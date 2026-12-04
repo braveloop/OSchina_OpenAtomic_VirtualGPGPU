@@ -13,16 +13,13 @@ import sys
 import tempfile
 import time
 
+from build import qemu_files
+
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "build/tutorial-system/real-model"
 EXPECTED = [108386, 6313, 104139, 111728, 103929, 101037, 11319, 151645]
-INPUT_DIRS = (ROOT / "rscvos/os", ROOT / "rscvos/boot", ROOT / "rscvos/trusted_domain",
-              ROOT / "rscvos/dts", ROOT / "rscvos/opensbi-1.2",
-              ROOT / "rscvos/qemu-8.0.2/dtc",
-              ROOT / "rscvos/qemu-8.0.2/ui/keycodemapdb",
-              ROOT / "rscvos/qemu-8.0.2/tests/fp/berkeley-softfloat-3",
-              ROOT / "rscvos/qemu-8.0.2/tests/fp/berkeley-testfloat-3",
-              ROOT / "tgpgpuos", ROOT / "tgpgpuos/subprojects/packagefiles",
+INPUT_DIRS = (ROOT / "rscvos/os", ROOT / "rscvos/userspace",
+              ROOT / "rscvos/opensbi-1.2",
               ROOT / "shared")
 INPUT_FILES = (ROOT / "rscvos/build.sh", ROOT / "rvosgpgpu.sh",
                ROOT / "scripts/build-rvosgpgpu.sh",
@@ -33,11 +30,13 @@ INPUT_FILES = (ROOT / "rscvos/build.sh", ROOT / "rvosgpgpu.sh",
                ROOT / "scripts/compare-qwen-hidden.sh",
                ROOT / "scripts/export-gpgpu-trace.py",
                ROOT / "examples/tutorial/real_model_gate.py",
+               ROOT / "examples/tutorial/build.py",
+               ROOT / "examples/tutorial/qemu_build.py",
                ROOT / "examples/tutorial/Makefile",
                ROOT / "tgpgpuos/Makefile.rvosgpgpu",
                ROOT / "model-assets/SHA256SUMS")
-SKIP_PARTS = {"build", "output", "logs", "cache", "__pycache__", ".git",
-              "subprojects", ".venv", "pyvenv"}
+SKIP_PARTS = {"build", "output", "logs", "cache", "bin", "packagecache",
+              ".wraplock", "__pycache__", ".git", ".venv", "pyvenv"}
 SOURCE_SUFFIXES = {".c", ".h", ".S", ".s", ".py", ".sh", ".mk",
                    ".dts", ".dtsi", ".ld", ".lds", ".json", ".txt",
                    ".inc", ".in", ".toml"}
@@ -45,6 +44,10 @@ SOURCE_SUFFIXES = {".c", ".h", ".S", ".s", ".py", ".sh", ".mk",
 
 def source_fingerprint():
     paths = set(INPUT_FILES)
+    qemu_root = ROOT / "tgpgpuos"
+    paths.update(path for path in qemu_files()
+                 if path != qemu_root / "GNUmakefile" and
+                 not SKIP_PARTS.intersection(path.relative_to(qemu_root).parts))
     for directory in INPUT_DIRS:
         paths.update(path for path in directory.rglob("*") if path.is_file()
                      and not SKIP_PARTS.intersection(path.relative_to(directory).parts)
@@ -312,7 +315,7 @@ def main():
             name: {"path": str(path), "sha256": sha256(path)} for name, path in (
                 ("firmware", ROOT / "rscvos/output/fw/fw.bin"),
                 ("qemu", ROOT / "tgpgpuos/build/qemu-system-riscv64"),
-                ("tgpuqwen", ROOT / "rscvos/os/user/bin/tgpuqwen"))}
+                ("tgpuqwen", ROOT / "rscvos/userspace/bin/tgpuqwen"))}
         for cards in ([args.devices] if performance or args.devices == 1 else [1, 6]):
             metadata["runs"].append(run_case(cards, directory.name, directory,
                                               trace, performance))

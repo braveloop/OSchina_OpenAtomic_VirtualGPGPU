@@ -1,6 +1,8 @@
 #ifndef RVOS_SBI_H__
 #define RVOS_SBI_H__
 
+#include <rvos/types.h>
+
 enum sbi_ext_id {
 	SBI_EXT_0_1_SET_TIMER = 0x0,
 	SBI_EXT_0_1_CONSOLE_PUTCHAR = 0x1,
@@ -24,6 +26,10 @@ enum sbi_ext_time_fid {
 	SBI_EXT_TIME_SET_TIMER = 0,
 };
 
+enum sbi_ext_base_fid {
+	SBI_EXT_BASE_PROBE_EXT = 3,
+};
+
 #define SBI_FID_SET_TIMER		SBI_EXT_TIME_SET_TIMER
 /* sbi 返回结构体*/
 struct sbiret {
@@ -33,8 +39,7 @@ struct sbiret {
 
 void sbi_console_putchar(int ch);
 int sbi_console_getchar(void);
-
-
-
+int sbi_services_probe(void);
+int sbi_set_timer(uint64_t stime_value);
 
 #endif  

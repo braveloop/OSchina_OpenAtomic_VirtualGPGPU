@@ -245,8 +245,8 @@ def check_dependencies():
     missing = [name for name in required if shutil.which(name) is None]
     if missing:
         raise SystemExit("missing build tools: " + ", ".join(missing))
-    for path in (OS / "os.ld", QEMU_SOURCE / "configure",
-                 RSCVOS / "boot/start.s", HERE / "stages.json"):
+    for path in (OS / "arch/riscv/kernel/os.ld", QEMU_SOURCE / "configure",
+                 OS / "arch/riscv/boot/loader/start.s", HERE / "stages.json"):
         if not path.is_file():
             raise SystemExit(f"missing source dependency: {path}")
 
@@ -291,14 +291,21 @@ def source_paths(stage, profile, table):
         sources += [HERE / item for item in stage["user_tests"]]
     sources += [HERE / profile / item for item in
                 stage["device_modules"] + stage["device_headers"]]
-    sources += [HERE / "support/tu_contract.h", OS / "os.ld",
-                HERE / "stages.json", HERE / "build.py",
+    sources += [HERE / "support/tu_contract.h", HERE / "support/tu_device_abi.h",
+                OS / "arch/riscv/kernel/os.ld",
+                HERE / "stages.json", HERE / "build.py", HERE / "run.py",
                 HERE / "qemu_build.py", HERE / "curriculum_contract.py",
                 HERE / "curriculum_migration.json"]
     if int(stage["id"]) >= 46:
         sources.append(HERE / "support/tu_trace.h")
+    if stage["id"] == "46":
+        sources += [HERE / "trace_fixture.py",
+                    ROOT / "scripts/export-gpgpu-trace.py"]
+    if stage["id"] == "47":
+        sources += [HERE / "cycle_fixture.py",
+                    ROOT / "scripts/export-gpgpu-trace.py"]
     if stage.get("real_model_gate"):
-        sources += [HERE / "real_model_gate.py", HERE / "run.py"]
+        sources.append(HERE / "real_model_gate.py")
     sources += [HERE / item for item in stage.get("shared_headers", [])]
     for path in sources:
         if not path.is_file():
@@ -328,10 +335,10 @@ def source_tree_files(base):
 
 def input_manifest(stage, profile, table):
     files = sorted(set(source_paths(stage, profile, table)) |
-                   {RSCVOS / "boot/start.s", RSCVOS / "boot/boot.lds",
-                    RSCVOS / "trusted_domain/startup.s",
-                    RSCVOS / "trusted_domain/link.lds",
-                    RSCVOS / "dts/rscvos_sbi.dts",
+                   {OS / "arch/riscv/boot/loader/start.s", OS / "arch/riscv/boot/loader/boot.lds",
+                    OS / "arch/riscv/boot/trusted_domain/startup.s",
+                    OS / "arch/riscv/boot/trusted_domain/link.lds",
+                    OS / "arch/riscv/boot/dts/rscvos_sbi.dts",
                     ROOT / "shared/gpgpu_abi.h",
                     ROOT / "shared/gpgpu_trace.h",
                     ROOT / "shared/riscv_iommu_abi.h",
@@ -372,15 +379,15 @@ def boot_components(work):
     low.mkdir(parents=True, exist_ok=True)
     trusted.mkdir(parents=True, exist_ok=True)
     command(CROSS + "gcc", "-x", "assembler-with-cpp", "-c",
-            RSCVOS / "boot/start.s", "-o", low / "start.o")
-    command(CROSS + "gcc", "-nostdlib", "-T", RSCVOS / "boot/boot.lds",
+            OS / "arch/riscv/boot/loader/start.s", "-o", low / "start.o")
+    command(CROSS + "gcc", "-nostdlib", "-T", OS / "arch/riscv/boot/loader/boot.lds",
             "-Wl,--gc-sections", low / "start.o", "-o", low / "fw.elf")
     command(CROSS + "objcopy", "-O", "binary", "-S", low / "fw.elf",
             low / "fw.bin")
     command(CROSS + "gcc", "-x", "assembler-with-cpp", "-c",
-            RSCVOS / "trusted_domain/startup.s", "-o", trusted / "start.o")
+            OS / "arch/riscv/boot/trusted_domain/startup.s", "-o", trusted / "start.o")
     command(CROSS + "gcc", "-nostdlib", "-T",
-            RSCVOS / "trusted_domain/link.lds", "-Wl,--gc-sections",
+            OS / "arch/riscv/boot/trusted_domain/link.lds", "-Wl,--gc-sections",
             trusted / "start.o", "-o", trusted / "fw.elf")
     command(CROSS + "objcopy", "-O", "binary", "-S",
             trusted / "fw.elf", trusted / "fw.bin")
@@ -390,7 +397,7 @@ def boot_components(work):
     sbi = sbi_output / "platform/rscvos/firmware/fw_jump.bin"
     dtb = boot / "rscvos_sbi.dtb"
     command("dtc", "-I", "dts", "-O", "dtb", "-o", dtb,
-            RSCVOS / "dts/rscvos_sbi.dts")
+            OS / "arch/riscv/boot/dts/rscvos_sbi.dts")
     return low / "fw.bin", dtb, sbi, trusted / "fw.bin"
 
 
@@ -810,7 +817,7 @@ def build_kernel(stage, profile, table, work):
                        "-Wl,--undefined=__restore",
                        "-Wl,--undefined=__switch"]
     command(CROSS + "gcc", *link_flags,
-            "-T", OS / "os.ld", f"-Wl,-Map={work / 'os.map'}",
+            "-T", OS / "arch/riscv/kernel/os.ld", f"-Wl,-Map={work / 'os.map'}",
             "-o", elf, *[item["object"] for item in object_map])
     audit_fixed_test_wiring(stage, object_map, elf, work)
     if stage.get("user_tests", []):

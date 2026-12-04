@@ -6,7 +6,37 @@
 
 可回放的完整源码由正文中标记的 `tu-source` 整文件块与 `tu-source-file` 下载共同组成；后一种文件只记录该章实际新增或修改的目标，新建目标须原本不存在，替换前校验前驱与新版本的 SHA-256。没有源码增量的章节明确标为 `tu-source-unchanged`。其余聚焦代码块用于阅读当前参考树中的函数或说明机制，不能拼接覆盖累计文件。逐章回放必须从空白阶段 profile 顺序重建，不能把最终 `reference/` 或读者尚未完成的 `development/` 整树复制成历史答案。
 
+[构建器](build.py) 按 [单元清单](stages.json) 选取 [开发版](development/kernel/boot.c) 或 [对照版](reference/kernel/boot.c) 的阶段源码，并复用 [RVOS 启动装载器](../../rscvos/os/arch/riscv/boot/loader/start.s)、[设备树](../../rscvos/os/arch/riscv/boot/dts/rscvos_sbi.dts) 和内核基础源。[QEMU 构建器](qemu_build.py) 从仓库维护的 [QEMU 10.2.50](../../tgpgpuos/README.md) 构建独立的 `tu-device` 配置。[固定测试](tests/kernel/stage00.c) 存放在 `tests/`，入口和合同代码存放在 `support/`。[`tu_contract.h`](support/tu_contract.h) 固定 ECAM、IRQ 与时基参数，正式 RVOS 则从设备树发现平台配置。
+
 Ubuntu 24.04 需要 RISC-V 交叉编译器、`make`、`dtc`、`ninja` 和 Python 3；`./rvosgpgpu.sh deps` 可准备工程依赖。U00 不需要 Qwen 权重或物理 GPU。
+
+## 正式系统入口
+
+完成环境和[模型资产](../../model-assets/README.md)准备后，可从仓库根目录调用根目录的正式构建与运行脚本。`formal` 复用生产 RVOS 驱动、QEMU GPGPU 设备和 Qwen 负载，运行 U00–U60 的章节程序仍使用 `run UNIT=NN`。
+
+```bash
+make -C examples/tutorial formal DEVICES=1
+make -C examples/tutorial formal DEVICES=6
+RVOSGPGPU_TRACE=1 make -C examples/tutorial formal DEVICES=6
+```
+
+`DEVICES` 省略时沿用 `RVOSGPGPU_DEVICE_COUNT` 环境变量，若也未设置则正式脚本默认六卡。Trace 等正式运行环境变量会原样传入，命令和产物见[完整系统构建与运行](../../README.md#完整系统构建与运行)。
+
+### 驱动源码位置
+
+正式系统从设备树读取平台资源，驱动核心完成设备与驱动匹配，PCI GPU 随后绑定。`os_main` 在内核地址空间启用后调用 `rvos_driver_init`，按 PLIC、IOMMU、ECAM 主桥、GPU 驱动的顺序注册。用户库和应用经 GPU UAPI 进入内核。下表给出源码入口，便于沿完整路径阅读。
+
+| 正式系统源码 | 入口与职责 |
+|---|---|
+| [fdt.c](../../rscvos/os/drivers/device-tree/fdt.c) | `of_open`、`of_next_device` 读取 DTB 节点。 |
+| [core.c](../../rscvos/os/drivers/base/core.c)、[platform.c](../../rscvos/os/drivers/base/platform.c) | `device_register`、`driver_register` 与 `of_platform_populate` 发布设备并匹配驱动。 |
+| [main.c](../../rscvos/os/init/main.c)、[driver.c](../../rscvos/os/init/driver.c) | `os_main` 调用 `rvos_driver_init`，让供应设备先于 ECAM 主桥绑定。 |
+| [plic.c](../../rscvos/os/drivers/irqchip/plic.c)、[riscv_iommu.c](../../rscvos/os/drivers/iommu/riscv_iommu.c) | 注册中断控制器与 IOMMU 平台驱动，供 PCI 中断和 DMA 使用。 |
+| [pci_platform.c](../../rscvos/os/drivers/pci/controller/pci_platform.c)、[pci_ecam.c](../../rscvos/os/drivers/pci/controller/pci_ecam.c)、[pci.c](../../rscvos/os/drivers/pci/pci.c) | 解析主桥资源、映射 ECAM，`pci_host_probe` 枚举设备、分配 BAR。 |
+| [gpu_pci_driver.c](../../rscvos/os/drivers/gpu/rvos/gpu_pci_driver.c)、[gpgpu_umd.c](../../rscvos/os/drivers/gpu/rvos/gpgpu_umd.c) | `gpu_probe` 绑定每卡 KMD 状态，`gpu_umd_syscall` 处理 GPU UAPI。 |
+| [syscall.c](../../rscvos/os/kernel/syscall.c)、[gpu_runtime.c](../../rscvos/userspace/lib/gpu_runtime.c)、[tgpuqwen.c](../../rscvos/userspace/tgpuqwen.c) | 系统调用连接用户库与内核，Qwen 应用通过用户库提交工作。 |
+
+章节 [`tu_contract.h`](support/tu_contract.h) 固定 ECAM、IRQ 与时基，以私有 `TuPciDevice` 保存枚举结果。正式 `PciDevice` 还承载驱动核心状态。章节程序共享 PCI 常量、`PciBar` 和设备 wire ABI 等必要定义，且 [`tu_device_abi.h`](support/tu_device_abi.h) 对每个 UNIT 都进入源指纹。上面的 `formal` 命令进入完整系统，`run UNIT=NN` 进入独立章节程序及固定断言。
 
 ## 第一步：U00
 

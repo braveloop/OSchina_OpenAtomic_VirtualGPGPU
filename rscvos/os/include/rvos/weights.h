@@ -14,7 +14,8 @@ typedef struct GpuDevice GpuDevice;
 #define WEIGHTS_FINAL_NORM_OFFSET 1976127488ULL
 #define WEIGHTS_LM_HEAD_OFFSET 1976131072ULL
 
-int weights_init(GpuDevice *device, const struct PciDevice *pci);
+int weights_init(GpuDevice *device, const struct PciDevice *pci,
+                 u32 total_gpu_devices);
 u64 weights_base(GpuDevice *device);
 u64 weights_size(GpuDevice *device);
 u64 sincos_base(GpuDevice *device);

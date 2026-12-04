@@ -23,8 +23,16 @@ from chapter_sources import load_chapter_sources
 SOURCE_ROOTS = ("examples/tutorial/reference", "examples/tutorial/tests",
                 "examples/tutorial/support", "examples/tutorial",
                 "scripts", "tgpgpuos/hw/gpgpu", "tgpgpuos/hw/riscv",
-                "rscvos/os/src", "rscvos/os/include", "shared")
-SOURCE_SUFFIXES = {".c", ".h", ".S", ".py", ".sh", ".ld", ".json", ".txt"}
+                "rscvos/os/arch/riscv/boot", "rscvos/os/arch/riscv/kernel",
+                "rscvos/os/init", "rscvos/os/kernel", "rscvos/os/mm",
+                "rscvos/os/lib", "rscvos/os/drivers/base",
+                "rscvos/os/drivers/device-tree", "rscvos/os/drivers/pci",
+                "rscvos/os/drivers/irqchip", "rscvos/os/drivers/iommu",
+                "rscvos/os/drivers/firmware", "rscvos/os/drivers/clocksource",
+                "rscvos/os/drivers/gpu/rvos", "rscvos/os/include",
+                "rscvos/os/scripts", "rscvos/userspace", "shared")
+SOURCE_SUFFIXES = {".c", ".h", ".S", ".s", ".py", ".sh", ".ld",
+                   ".lds", ".dts", ".json", ".txt"}
 HISTORICAL = re.compile(
     r"<!-- tu-source unit=(\d{2}) path=([A-Za-z0-9_./-]+) "
     r"mode=replace part=(\d+)/(\d+) -->"

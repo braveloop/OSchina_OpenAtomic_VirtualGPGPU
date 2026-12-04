@@ -959,6 +959,8 @@ def boot_components(work):
 
 `examples/tutorial` 已可运行与主仓相同的正式 Qwen2-0.5B-Instruct，并输出 prefill、decode 和端到端 tok/s。入口是 [Makefile 的 `qwen-perf` 目标](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/blob/tutorial/gpgpu-os/examples/tutorial/Makefile#L18)，由 [real_model_gate.py](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/blob/tutorial/gpgpu-os/examples/tutorial/real_model_gate.py) 的 `main()`、`run_case()` 和 `parse_performance()` 复用正式资产、构建与运行路径。它不编入 U59 的 H=8、vocab=8 私有 Transformer；两条命令分别只测所选拓扑。
 
+需要直接运行完整正式构建与回归时，可在仓库根目录执行 `make -C examples/tutorial formal DEVICES=6`。
+
 ```bash
 make -C examples/tutorial qwen-perf DEVICES=1
 make -C examples/tutorial qwen-perf DEVICES=6

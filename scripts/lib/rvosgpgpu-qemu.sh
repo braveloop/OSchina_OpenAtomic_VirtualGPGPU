@@ -1,34 +1,21 @@
 #!/usr/bin/env bash
 
-ensure_qemu_subproject() {
-    local name=$1 source=$2 patch_dir=${3:-}
-    local target="$ROOT/tgpgpuos/subprojects/$name"
-    if [ ! -f "$target/meson.build" ]; then
-        test -f "$source/meson.build" || {
-            echo "ERROR: missing offline QEMU subproject: $name" >&2
+prepare_qemu_subprojects() {
+    local name subproject header target
+    # Offline dependencies are tracked in the canonical QEMU source tree.
+    for name in dtc keycodemapdb berkeley-softfloat-3 berkeley-testfloat-3; do
+        test -f "$ROOT/tgpgpuos/subprojects/$name/meson.build" || {
+            echo "ERROR: missing tracked QEMU subproject: $name" >&2
             return 1
         }
-        mkdir -p "$target"
-        cp -a "$source/." "$target/"
-        if [ -n "$patch_dir" ]; then cp -a "$patch_dir/." "$target/"; fi
-        printf 'QEMU_SUBPROJECT_RESTORED name=%s source=%s\n' "$name" "$source"
-    fi
-}
-
-prepare_qemu_subprojects() {
-    ensure_qemu_subproject dtc "$ROOT/rscvos/qemu-8.0.2/dtc"
-    ensure_qemu_subproject keycodemapdb \
-        "$ROOT/rscvos/qemu-8.0.2/ui/keycodemapdb"
-    ensure_qemu_subproject berkeley-softfloat-3 \
-        "$ROOT/rscvos/qemu-8.0.2/tests/fp/berkeley-softfloat-3" \
-        "$ROOT/tgpgpuos/subprojects/packagefiles/berkeley-softfloat-3"
-    ensure_qemu_subproject berkeley-testfloat-3 \
-        "$ROOT/rscvos/qemu-8.0.2/tests/fp/berkeley-testfloat-3" \
-        "$ROOT/tgpgpuos/subprojects/packagefiles/berkeley-testfloat-3"
+    done
+    # Some transports lose the shared-header links in these two subprojects.
     for subproject in libvhost-user libvduse; do
         for header in atomic.h compiler.h; do
             target="$ROOT/tgpgpuos/subprojects/$subproject/include/$header"
+            if [ -d "$target" ]; then rmdir "$target"; fi
             if [ ! -f "$target" ]; then
+                mkdir -p "$(dirname "$target")"
                 cp "$ROOT/tgpgpuos/include/qemu/$header" "$target"
                 printf 'QEMU_SUBPROJECT_HEADER_RESTORED name=%s header=%s\n' \
                     "$subproject" "$header"

@@ -741,6 +741,58 @@ make -C examples/tutorial run UNIT=33 PROFILE=development DEVICES=6
 
 单卡和六卡分别核对用户页 R/W 权限、PinRecord 引用与整项 CopyJob 的真实结果。异步失败可留下已完成的数据前缀，未完成 lease 要等设备 quiet 后归还。实际标记须由当次运行取得；[U34](../part-07-copy-engines/35-pitched-copies.md) 在同一 Pin、BO 和 Stream 寿命上增加二维行跨度和逐行地址计算。
 
+## 正式工程对照
+
+上述 `tu_pin_*` 固定程序演示 Task USER 页的租用、逐页 GPA 与 CopyJob 归还。正式 RVOS GPGPU 工程在 `rscvos/os/drivers/gpu/rvos/gpgpu_umd.c` 另有 HostAlloc、HostRegister 和跨 Context 共享路径；两套源码各自有明确对象边界。下表把读者在固定程序中学到的“页在 DMA 结束前不能释放”接到正式工程的对象关系。
+
+| 对象 | 所有权与作用 |
+|---|---|
+| `TgpuKmdHostMemory` | 每个 Context 自己的 Host handle、用户 VA、`inflight`、`graph_refs` |
+| `TgpuHostBacking` | 同一 Task 连续物理页的共享身份、附着数、最近 writer 与 readers |
+| `TgpuHostCompletion` | 跨 Stream、跨卡仍稳定的完成点，保留前项索引及终态 |
+
+HostAlloc 在用户 Task 的 Sv39 页表建立 CPU VA 映射，用实际 `2^order` 页数作为 backing 大小，region 的 size 仍是请求字节数。另一个 Context 可以对被这块连续物理区间完整包含的地址显式 HostRegister，得到自己的 handle；同一 Context 的 VA 重叠返回 BUSY，部分物理重叠、跨 Task 或与非连续 pin 页重叠不支持。普通独立非连续注册仍通过 staging 搬运。Host region 满 16 项返回 NO_MEMORY；全局 backing 上限 128 项，completion 上限 512 项，每个 backing 最多保留 32 个未完成 readers，后几种容量耗尽返回 BUSY，且不会发布半个请求。
+
+`rscvos/os/drivers/gpu/rvos/gpgpu_umd.c` 的 `host_backing_detach()` 在最后一个引用撤销时执行以下分支：
+
+```c
+    if (backing->active && backing->attachments &&
+        !--backing->attachments) {
+        for (u32 i = 0; i < backing->reader_count; i++) {
+            host_completion_put_locked(backing->readers[i]);
+        }
+        host_completion_put_locked(backing->last_writer);
+        old = *backing;
+        memset(backing, 0, sizeof(*backing));
+    }
+```
+
+`host_backing_attach()` 增加共享 backing 的附着数；每个 Context 的 handle 仍由自己的 region 表解释。显式 HostFree 在本 region 有 `inflight` 或 `graph_refs`，或分配型 backing 还有导入者时返回 BUSY。ContextDestroy 在自身作业静止后逐项 detach，允许别的 Context 继续保有导入；最后一次 detach 才撤分配型 CPU 映射并释放 DMA 页。已发布工作的 DMA 资源须等自己的 Fence 完成或设备可靠停机，上游依赖出错不能成为提前释放的理由。
+
+H2D 由设备读取主存，D2H 由设备写入主存。对同一 backing，新读只等先前 writer，新写等 writer 与所有未完成 readers；两个早到的读 R0/R1 可以并行，W2 等它们完成，随后 R3/R4/R5 等 W2 完成。这个顺序按整个 backing 保守建立，不承诺不同字节区间并行；依赖引用稳定的 completion 索引，不按设备编号或跨卡 seqno 比大小。ready 检查发现前项失败会使后项终结，后项不会发布 Ring 命令。
+
+`host_access_reserve_locked()` 的完整找槽和失败分支在同一源码文件中，先尝试回收已成功完成的记录：
+
+```c
+    for (u32 attempt = 0; attempt < 2U && !free_index; attempt++) {
+        for (u16 i = 1; i <= TGPU_MAX_HOST_COMPLETIONS; i++) {
+            if (!host_completions[i].active) {
+                free_index = i;
+                break;
+            }
+        }
+        if (!free_index && !attempt) host_prune_success_frontiers_locked();
+    }
+    if (!free_index) {
+        spin_unlock_irqrestore(&host_backing_lock, flags);
+        return TGPU_ERROR_BUSY;
+    }
+```
+
+`host_admission_lock` 串行化跨 Context 的预留到软件队列发布，`host_backing_lock` 保护 backing 和 completion；两把锁都只覆盖短期登记，持锁不等 GPU。每卡另有 `ring_submit_lock` 管本卡 descriptor 与 doorbell，不能凭它推导跨卡主存顺序。成功终态可在容量紧张时回收；第 513 次成功记录可能使用被回收的槽，512 笔真实未完成工作占满时则返回 BUSY。Graph 在 Launch 按 backing 去重，任一 D2H 将该 backing 聚合为 writer，首 work 等图外前项，末 work 标记完成，避免图内自依赖。
+
+普通 CPU load/store 不被上述 GPU Copy 登记自动追踪，也没有新增 cache flush、PTE trap 或 IOMMU 规则。CPU 读主存前须等待已有 GPU 写，CPU 写前须等待已有 GPU 读写，并在 CPU 访问期间排除有冲突的新 GPU 提交。这不是所有 GPUVA 或 BO 的通用自动同步；普通 UAPI 版本和操作形状也未变化，`RVOS_SHARED_HOST_FIXTURE` 下的 HOLD 等控制仅用于编译保护的测试入口。
+
 ## 本章可重放的完整文件增量
 
 本章加入 HostPin 与线性 Copy，沿同一 BO/VM/Stream 引用与 DMA quiet 规则运行；U18 FREE 和先前 Managed 状态仍保留。
