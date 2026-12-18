@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+echo 'TGPU: init second_stage'
+export PATH=/bin:/sbin
+mount -t tmpfs tmpfs /tmp
+mount -t tracefs tracefs /sys/kernel/tracing
+echo "TGPU: Linux on verified NVMe root"
+all_cards() {
+    for card in 0 1 2 3 4 5; do
+        [ -c "/dev/accel/accel$card" ] || return 1
+    done
+}
+if insmod /lib/modules/tgpu.ko && all_cards && /sbin/boot-ok "$1" "$2"; then
+    echo "TGPU: available accelerators"
+    ls -l /dev/accel/
+    if [ "$3" = 2 ]; then
+        echo "TGPU: production guest shell disabled"
+        while :; do sleep 3600; done
+    fi
+    echo "Run tgpu-vec-add [card ordinal] to submit a SIMT kernel."
+else
+    echo "TGPU: accelerator setup or boot confirmation failed"
+    poweroff -f
+    exit 1
+fi
+exec /bin/busybox setsid /bin/busybox cttyhack /bin/sh

@@ -1,26 +1,26 @@
-import json
+"""Build the Furo sidebar from the same links readers use on GitHub."""
 from pathlib import Path
+import sys
 
-project = "OpenAtomic MultiVirtualGPGPU"
-author = "RVOS GPGPU contributors"
-copyright = "2026, RVOS GPGPU contributors"
+from docutils import nodes
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from check_sources import units
+
+project = "VirtualGPGPU"
+author = "VirtualGPGPU contributors"
 language = "zh_CN"
 html_search_language = "zh"
-html_search_options = {"dict": str(Path(__file__).resolve().with_name("search-terms.txt"))}
+html_search_options = {"dict": str(HERE / "search-terms.txt")}
 extensions = ["myst_parser"]
 source_suffix = {".md": "markdown"}
 root_doc = "start"
-manifest = json.loads((Path(__file__).resolve().parents[1] /
-                       "examples/tutorial/stages.json").read_text())
-exclude_patterns = [item["document"] for item in manifest["units"]
-                    if item["status"] == "pending"]
-myst_enable_extensions = ["colon_fence", "deflist", "tasklist"]
 myst_heading_anchors = 4
 html_theme = "furo"
-html_title = "OpenAtomic MultiVirtualGPGPU项目文档"
+html_title = "VirtualGPGPU · RISC-V Linux"
 html_theme_options = {
     "navigation_with_keys": True,
-    "sidebar_hide_name": False,
     "light_css_variables": {
         "color-brand-primary": "#1967d2",
         "color-brand-content": "#175cc0",
@@ -33,12 +33,25 @@ html_theme_options = {
 html_static_path = ["_static"]
 html_css_files = ["tutorial.css"]
 html_show_sourcelink = False
+html_copy_source = False
+
+
+def navigation(app, docname, source):
+    if docname == root_doc:
+        for caption, entries in units(source[0]):
+            paths = "\n".join(link.removesuffix(".md") for _, link in entries)
+            source[0] += (f"\n\n```{{toctree}}\n:hidden:\n:maxdepth: 1\n"
+                          f":caption: {caption}\n\n{paths}\n```\n")
+
+
+def size_diagrams(app, doctree):
+    # Sphinx links scaled images to the original so small screens can zoom.
+    for image in doctree.findall(nodes.image):
+        if (image["uri"].endswith(".svg") and
+                not {"width", "height", "scale"}.intersection(image.attributes)):
+            image["width"] = "100%"
 
 
 def setup(app):
-    # MyST front matter becomes Sphinx's per-document tocdepth metadata.
-    # Furo uses it for the page TOC; the document headings remain intact.
-    def set_page_tocdepth(app, docname, source):
-        source[0] = "---\ntocdepth: 2\n---\n\n" + source[0]
-
-    app.connect("source-read", set_page_tocdepth)
+    app.connect("doctree-read", size_diagrams)
+    app.connect("source-read", navigation)

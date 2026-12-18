@@ -1,7 +1,18 @@
-# Qwen2-0.5B-Instruct assets
+# Qwen2-0.5B-Instruct 模型资产
 
-The RVOS demo uses [`Qwen/Qwen2-0.5B-Instruct`](https://huggingface.co/Qwen/Qwen2-0.5B-Instruct) at immutable revision `c540970f9e29518b1d8f06ab8b24cba66ad77b6d`. The model's license is [Apache License 2.0](LICENSE.Qwen2-0.5B-Instruct), separate from this repository's own license. The six checked-in tokenizer files match this upstream revision byte for byte; generated weights, sincos, and six-card shards are intentionally omitted from Git.
+本目录存放宿主机准备的推理输入。运行向量加、检查启动和采集 RV32 Trace 都不需要这些文件。
 
-On the Ubuntu 24.04 execution machine, install CPU-only `numpy` in the Python environment used for model export, plus `huggingface_hub` for online download and a C compiler. Then run `python3 scripts/prepare-qwen-assets.py` from the repository root, or pass `--snapshot /absolute/path/to/pinned/snapshot` for an already downloaded offline snapshot. The script checks tokenizer and LICENSE identity, reuses `linux-gpgpu-driver/tools/dump_weights.py`, concatenates the embedding, 24 layers, final norm, and transposed tied output head, and regenerates the interleaved 2048×64 sincos table with the original C FP32 operations. It accepts the assets only if both size and SHA256 match `SHA256SUMS`; a conflicting existing file stops the preparation rather than being overwritten.
+## 1. 准备模型
 
-The complete FP32 file is 2,520,669,696 bytes and is split into six physical model files by `scripts/prepare-qwen-shards.sh` before a six-card run. `python3 scripts/prepare-qwen-assets.py --check` verifies installed assets without a download; `./rvosgpgpu.sh smoke` checks the model-free QEMU suites. A full `build` and `run` require the verified files and enough disk and memory for the QEMU/RVOS image and preload.
+在仓库根目录执行 `python3 scripts/model/prepare-qwen-assets.py --check`。如果出现 `QWEN_ASSETS_PASS`，可以直接运行 `make bench`。文件缺失时按[第 26 章](../manuscripts/part-08-inference/26-weights.md)从本地快照转换或下载固定版本。
+
+## 2. 每份文件由谁使用
+
+- `qwen2-0.5b-fp32.bin` 保存整套 FP32 权重。单卡运行用完整文件，六卡运行由[分片脚本](../scripts/model/prepare-qwen-shards.sh)切成 `card0` 至 `card5` 六份。
+- `sincos.bin` 保存旋转位置编码表。驱动给当前 Context 建立只读映射。
+- `tokenizer/` 保存文本和 token ID 的转换材料。测速输入 ID 已写在[客体程序](../tests/linux/qwen.c)中。
+- [SHA256SUMS](SHA256SUMS) 用于校验基础文件。六份分片由脚本逐段对照完整文件，长度相同也要核对内容。
+
+## 3. 校验失败时
+
+先查完整权重，再查出错卡的分片起点和长度，最后核对 QEMU 启动时给该卡指定的文件。分片顺序及复现命令见[第 29 章](../manuscripts/part-08-inference/29-sharding.md)。使用与分发条件见[模型许可](LICENSE.Qwen2-0.5B-Instruct)。

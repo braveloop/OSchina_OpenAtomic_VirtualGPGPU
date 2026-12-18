@@ -1,0 +1,40 @@
+#!/bin/busybox sh
+set -eu
+bb=/bin/busybox
+$bb mount -t devtmpfs devtmpfs /dev
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sysfs /sys
+refuse() {
+    echo "TGPU: root verification failed, refusing startup"
+    $bb poweroff -f
+    exit 1
+}
+for arg in $($bb cat /proc/cmdline); do
+    case "$arg" in
+        tgpu.slot=*) slot=${arg#*=} ;;
+        tgpu.version=*) version=${arg#*=} ;;
+        tgpu.life=*) life=${arg#*=} ;;
+    esac
+done
+case ${slot:-} in
+    0) suffix=a ;;
+    1) suffix=b ;;
+    *) refuse ;;
+esac
+echo 'TGPU: init first_stage'
+i=0
+while [ ! -b /dev/nvme0n1p15 ] && [ "$i" -lt 100 ]; do
+    $bb usleep 100000
+    i=$((i+1))
+done
+/verity "$slot" || refuse
+for name in system vendor product; do
+    target=/root/$name
+    [ "$name" != system ] || target=/root
+    $bb mount -t ext4 -o ro,noload "/dev/mapper/${name}_$suffix" "$target" || refuse
+done
+echo 'TGPU: init policy check'
+read -r board < /root/product/etc/board || refuse
+[ "$board" = tgpu-virt ] && [ -r /root/vendor/lib/modules/tgpu.ko ] || refuse
+for dir in dev sys proc; do $bb mount --move "/$dir" "/root/$dir"; done
+exec /bin/busybox switch_root /root /sbin/init "$slot" "$version" "$life"

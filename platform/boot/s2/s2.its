@@ -1,0 +1,26 @@
+/dts-v1/;
+/ {
+    description = "TGPU authenticated second-stage loader";
+    #address-cells = <1>;
+    images {
+        loader {
+            description = "RV64 S2 with slot, release and AVB key";
+            data = /incbin/("s2.payload");
+            type = "firmware";
+            arch = "riscv";
+            compression = "none";
+            hash-1 { algo = "sha256"; };
+        };
+    };
+    configurations {
+        default = "boot";
+        boot {
+            firmware = "loader";
+            signature-1 {
+                algo = "sha256,rsa3072";
+                key-name-hint = "fit";
+                sign-images = "firmware";
+            };
+        };
+    };
+};

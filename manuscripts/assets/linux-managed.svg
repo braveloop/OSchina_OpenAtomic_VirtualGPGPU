@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 780" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Managed 页在主存和显存之间的两次迁移</title>
+  <desc id="diagram-desc">上排追踪 RV32 缺页、驱动核验、迁入显存和恢复指令。下排追踪应用显式下载、撤销映射、回迁主存和复制给应用。每次迁移使用 BAR0 控制的独立 DMA 入口。</desc>
+  <defs>
+    <marker id="blue-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#315d94"/></marker>
+    <marker id="teal-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#147c79"/></marker>
+    <marker id="red-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#a24a56"/></marker>
+  </defs>
+  <style>
+    text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; fill: #1d3046; }
+    .title { font-size: 26px; font-weight: 700; }
+    .band-title { font-size: 24px; font-weight: 700; }
+    .node-title { font-size: 21px; font-weight: 700; }
+    .body { font-size: 18px; }
+    .small { font-size: 16px; }
+    .edge-label { font-size: 16px; font-weight: 600; fill: #315d94; }
+    .data-label { font-size: 16px; font-weight: 600; fill: #147c79; }
+    .fault-label { font-size: 16px; font-weight: 600; fill: #a24a56; }
+    .command { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#blue-arrow); }
+    .command-join { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .data { fill: none; stroke: #147c79; stroke-width: 3; stroke-dasharray: 8 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#teal-arrow); }
+    .fault { fill: none; stroke: #a24a56; stroke-width: 3; stroke-dasharray: 7 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#red-arrow); }
+    .label-bg { fill: #fff; }
+    .b-node-title { font-size: 22px; font-weight: 700; }
+    .b-body { font-size: 19px; }
+    .b-edge { font-size: 18px; font-weight: 600; fill: #315d94; }
+    .b-data { font-size: 18px; font-weight: 600; fill: #147c79; }
+    .b-fault { font-size: 18px; font-weight: 600; fill: #a24a56; }
+    .b-command { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#blue-arrow); }
+    .b-join { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .b-fault-line { fill: none; stroke: #a24a56; stroke-width: 3; stroke-dasharray: 7 6; marker-end: url(#red-arrow); }
+  </style>
+
+  <rect width="1260" height="780" fill="#fff"/>
+  <text class="title" x="42" y="43" text-anchor="start">B · Managed 内存　同一页如何迁入显存，再回到应用</text>
+  <rect x="28" y="68" width="1204" height="316" rx="14" fill="#f4f8fd" stroke="#9cb9d8" stroke-width="2"/>
+  <text class="band-title" x="54" y="109" text-anchor="start">M　RV32 访问未驻留的页　·　从客体 RAM 迁入 VRAM</text>
+  <rect x="52" y="134" width="262" height="148" rx="14" fill="#fff" stroke="#9cb9d8" stroke-width="2"/>
+  <text class="b-node-title" x="183" y="171" text-anchor="middle">1　指令访问 GPUVA</text>
+  <text class="b-body" x="183" y="205" text-anchor="middle">MANAGED = 1</text>
+  <text class="b-body" x="183" y="234" text-anchor="middle">VALID = 0</text>
+  <text class="b-body" x="183" y="263" text-anchor="middle">记录 token，发 MSI-X</text>
+  <path class="b-command" d="M315 208 h32"/>
+  <rect x="350" y="134" width="262" height="148" rx="14" fill="#fff" stroke="#9cb9d8" stroke-width="2"/>
+  <text class="b-node-title" x="481" y="171" text-anchor="middle">2　核对缺页</text>
+  <text class="b-body" x="481" y="205" text-anchor="middle">tgpu_fault</text>
+  <text class="b-body" x="481" y="234" text-anchor="middle">检查 Context 和代次</text>
+  <text class="b-body" x="481" y="263" text-anchor="middle">查找 BO，核对访问权限</text>
+  <path class="b-command" d="M613 208 h32"/>
+  <rect x="648" y="134" width="262" height="148" rx="14" fill="#fff" stroke="#9cb9d8" stroke-width="2"/>
+  <text class="b-node-title" x="779" y="171" text-anchor="middle">3　H2D 搬运</text>
+  <text class="b-body" x="779" y="205" text-anchor="middle">BAR0 启动 64 KiB DMA</text>
+  <text class="b-body" x="779" y="234" text-anchor="middle">主存 IOVA → 显存偏移</text>
+  <text class="b-body" x="779" y="263" text-anchor="middle">检查 DMA_COMPLETE</text>
+  <path class="b-command" d="M911 208 h32"/>
+  <rect x="946" y="134" width="262" height="148" rx="14" fill="#fff" stroke="#9cb9d8" stroke-width="2"/>
+  <text class="b-node-title" x="1077" y="171" text-anchor="middle">4　重试原指令</text>
+  <text class="b-body" x="1077" y="205" text-anchor="middle">设置驻留位，写有效 PTE</text>
+  <text class="b-body" x="1077" y="234" text-anchor="middle">失效 GPU TLB</text>
+  <text class="b-body" x="1077" y="263" text-anchor="middle">回填 token，写 RESUME</text>
+  <text class="b-fault" x="54" y="324" text-anchor="start">若 token 为零或 Context、代次不符，驱动返回 -ESTALE。身份相符但权限检查或迁入失败时，驱动回填 token 并写 ABORT。</text>
+  <text class="b-body" x="54" y="358" text-anchor="start">RESUME 让等待中的 Warp 继续执行。只有整条计算命令成功结束，设备才会推进完成序号。</text>
+  <rect x="28" y="406" width="1204" height="316" rx="14" fill="#f1f8f7" stroke="#71ada9" stroke-width="2"/>
+  <text class="band-title" x="54" y="447" text-anchor="start">D2H　应用显式调用 tgpuMemcpy　·　从 VRAM 取回计算结果</text>
+  <rect x="52" y="472" width="262" height="148" rx="14" fill="#fff" stroke="#71ada9" stroke-width="2"/>
+  <text class="b-node-title" x="183" y="509" text-anchor="middle">1　定位目标页</text>
+  <text class="b-body" x="183" y="543" text-anchor="middle">tgpu_restore</text>
+  <text class="b-body" x="183" y="572" text-anchor="middle">按请求的偏移和长度</text>
+  <text class="b-body" x="183" y="601" text-anchor="middle">逐页检查驻留位</text>
+  <path class="b-command" d="M315 546 h32"/>
+  <rect x="350" y="472" width="262" height="148" rx="14" fill="#fff" stroke="#71ada9" stroke-width="2"/>
+  <text class="b-node-title" x="481" y="509" text-anchor="middle">2　撤销 GPU 映射</text>
+  <text class="b-body" x="481" y="543" text-anchor="middle">若页仍驻留在 VRAM</text>
+  <text class="b-body" x="481" y="572" text-anchor="middle">清除这一页的 PTE</text>
+  <text class="b-body" x="481" y="601" text-anchor="middle">失效 GPU TLB</text>
+  <path class="b-command" d="M613 546 h32"/>
+  <rect x="648" y="472" width="262" height="148" rx="14" fill="#fff" stroke="#71ada9" stroke-width="2"/>
+  <text class="b-node-title" x="779" y="509" text-anchor="middle">3　D2H 搬运</text>
+  <text class="b-body" x="779" y="543" text-anchor="middle">BAR0 启动 64 KiB DMA</text>
+  <text class="b-body" x="779" y="572" text-anchor="middle">显存偏移 → 主存 IOVA</text>
+  <text class="b-body" x="779" y="601" text-anchor="middle">检查 DMA_COMPLETE</text>
+  <path class="b-command" d="M911 546 h32"/>
+  <rect x="946" y="472" width="262" height="148" rx="14" fill="#fff" stroke="#71ada9" stroke-width="2"/>
+  <text class="b-node-title" x="1077" y="509" text-anchor="middle">4　交给应用</text>
+  <text class="b-body" x="1077" y="543" text-anchor="middle">清驻留位，恢复缺页标记</text>
+  <text class="b-body" x="1077" y="572" text-anchor="middle">失效 GPU TLB</text>
+  <text class="b-body" x="1077" y="601" text-anchor="middle">按请求范围复制给用户</text>
+  <text class="b-data" x="54" y="662" text-anchor="start">若驻留位已经为 0，主存里的内容可直接使用。跳过撤映射和 DMA，驱动从主存复制请求的字节。</text>
+  <text class="b-body" x="54" y="696" text-anchor="start">例　回读 C 的 32 个整数只需 128 字节。若它们所在的页仍驻留在显存，驱动先把完整的 64 KiB 搬回主存。</text>
+  <text class="b-edge" x="630" y="758" text-anchor="middle">上下两条路径都通过 BAR0 的 DMA 寄存器启动迁移，无需向 Copy 环再提交一条命令。</text>
+</svg>

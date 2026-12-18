@@ -2,6 +2,10 @@
 .sidebar-tree .toctree-l1 > a { color: var(--color-brand-primary); font-weight: 650; }
 .sidebar-tree .toctree-l2 > a { color: var(--color-foreground-secondary); }
 .sidebar-tree .toctree-l3 > a { font-size: .92rem; }
+.content article p, .content article li { line-height: 1.8; }
+.content article h1 { font-size: clamp(1.6rem, 3vw, 2.15rem); line-height: 1.4; }
+.content article h2 { font-size: 1.4rem; margin-top: 1.65em; }
+.content code { overflow-wrap: anywhere; }
 .content pre { border-radius: .45rem; }
 .content table { display: block; overflow-x: auto; width: max-content; max-width: 100%; }
 .content h1, .content h2, .content h3 { scroll-margin-top: 1.5rem; }
@@ -24,3 +28,5 @@
   .content { overflow-wrap: anywhere; }
   .content pre { overflow-x: auto; }
 }
+
+.content article a[href$=".svg"] img { cursor: zoom-in; height: auto; }

@@ -1,0 +1,52 @@
+/dts-v1/;
+/ {
+    description = "TGPU next-stage firmware";
+    #address-cells = <1>;
+    images {
+        opensbi {
+            description = "OpenSBI fw_dynamic";
+            data = /incbin/("fw_dynamic.bin");
+            type = "firmware";
+            os = "opensbi";
+            arch = "riscv";
+            compression = "none";
+            load = <0x80100000>;
+            entry = <0x80100000>;
+            hash-1 { algo = "sha256"; };
+        };
+        uboot {
+            description = "U-Boot proper";
+            data = /incbin/("uboot/u-boot-nodtb.bin");
+            type = "standalone";
+            os = "U-Boot";
+            arch = "riscv";
+            compression = "none";
+            load = <0x81200000>;
+            entry = <0x81200000>;
+            hash-1 { algo = "sha256"; };
+        };
+        board {
+            description = "U-Boot control tree with mandatory S2 key";
+            data = /incbin/("control.dtb");
+            type = "flat_dt";
+            arch = "riscv";
+            compression = "none";
+            load = <0x86080000>;
+            hash-1 { algo = "sha256"; };
+        };
+    };
+    configurations {
+        default = "boot";
+        boot {
+            description = "TGPU firmware";
+            firmware = "opensbi";
+            loadables = "uboot";
+            fdt = "board";
+            signature-1 {
+                algo = "sha256,rsa3072";
+                key-name-hint = "spl";
+                sign-images = "firmware", "loadables", "fdt";
+            };
+        };
+    };
+};

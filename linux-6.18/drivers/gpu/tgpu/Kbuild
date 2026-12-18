@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-$(CONFIG_DRM_TGPU) += tgpu.o
+tgpu-y := tgpu_drv.o tgpu_hw.o tgpu_fw.o tgpu_irq.o tgpu_ctx.o tgpu_mem.o \
+          tgpu_gpuvm.o tgpu_queue.o tgpu_fault.o
+ccflags-y += -I$(srctree)/$(src) -I$(srctree)/../userspace/include/abi -I$(obj)
+targets += fw_cert.h
+quiet_cmd_tgpucrt = CERT    $@
+      cmd_tgpucrt = xxd -i -n tgpu_fw_cert $< > $@
+$(obj)/fw_cert.h: certs/tgpu.der FORCE
+	$(call if_changed,tgpucrt)
+$(obj)/tgpu_fw.o: $(obj)/fw_cert.h

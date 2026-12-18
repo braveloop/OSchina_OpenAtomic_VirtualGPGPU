@@ -8,37 +8,16 @@
 **/__pycache__/
 *.py[cod]
 
-# Private documentation is tracked as a Git submodule.  The root repository
-# records only the docs gitlink and never contains docs/*.md contents.
-/logs/
-
 # Large model assets
 /model-assets/qwen2-0.5b-fp32.bin
 /model-assets/qwen2-0.5b-fp32.card*.bin
 /model-assets/sincos.bin
 /model-assets/qwen-assets-*/
-/linux-gpgpu-driver/weights/
 
 # Build directories
-/tgpgpuos/build/
-/tgpgpuos/GNUmakefile
-/rscvos/output/
-/rscvos/opensbi-1.2/build/
-/rscvos/os/gpu-kernel-build/
-/rscvos/userspace/bin/
-/linux-gpgpu-driver/build/
-
-# RVOS/OpenSBI project-local build products.  Do not globally ignore *.bin:
-# QEMU's pc-bios and imported test trees contain required source assets.
-/rscvos/os/*.o
-/rscvos/os/*.elf
-/rscvos/os/*.bin
-/rscvos/os/*.map
-/rscvos/os/*.out
-/rscvos/userspace/*.map
-/rscvos/lowlevelboot/*.o
-/rscvos/lowlevelboot/*.elf
-/rscvos/lowlevelboot/*.bin
+/qemu-10.2.50/build/
+/qemu-10.2.50/GNUmakefile
+/qemu-10.2.50/subprojects/.wraplock
 
 # Native intermediate products outside imported firmware/source fixtures
 *.o
@@ -55,9 +34,11 @@
 *.gcda
 *.gcno
 
-# Build-system state
+# Project build output, including local signing keys
 build/
 build-*/
+
+# Build-system state
 .ninja_*
 build.ninja
 compile_commands.json

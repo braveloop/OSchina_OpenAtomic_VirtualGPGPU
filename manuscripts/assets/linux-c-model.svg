@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 1220" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Linux 与 QEMU 之间的一次 GPGPU 提交</title>
+  <desc id="diagram-desc">Linux 经 BAR2、BAR0、BAR4 写环、发布尾指针、敲门铃。Copy 经 IOMMU 搬运主存数据，Compute 选择 RV32 或 Host Fast。驱动观察完成序号或错误。M 处的 RV32 可恢复缺页见第 15 章。</desc>
+  <defs>
+    <marker id="blue-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#315d94"/></marker>
+    <marker id="teal-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#147c79"/></marker>
+    <marker id="red-arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="userSpaceOnUse"><path d="M1 1 L9 5 L1 9 Z" fill="#a24a56"/></marker>
+  </defs>
+  <style>
+    text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", sans-serif; fill: #1d3046; }
+    .title { font-size: 26px; font-weight: 700; }
+    .band-title { font-size: 24px; font-weight: 700; }
+    .node-title { font-size: 21px; font-weight: 700; }
+    .body { font-size: 18px; }
+    .small { font-size: 16px; }
+    .edge-label { font-size: 16px; font-weight: 600; fill: #315d94; }
+    .data-label { font-size: 16px; font-weight: 600; fill: #147c79; }
+    .fault-label { font-size: 16px; font-weight: 600; fill: #a24a56; }
+    .command { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#blue-arrow); }
+    .command-join { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .data { fill: none; stroke: #147c79; stroke-width: 3; stroke-dasharray: 8 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#teal-arrow); }
+    .fault { fill: none; stroke: #a24a56; stroke-width: 3; stroke-dasharray: 7 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#red-arrow); }
+    .label-bg { fill: #fff; }
+    .b-node-title { font-size: 22px; font-weight: 700; }
+    .b-body { font-size: 19px; }
+    .b-edge { font-size: 18px; font-weight: 600; fill: #315d94; }
+    .b-data { font-size: 18px; font-weight: 600; fill: #147c79; }
+    .b-fault { font-size: 18px; font-weight: 600; fill: #a24a56; }
+    .b-command { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#blue-arrow); }
+    .b-join { fill: none; stroke: #315d94; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .b-fault-line { fill: none; stroke: #a24a56; stroke-width: 3; stroke-dasharray: 7 6; marker-end: url(#red-arrow); }
+  </style>
+
+  <rect width="1260" height="1220" fill="#fff"/>
+  <text class="title" x="42" y="41">A · GPGPU C-model　一次命令如何从 Linux 交给 QEMU</text>
+  <rect x="30" y="65" width="1200" height="210" rx="18" fill="#f4f8fc" stroke="#b9cbe0" stroke-width="2"/>
+  <text class="band-title" x="55" y="104">客体 · Linux 6.18（RV64）</text>
+  <rect x="30" y="320" width="1200" height="845" rx="18" fill="#f6f8fa" stroke="#c4cdd6" stroke-width="2"/>
+  <text class="band-title" x="939" y="360">宿主 · QEMU 进程</text>
+  <rect x="350" y="380" width="565" height="735" rx="18" fill="#f0f8f7" stroke="#73a8a5" stroke-width="2"/>
+  <text class="band-title" x="375" y="414">设备模型</text>
+
+  <!-- The three independent BAR writes meet at command fetch. -->
+  <path class="command" d="M510 230 V425"/>
+  <path class="command" d="M645 230 V425"/>
+  <path class="command" d="M780 230 V425"/>
+  <rect class="label-bg" x="437" y="278" width="146" height="25" rx="4"/><text class="edge-label" x="510" y="297" text-anchor="middle">① BAR2 写环槽</text>
+  <rect class="label-bg" x="579" y="307" width="132" height="25" rx="4"/><text class="edge-label" x="645" y="326" text-anchor="middle">② BAR0 写 TAIL</text>
+  <rect class="label-bg" x="704" y="338" width="152" height="25" rx="4"/><text class="edge-label" x="780" y="357" text-anchor="middle">③ BAR4 敲门铃</text>
+
+  <!-- Valid command branches; the two compute backends are alternatives. -->
+  <path class="command" d="M520 535 V582 H497 V635"/>
+  <path class="command" d="M742 535 V582 H762 V635"/>
+  <rect class="label-bg" x="442" y="578" width="80" height="24" rx="4"/><text class="edge-label" x="482" y="596" text-anchor="middle">COPY</text>
+  <rect class="label-bg" x="696" y="578" width="111" height="24" rx="4"/><text class="edge-label" x="751" y="596" text-anchor="middle">DISPATCH</text>
+  <path class="command-join" d="M762 745 V780 H690 M762 780 H820"/>
+  <path class="command" d="M690 780 V815"/>
+  <path class="command" d="M820 780 V815"/>
+  <rect class="label-bg" x="680" y="753" width="166" height="23" rx="4"/><text class="edge-label" x="763" y="771" text-anchor="middle">按命令选择后端</text>
+
+  <!-- Host memory DMA uses PCI/IOMMU; device memory and GPUVA are separate. -->
+  <path class="data" d="M185 230 V600"/>
+  <path class="data" d="M200 600 V230"/>
+  <rect class="label-bg" x="92" y="443" width="202" height="24" rx="4"/><text class="data-label" x="193" y="462" text-anchor="middle">IOVA 与主存数据</text>
+  <path class="data" d="M315 675 H385"/>
+  <path class="data" d="M385 705 H315"/>
+  <path class="data" d="M497 745 V970"/>
+  <path class="data" d="M513 970 V745"/>
+  <rect class="label-bg" x="516" y="847" width="98" height="24" rx="4"/><text class="data-label" x="565" y="866" text-anchor="middle">显存偏移</text>
+  <path class="data" d="M694 920 V970"/>
+  <path class="data" d="M820 920 V970"/>
+  <rect class="label-bg" x="729" y="935" width="111" height="23" rx="4"/><text class="data-label" x="784" y="953" text-anchor="middle">使用 GPUVA 时</text>
+  <path class="data" d="M650 1017 H610"/>
+  <path class="data" d="M610 1040 H650"/>
+
+  <!-- Completed commands join one success path; fault reporting stays separate. -->
+  <path class="command-join" d="M610 695 H625 V1090 H925 V805"/>
+  <path class="command-join" d="M690 920 V939 H925 M875 865 H925"/>
+  <path class="command" d="M925 805 H960"/>
+  <rect class="label-bg" x="886" y="777" width="81" height="25" rx="4"/><text class="edge-label" x="926" y="796" text-anchor="middle">成功</text>
+  <path class="fault" d="M410 505 H335 V1129 H1072 V1065"/>
+  <rect class="label-bg" x="425" y="1116" width="144" height="24" rx="4"/><text class="fault-label" x="497" y="1134" text-anchor="middle">校验或执行失败</text>
+
+  <!-- Return paths are status reads and conditional interrupts. -->
+  <path class="command" d="M1185 805 H1200 V174 H925"/>
+  <path class="fault" d="M1185 1010 H1215 V201 H925"/>
+  <rect class="label-bg" x="979" y="157" width="180" height="23" rx="4"/><text class="edge-label" x="1069" y="175" text-anchor="middle">MSI-X · 读完成序号</text>
+  <rect class="label-bg" x="979" y="195" width="180" height="23" rx="4"/><text class="fault-label" x="1069" y="213" text-anchor="middle">MSI-X · 读故障状态</text>
+
+  <!-- Twelve named functional nodes, with generous text padding. -->
+  <rect x="70" y="125" width="270" height="105" rx="12" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="node-title" x="205" y="163" text-anchor="middle">客体 RAM</text>
+  <text class="body" x="205" y="194" text-anchor="middle">DMA 缓冲区与应用数据</text>
+
+  <rect x="385" y="120" width="540" height="110" rx="12" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="node-title" x="655" y="159" text-anchor="middle">Linux KMD · tgpu</text>
+  <text class="body" x="655" y="190" text-anchor="middle">管理 BO 和 GPUVA，向 Compute 或 Copy 环提交</text>
+
+  <rect x="60" y="600" width="255" height="140" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="187" y="640" text-anchor="middle">PCI DMA / IOMMU</text>
+  <text class="body" x="187" y="673" text-anchor="middle">每张卡按 IOVA 翻译</text>
+  <text class="small" x="187" y="706" text-anchor="middle">pci_dma_read / write</text>
+
+  <rect x="410" y="425" width="445" height="110" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="632" y="464" text-anchor="middle">读取环槽，校验命令</text>
+  <text class="body" x="632" y="495" text-anchor="middle">opcode · seqno · 地址与参数</text>
+
+  <rect x="385" y="635" width="225" height="110" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="497" y="674" text-anchor="middle">COPY · 主存搬运</text>
+  <text class="body" x="497" y="705" text-anchor="middle">H2D 或 D2H</text>
+
+  <rect x="650" y="635" width="225" height="110" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="762" y="674" text-anchor="middle">COMPUTE</text>
+  <text class="body" x="762" y="705" text-anchor="middle">解析 DISPATCH</text>
+
+  <rect x="635" y="815" width="110" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="690" y="854" text-anchor="middle">RV32</text>
+  <text class="small" x="690" y="886" text-anchor="middle">软件 SIMT</text>
+  <path class="command-join" d="M651 920 V929"/>
+  <circle cx="651" cy="943" r="15" fill="#315d94"/>
+  <text x="651" y="949" text-anchor="middle" style="font-size:17px;font-weight:700;fill:#fff">M</text>
+
+  <rect x="765" y="815" width="110" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="820" y="854" text-anchor="middle">Host Fast</text>
+  <text class="small" x="820" y="886" text-anchor="middle">宿主 C 算子</text>
+
+  <rect x="385" y="970" width="225" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="497" y="1009" text-anchor="middle">本卡 VRAM</text>
+  <text class="body" x="497" y="1040" text-anchor="middle">QEMU 管理的显存</text>
+
+  <rect x="650" y="970" width="225" height="105" rx="12" fill="#fff" stroke="#69aaa6" stroke-width="2"/>
+  <text class="node-title" x="762" y="1009" text-anchor="middle">GPUVM</text>
+  <text class="body" x="762" y="1040" text-anchor="middle">GPUVA 翻译与权限</text>
+
+  <rect x="960" y="750" width="225" height="110" rx="12" fill="#fff" stroke="#86a9cf" stroke-width="2"/>
+  <text class="node-title" x="1072" y="790" text-anchor="middle">执行完成</text>
+  <text class="body" x="1072" y="821" text-anchor="middle">更新 completed_seq</text>
+  <text class="small" x="1072" y="845" text-anchor="middle">按使能位通知驱动</text>
+
+  <rect x="960" y="955" width="225" height="110" rx="12" fill="#fff" stroke="#c68c95" stroke-width="2"/>
+  <text class="node-title" x="1072" y="995" text-anchor="middle">执行失败</text>
+  <text class="body" x="1072" y="1026" text-anchor="middle">记录故障和错误码</text>
+  <text class="small" x="1072" y="1050" text-anchor="middle">保留上次成功序号</text>
+
+  <!-- Managed is a cross-layer protocol callout, not another device datapath. -->
+  <rect x="60" y="805" width="255" height="285" rx="12" fill="#fff" stroke="#9aafc5" stroke-width="2"/>
+  <text class="node-title" x="187" y="843" text-anchor="middle">Managed 软件一致性</text>
+  <text class="small" x="187" y="871" text-anchor="middle">RV32 的缺页路径 M</text>
+  <path d="M83 884 H292" fill="none" stroke="#c4cdd6" stroke-width="1.5"/>
+  <text class="body" x="187" y="906" text-anchor="middle">访问标记为 Managed 的页</text>
+  <text class="body" x="187" y="929" text-anchor="middle" style="fill:#315d94">↓</text>
+  <text class="body" x="187" y="951" text-anchor="middle">按页迁入 VRAM</text>
+  <text class="body" x="187" y="974" text-anchor="middle" style="fill:#315d94">↓</text>
+  <text class="body" x="187" y="996" text-anchor="middle">更新 PTE，失效 TLB</text>
+  <text class="body" x="187" y="1019" text-anchor="middle" style="fill:#315d94">↓</text>
+  <text class="body" x="187" y="1041" text-anchor="middle">携带 token 恢复执行</text>
+  <text class="small" x="187" y="1071" text-anchor="middle">显式回读见第 15 章图 B</text>
+
+  <text class="body" x="630" y="1203" text-anchor="middle">蓝线表示命令与通知，青色虚线表示数据访问，红色虚线表示执行失败。M 处的缺页可恢复。</text>
+</svg>

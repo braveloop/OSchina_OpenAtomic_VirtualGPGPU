@@ -1,169 +1,86 @@
-# RVOS GPGPU：从 U00 开始累计实现
+# VirtualGPGPU · 从 RISC-V 启动到六卡推理
 
-## 从这里开始
+整套系统分三个阶段运行。先由固件选定启动槽并加载 Linux，再由 Linux 发现六张 PCIe 卡并装好驱动，最后由应用分配显存、提交计算、取回结果。第一次阅读可以按这个顺序走一遍。已经有报错时，可以直接从最后一条正常日志往下查。
 
-U00 提供一套已经能够启动的 RV64 CPU OS 基线，无需从空白内核开始搭建。基线包含：
+## 1. 从上电到进入 Linux
 
-- 从 QEMU pflash、OpenSBI 到 RVOS 的完整引导链；
-- RVOS 的 S 态汇编入口、内核栈和 C 语言入口 `os_main`；
-- SBI 串口输出、基础字符串与格式化输出函数；
-- hart ID、OpenSBI 启动参数和 Bare 地址模式检查；
-- 交叉编译、固件打包、QEMU 启动和串口结果校验脚本。
+1. **固件准备**　[BootROM](../platform/boot/bootrom/start.S) 校验 NOR 中的启动包，SE 和 PM 准备后续固件，SPL 验证 OpenSBI 和 U-Boot。按[第 03 章](part-01-boot/03-boot.md)核对串口顺序。
+2. **系统加载**　[S1](../platform/boot/s1/tgpu_boot.c) 读 NVMe 的 `misc`，选择 A 或 B。[S2](../platform/boot/s2/loader.c) 负责检查本槽的启动镜像。看到 `remaining=0` 仍在启动 A，可以从[最后一次重试](part-02-security/05-slots.md)看原因。
+3. **进入用户空间**　[首阶段 init](../platform/linux/initramfs/init) 校验并挂载系统分区。切换根目录后再装驱动。六张卡全部就绪，[boot-ok](../platform/linux/rootfs/boot-ok.c) 才把启动成功写回磁盘。
 
-若希望进一步了解完整 CPU OS 的构建过程，可以参考 rCore、xv6 或 quard-star 等开源操作系统项目。
+本工程用 QEMU 10.2.50 模拟 RISC-V 机器，客体运行 Linux 6.18。宿主命令从仓库根目录执行。`make run` 后，等串口出现 shell 提示再输入客体命令。只跑向量加无需下载模型。
 
-运行 U00 会编译并启动这套 CPU OS，确认 RVOS 已经进入 S 态并能通过串口输出结果。随后从 U01 开始，在这套基线上依次加入 PCI GPGPU 枚举、设备地址空间、命令提交、SIMT 执行、内存管理、异步队列、多卡通信和模型推理。开发代码位于 `development/`，`reference/` 提供同一接口的完整实现，`tests/` 负责固定配套程序章节的验收条件。
+## 2. 从应用提交到取回结果
 
-文档的第 06 章单独解释[QEMU GPGPU C-model](part-02-simt-execution/06-gpgpu-c-model.md)，位于 IOMMU 章节之后、RV32 SIMT 章节之前。它没有新的程序 UNIT；读完后从第 07 章继续实现 U06，命令仍使用 `UNIT=06`。从这里起章节号比程序 UNIT 大一；重排章节的 UNIT 和固定程序文件名已随实施顺序联动，原有断言保留并在对应阶段继续累计验收。
+按[第 01 章](part-01-boot/01-first-run.md)在卡 0 上运行 `tgpu-vec-add 0`。最后一个线程从 A 取 31，从 B 取 63，写入 94。再运行 `tgpu-vec-add 0 managed`，结果相同，但第一次访问三个数组时会多出三次缺页。对照两次执行可以查清下面六件事。
 
-标有 `tu-source mode=replace` 的代码按 `part` 拼接后，是该章完成时的累计文件；`tu-source-file` 指向该章新增或修改的完整文件下载。没有源码增量的章节会明确标出 `tu-source-unchanged`。其他代码块是关键函数或示意片段，需结合页面链接的完整源文件阅读。`development/` 是逐章实现的工作区，`reference/` 是对照实现；运行结果只对应实际选择的 profile、源码和设备配置。
+| 要回答的问题 | 去哪里看 | 亲手验证 |
+| --- | --- | --- |
+| 进程怎样找到卡 0 | [两次设备匹配](part-03-pcie/07-enumeration.md) | 把串口里的 `01:00.0` 和 `accel0` 对上 |
+| 谁收到命令，谁搬运数据 | [C-model 总图](part-03-pcie/08-c-model.md) | 区分一次 BAR 写入和一次主存 DMA |
+| 第 31 个线程算了什么 | [RV32 向量加](part-06-simt/20-warp.md) | 找出两次读和一次写用到的 `0x7c` 偏移 |
+| 在哪里等计算结束 | [MSI-X 与 Fence](part-03-pcie/11-completion.md)、[跨流依赖](part-05-runtime/18-events.md) | 分清设备完成序号、流的 ticket 和回读完成 |
+| 为什么只取 128 字节却要搬一整页 | [Managed 迁移图](part-04-gpuvm/15-managed.md) | 对比两次运行的缺页记录与最后一个结果 |
+| 如何证明是同一笔工作 | [事件关联](part-07-trace/23-timeline.md) | 在日志中分开序号相同的 Compute 和 Copy |
 
-在 Ubuntu 24.04 的仓库根目录运行：
+## 3. 根据现象定位源码
 
-```bash
-make -C examples/tutorial run UNIT=00
-```
+- **六张卡没有全部出现**　先确认[根端口和资源窗口](part-01-boot/02-machine.md)，再看[主桥和端点分别匹配到哪个驱动](part-03-pcie/07-enumeration.md)。日志中已有 `1234:1337` 时，优先查看 `tgpu_probe` 返回的错误。
+- **上传失败或计算报缺页**　传主存数据查 [PCI DMA 和 IOMMU](part-03-pcie/09-dma.md)，程序执行读写显存查 [GPU 页表](part-04-gpuvm/13-translation.md)。先定位发起访问的一端，再查相应地址。
+- **结果正确但耗时变长**　用[时间线](part-07-trace/25-perfetto.md)区分排队、执行和唤醒。RV32 指令等待看[模型周期](part-07-trace/24-cycle.md)，Qwen 则看[算子批量提交](part-08-inference/28-host-fast.md)和[跨卡拷贝](part-08-inference/29-sharding.md)。
 
-默认运行 `PROFILE=development`。成功时客体打印 `TU STAGE PASS stage=00`，外层打印 `TU RUN PASS unit=00 ... devices=0 markers=1`。随后打开 [U01：PCI 枚举与六卡 BAR](part-01-device-foundation/01-pci-enumeration.md)，按目录顺序继续实现和运行下一章。
+每段源码上方的文件名可打开对应文件。终端中也可以执行 `make where TOPIC=缺页` 或 `make where TOPIC=tgpu_submit` 查路径和行号。章节里的地址、序号和时间样本用于演算，复现时以自己这一轮的设备和日志为准。
 
-U53–U55 和 U59 的私有八维 Transformer 用固定输入证明数值与状态边界，不报告 tok/s。U59/U60 另有 `diagnostic=1` 的正式 Qwen 正确性门禁；完整系统的独立吞吐命令、2026-10-08 单次结果和证据见 [U60：正式 Qwen 性能运行](part-12-integrated-system/61-integrated-system-workload.md#正式-qwen-性能运行)。这些数据来自 QEMU 软件系统，不代表物理 GPU 或稳定吞吐。
+## 第一单元 · 启动一台六卡 Linux 主机
 
-```{toctree}
-:maxdepth: 1
-:caption: 环境准备
+- [第01章　编译系统，跑通向量加](part-01-boot/01-first-run.md)
+- [第02章　QEMU virt 与六卡拓扑](part-01-boot/02-machine.md)
+- [第03章　从复位到 Linux 串口](part-01-boot/03-boot.md)
 
-preparation
-```
+## 第二单元 · 安全启动与系统回退
 
-```{toctree}
-:maxdepth: 1
-:caption: 第一单元 · PCI 与设备执行基础
+- [第04章　OTP、GBI 与固件验签](part-02-security/04-trust.md)
+- [第05章　NVMe 双槽与 dm-verity](part-02-security/05-slots.md)
+- [第06章　驱动签名与安全启动实验](part-02-security/06-security-tests.md)
 
-part-01-device-foundation/01-pci-enumeration
-part-01-device-foundation/02-sv39-vram
-part-01-device-foundation/03-ring-dma-irq
-part-01-device-foundation/04-iommu-page-tables
-part-01-device-foundation/05-iommu-dma-faults
-```
+## 第三单元 · PCIe 与内核驱动
 
-```{toctree}
-:maxdepth: 1
-:caption: 第二单元 · SIMT 与执行调度
+- [第07章　从设备树到 PCI 驱动绑定](part-03-pcie/07-enumeration.md)
+- [第08章　GPGPU C-model 与三个 BAR](part-03-pcie/08-c-model.md)
+- [第09章　PCIe DMA 与 IOMMU](part-03-pcie/09-dma.md)
+- [第10章　双命令环与 Doorbell](part-03-pcie/10-ring.md)
+- [第11章　MSI-X、Fence 与单卡复位](part-03-pcie/11-completion.md)
 
-part-02-simt-execution/06-gpgpu-c-model
-part-02-simt-execution/07-rv32-simt
-part-02-simt-execution/08-simt-control-flow
-part-02-simt-execution/09-cta-shared-barrier
-part-02-simt-execution/10-warp-scoreboard
-part-02-simt-execution/11-rv32-floating-point
-part-02-simt-execution/12-worker-dispatch
-```
+## 第四单元 · GPU 内存与缺页恢复
 
-```{toctree}
-:maxdepth: 1
-:caption: 第三单元 · 用户隔离与地址对象
+- [第12章　Context、BO 与显存分配](part-04-gpuvm/12-context.md)
+- [第13章　两级 GPU 页表与 TLB](part-04-gpuvm/13-translation.md)
+- [第14章　VM_BIND 与访问权限](part-04-gpuvm/14-bind.md)
+- [第15章　Managed 缺页、迁移与重试](part-04-gpuvm/15-managed.md)
 
-part-03-user-address-objects/13-user-gpu-uapi
-part-03-user-address-objects/14-context-isolation
-part-03-user-address-objects/15-buffer-objects
-part-03-user-address-objects/16-gpuva-reservations
-part-03-user-address-objects/17-gpu-page-walker
-```
+## 第五单元 · 用户态 Runtime
 
-```{toctree}
-:maxdepth: 1
-:caption: 第四单元 · GPGPU 虚拟内存与软件一致性
+- [第16章　从 tgpu 接口到 ioctl](part-05-runtime/16-ioctl.md)
+- [第17章　Stream 队列与异步提交](part-05-runtime/17-streams.md)
+- [第18章　Event 依赖与同步范围](part-05-runtime/18-events.md)
 
-part-04-memory-coherence/18-memory-pools
-part-04-memory-coherence/19-stream-ordered-free
-part-04-memory-coherence/20-managed-address-space
-part-04-memory-coherence/21-managed-cpu-fault
-part-04-memory-coherence/22-managed-gpu-fault
-part-04-memory-coherence/23-warp-fault-resume
-part-04-memory-coherence/24-managed-ownership-transfer
-```
+## 第六单元 · SIMT 执行与调度
 
-```{toctree}
-:maxdepth: 1
-:caption: 第五单元 · 映射事务与上下文管理
+- [第19章　固件装载与 DISPATCH](part-06-simt/19-dispatch.md)
+- [第20章　RV32 向量加与分支重汇合](part-06-simt/20-warp.md)
+- [第21章　线程块划分与 Warp Shuffle](part-06-simt/21-cta.md)
+- [第22章　Worker 调度与 Scoreboard](part-06-simt/22-worker.md)
 
-part-05-vm-context-management/25-context-tlb
-part-05-vm-context-management/26-vm-bind-transactions
-part-05-vm-context-management/27-async-vm-bind
-part-05-vm-context-management/28-driver-current-context
-part-05-vm-context-management/29-runtime-primary-context
-```
+## 第七单元 · Trace 与性能分析
 
-```{toctree}
-:maxdepth: 1
-:caption: 第六单元 · Kernel 提交与异步队列
+- [第23章　跟踪一次提交的时间线](part-07-trace/23-timeline.md)
+- [第24章　从模型周期分析 Warp 等待](part-07-trace/24-cycle.md)
+- [第25章　用 Perfetto 定位一次缺页](part-07-trace/25-perfetto.md)
 
-part-06-asynchronous-runtime/30-module-kernel-arguments
-part-06-asynchronous-runtime/31-streams
-part-06-asynchronous-runtime/32-events
-part-06-asynchronous-runtime/33-resource-lifetimes
-part-06-asynchronous-runtime/34-host-pinning
-```
+## 第八单元 · Qwen 推理与系统验收
 
-```{toctree}
-:maxdepth: 1
-:caption: 第七单元 · 数据复制与双引擎
-
-part-07-copy-engines/35-pitched-copies
-part-07-copy-engines/36-device-to-device-copy
-part-07-copy-engines/37-copy-compute-engines
-part-07-copy-engines/38-cross-engine-dependencies
-```
-
-```{toctree}
-:maxdepth: 1
-:caption: 第八单元 · Graph 捕获、回放与驻留 IB
-
-part-08-graphs/39-graph-capture
-part-08-graphs/40-graph-instantiation
-part-08-graphs/41-graph-replay
-part-08-graphs/42-resident-indirect-buffers
-part-08-graphs/43-graph-update-lifetime
-```
-
-```{toctree}
-:maxdepth: 1
-:caption: 第九单元 · 多设备通信与执行观测
-
-part-09-multicard-observability/44-multi-device-contexts
-part-09-multicard-observability/45-host-staged-transport
-part-09-multicard-observability/46-multi-device-exchange
-part-09-multicard-observability/47-timeline-tracing
-part-09-multicard-observability/48-cycle-tracing
-```
-
-```{toctree}
-:maxdepth: 1
-:caption: 第十单元 · 算子与模型资产
-
-part-10-operators-model-assets/49-gemv-kernel
-part-10-operators-model-assets/50-normalization-reduction
-part-10-operators-model-assets/51-attention-kv-cache
-part-10-operators-model-assets/52-gated-mlp
-part-10-operators-model-assets/53-model-import
-```
-
-```{toctree}
-:maxdepth: 1
-:caption: 第十一单元 · Transformer 生成与分片
-
-part-11-transformer-generation/54-transformer-block
-part-11-transformer-generation/55-autoregressive-generation
-part-11-transformer-generation/56-six-card-sharding
-part-11-transformer-generation/57-asynchronous-fast-operators
-```
-
-```{toctree}
-:maxdepth: 1
-:caption: 第十二单元 · 缓存、恢复与完整系统
-
-part-12-integrated-system/58-fast-mapping-cache
-part-12-integrated-system/59-reset-and-recovery
-part-12-integrated-system/60-qwen-end-to-end
-part-12-integrated-system/61-integrated-system-workload
-```
+- [第26章　Qwen 权重与显存布局](part-08-inference/26-weights.md)
+- [第27章　从输入 token 到下一次解码](part-08-inference/27-decode.md)
+- [第28章　Host Fast、AVX2 与批量提交](part-08-inference/28-host-fast.md)
+- [第29章　六卡分层与跨卡传输](part-08-inference/29-sharding.md)
+- [第30章　系统验收与推理实测](part-08-inference/30-results.md)

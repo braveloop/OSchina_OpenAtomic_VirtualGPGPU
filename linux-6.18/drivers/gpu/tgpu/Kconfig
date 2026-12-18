@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+config DRM_TGPU
+    tristate "TGPU virtual PCIe accelerator"
+    depends on DRM_ACCEL && PCI_MSI && IOMMU_API && 64BIT && !CPU_BIG_ENDIAN
+    depends on SYSTEM_DATA_VERIFICATION && ASYMMETRIC_KEY_TYPE
+    select FW_LOADER
+    help
+      Linux driver for the TGPU RV32 SIMT endpoint. Firmware is authenticated
+      against the public key in the build directory's certs/tgpu.der.

@@ -1,309 +1,140 @@
 {
-  "version": 1,
-  "redirects": [
-    {
-      "old": "part-02-simt-execution/06-rv32-simt.md",
-      "new": "part-02-simt-execution/07-rv32-simt.md"
-    },
-    {
-      "old": "part-02-simt-execution/07-simt-control-flow.md",
-      "new": "part-02-simt-execution/08-simt-control-flow.md"
-    },
-    {
-      "old": "part-02-simt-execution/08-cta-shared-barrier.md",
-      "new": "part-02-simt-execution/09-cta-shared-barrier.md"
-    },
-    {
-      "old": "part-02-simt-execution/09-warp-scoreboard.md",
-      "new": "part-02-simt-execution/10-warp-scoreboard.md"
-    },
-    {
-      "old": "part-02-simt-execution/10-rv32-floating-point.md",
-      "new": "part-02-simt-execution/11-rv32-floating-point.md"
-    },
-    {
-      "old": "part-02-simt-execution/11-worker-dispatch.md",
-      "new": "part-02-simt-execution/12-worker-dispatch.md"
-    },
-    {
-      "old": "part-03-user-address-objects/12-user-gpu-uapi.md",
-      "new": "part-03-user-address-objects/13-user-gpu-uapi.md"
-    },
-    {
-      "old": "part-03-user-address-objects/13-context-isolation.md",
-      "new": "part-03-user-address-objects/14-context-isolation.md"
-    },
-    {
-      "old": "part-03-user-address-objects/14-buffer-objects.md",
-      "new": "part-03-user-address-objects/15-buffer-objects.md"
-    },
-    {
-      "old": "part-03-user-address-objects/15-gpuva-reservations.md",
-      "new": "part-03-user-address-objects/16-gpuva-reservations.md"
-    },
-    {
-      "old": "part-03-user-address-objects/16-gpu-page-walker.md",
-      "new": "part-03-user-address-objects/17-gpu-page-walker.md"
-    },
-    {
-      "old": "part-04-vm-context-management/17-context-tlb.md",
-      "new": "part-05-vm-context-management/25-context-tlb.md"
-    },
-    {
-      "old": "part-04-vm-context-management/18-vm-bind-transactions.md",
-      "new": "part-05-vm-context-management/26-vm-bind-transactions.md"
-    },
-    {
-      "old": "part-04-vm-context-management/19-async-vm-bind.md",
-      "new": "part-05-vm-context-management/27-async-vm-bind.md"
-    },
-    {
-      "old": "part-04-vm-context-management/20-driver-current-context.md",
-      "new": "part-05-vm-context-management/28-driver-current-context.md"
-    },
-    {
-      "old": "part-04-vm-context-management/21-runtime-primary-context.md",
-      "new": "part-05-vm-context-management/29-runtime-primary-context.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/22-module-kernel-arguments.md",
-      "new": "part-06-asynchronous-runtime/30-module-kernel-arguments.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/23-streams.md",
-      "new": "part-06-asynchronous-runtime/31-streams.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/24-events.md",
-      "new": "part-06-asynchronous-runtime/32-events.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/25-resource-lifetimes.md",
-      "new": "part-06-asynchronous-runtime/33-resource-lifetimes.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/26-host-pinning.md",
-      "new": "part-06-asynchronous-runtime/34-host-pinning.md"
-    },
-    {
-      "old": "part-06-copy-engines/27-pitched-copies.md",
-      "new": "part-07-copy-engines/35-pitched-copies.md"
-    },
-    {
-      "old": "part-06-copy-engines/28-device-to-device-copy.md",
-      "new": "part-07-copy-engines/36-device-to-device-copy.md"
-    },
-    {
-      "old": "part-06-copy-engines/29-copy-compute-engines.md",
-      "new": "part-07-copy-engines/37-copy-compute-engines.md"
-    },
-    {
-      "old": "part-06-copy-engines/30-cross-engine-dependencies.md",
-      "new": "part-07-copy-engines/38-cross-engine-dependencies.md"
-    },
-    {
-      "old": "part-07-memory-coherence/31-memory-pools.md",
-      "new": "part-04-memory-coherence/18-memory-pools.md"
-    },
-    {
-      "old": "part-07-memory-coherence/32-stream-ordered-free.md",
-      "new": "part-04-memory-coherence/19-stream-ordered-free.md"
-    },
-    {
-      "old": "part-07-memory-coherence/33-managed-address-space.md",
-      "new": "part-04-memory-coherence/20-managed-address-space.md"
-    },
-    {
-      "old": "part-07-memory-coherence/34-managed-cpu-fault.md",
-      "new": "part-04-memory-coherence/21-managed-cpu-fault.md"
-    },
-    {
-      "old": "part-07-memory-coherence/35-managed-gpu-fault.md",
-      "new": "part-04-memory-coherence/22-managed-gpu-fault.md"
-    },
-    {
-      "old": "part-07-memory-coherence/36-warp-fault-resume.md",
-      "new": "part-04-memory-coherence/23-warp-fault-resume.md"
-    },
-    {
-      "old": "part-07-memory-coherence/37-managed-ownership-transfer.md",
-      "new": "part-04-memory-coherence/24-managed-ownership-transfer.md"
-    },
-    {
-      "old": "part-08-graphs/38-graph-capture.md",
-      "new": "part-08-graphs/39-graph-capture.md"
-    },
-    {
-      "old": "part-08-graphs/39-graph-instantiation.md",
-      "new": "part-08-graphs/40-graph-instantiation.md"
-    },
-    {
-      "old": "part-08-graphs/40-graph-replay.md",
-      "new": "part-08-graphs/41-graph-replay.md"
-    },
-    {
-      "old": "part-08-graphs/41-resident-indirect-buffers.md",
-      "new": "part-08-graphs/42-resident-indirect-buffers.md"
-    },
-    {
-      "old": "part-08-graphs/42-graph-update-lifetime.md",
-      "new": "part-08-graphs/43-graph-update-lifetime.md"
-    },
-    {
-      "old": "part-09-multicard-observability/43-multi-device-contexts.md",
-      "new": "part-09-multicard-observability/44-multi-device-contexts.md"
-    },
-    {
-      "old": "part-09-multicard-observability/44-host-staged-transport.md",
-      "new": "part-09-multicard-observability/45-host-staged-transport.md"
-    },
-    {
-      "old": "part-09-multicard-observability/45-multi-device-exchange.md",
-      "new": "part-09-multicard-observability/46-multi-device-exchange.md"
-    },
-    {
-      "old": "part-09-multicard-observability/46-timeline-tracing.md",
-      "new": "part-09-multicard-observability/47-timeline-tracing.md"
-    },
-    {
-      "old": "part-09-multicard-observability/47-cycle-tracing.md",
-      "new": "part-09-multicard-observability/48-cycle-tracing.md"
-    },
-    {
-      "old": "part-10-operators-model-assets/48-gemv-kernel.md",
-      "new": "part-10-operators-model-assets/49-gemv-kernel.md"
-    },
-    {
-      "old": "part-10-operators-model-assets/49-normalization-reduction.md",
-      "new": "part-10-operators-model-assets/50-normalization-reduction.md"
-    },
-    {
-      "old": "part-10-operators-model-assets/50-attention-kv-cache.md",
-      "new": "part-10-operators-model-assets/51-attention-kv-cache.md"
-    },
-    {
-      "old": "part-10-operators-model-assets/51-gated-mlp.md",
-      "new": "part-10-operators-model-assets/52-gated-mlp.md"
-    },
-    {
-      "old": "part-10-operators-model-assets/52-model-import.md",
-      "new": "part-10-operators-model-assets/53-model-import.md"
-    },
-    {
-      "old": "part-11-transformer-generation/53-transformer-block.md",
-      "new": "part-11-transformer-generation/54-transformer-block.md"
-    },
-    {
-      "old": "part-11-transformer-generation/54-autoregressive-generation.md",
-      "new": "part-11-transformer-generation/55-autoregressive-generation.md"
-    },
-    {
-      "old": "part-11-transformer-generation/55-six-card-sharding.md",
-      "new": "part-11-transformer-generation/56-six-card-sharding.md"
-    },
-    {
-      "old": "part-11-transformer-generation/56-asynchronous-fast-operators.md",
-      "new": "part-11-transformer-generation/57-asynchronous-fast-operators.md"
-    },
-    {
-      "old": "part-12-integrated-system/57-fast-mapping-cache.md",
-      "new": "part-12-integrated-system/58-fast-mapping-cache.md"
-    },
-    {
-      "old": "part-12-integrated-system/58-reset-and-recovery.md",
-      "new": "part-12-integrated-system/59-reset-and-recovery.md"
-    },
-    {
-      "old": "part-12-integrated-system/59-qwen-end-to-end.md",
-      "new": "part-12-integrated-system/60-qwen-end-to-end.md"
-    },
-    {
-      "old": "part-12-integrated-system/60-integrated-system-workload.md",
-      "new": "part-12-integrated-system/61-integrated-system-workload.md"
-    },
-    {
-      "old": "part-07-memory-coherence/32-memory-pools.md",
-      "new": "part-04-memory-coherence/18-memory-pools.md"
-    },
-    {
-      "old": "part-07-memory-coherence/33-stream-ordered-free.md",
-      "new": "part-04-memory-coherence/19-stream-ordered-free.md"
-    },
-    {
-      "old": "part-07-memory-coherence/34-managed-address-space.md",
-      "new": "part-04-memory-coherence/20-managed-address-space.md"
-    },
-    {
-      "old": "part-07-memory-coherence/35-managed-cpu-fault.md",
-      "new": "part-04-memory-coherence/21-managed-cpu-fault.md"
-    },
-    {
-      "old": "part-07-memory-coherence/36-managed-gpu-fault.md",
-      "new": "part-04-memory-coherence/22-managed-gpu-fault.md"
-    },
-    {
-      "old": "part-07-memory-coherence/37-warp-fault-resume.md",
-      "new": "part-04-memory-coherence/23-warp-fault-resume.md"
-    },
-    {
-      "old": "part-07-memory-coherence/38-managed-ownership-transfer.md",
-      "new": "part-04-memory-coherence/24-managed-ownership-transfer.md"
-    },
-    {
-      "old": "part-04-vm-context-management/18-context-tlb.md",
-      "new": "part-05-vm-context-management/25-context-tlb.md"
-    },
-    {
-      "old": "part-04-vm-context-management/19-vm-bind-transactions.md",
-      "new": "part-05-vm-context-management/26-vm-bind-transactions.md"
-    },
-    {
-      "old": "part-04-vm-context-management/20-async-vm-bind.md",
-      "new": "part-05-vm-context-management/27-async-vm-bind.md"
-    },
-    {
-      "old": "part-04-vm-context-management/21-driver-current-context.md",
-      "new": "part-05-vm-context-management/28-driver-current-context.md"
-    },
-    {
-      "old": "part-04-vm-context-management/22-runtime-primary-context.md",
-      "new": "part-05-vm-context-management/29-runtime-primary-context.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/23-module-kernel-arguments.md",
-      "new": "part-06-asynchronous-runtime/30-module-kernel-arguments.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/24-streams.md",
-      "new": "part-06-asynchronous-runtime/31-streams.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/25-events.md",
-      "new": "part-06-asynchronous-runtime/32-events.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/26-resource-lifetimes.md",
-      "new": "part-06-asynchronous-runtime/33-resource-lifetimes.md"
-    },
-    {
-      "old": "part-05-asynchronous-runtime/27-host-pinning.md",
-      "new": "part-06-asynchronous-runtime/34-host-pinning.md"
-    },
-    {
-      "old": "part-06-copy-engines/28-pitched-copies.md",
-      "new": "part-07-copy-engines/35-pitched-copies.md"
-    },
-    {
-      "old": "part-06-copy-engines/29-device-to-device-copy.md",
-      "new": "part-07-copy-engines/36-device-to-device-copy.md"
-    },
-    {
-      "old": "part-06-copy-engines/30-copy-compute-engines.md",
-      "new": "part-07-copy-engines/37-copy-compute-engines.md"
-    },
-    {
-      "old": "part-06-copy-engines/31-cross-engine-dependencies.md",
-      "new": "part-07-copy-engines/38-cross-engine-dependencies.md"
-    }
-  ]
+  "part-01-device-foundation/01-pci-enumeration.html": 7,
+  "part-01-device-foundation/02-sv39-vram.html": 8,
+  "part-01-device-foundation/03-ring-dma-irq.html": 10,
+  "part-01-device-foundation/04-iommu-page-tables.html": 9,
+  "part-01-device-foundation/05-iommu-dma-faults.html": 9,
+  "part-02-simt-execution/06-gpgpu-c-model.html": 8,
+  "part-02-simt-execution/06-rv32-simt.html": 20,
+  "part-02-simt-execution/07-rv32-simt.html": 20,
+  "part-02-simt-execution/07-simt-control-flow.html": 20,
+  "part-02-simt-execution/08-cta-shared-barrier.html": 21,
+  "part-02-simt-execution/08-simt-control-flow.html": 20,
+  "part-02-simt-execution/09-cta-shared-barrier.html": 21,
+  "part-02-simt-execution/09-warp-scoreboard.html": 22,
+  "part-02-simt-execution/10-rv32-floating-point.html": 20,
+  "part-02-simt-execution/10-warp-scoreboard.html": 22,
+  "part-02-simt-execution/11-rv32-floating-point.html": 20,
+  "part-02-simt-execution/11-worker-dispatch.html": 22,
+  "part-02-simt-execution/12-worker-dispatch.html": 22,
+  "part-03-user-address-objects/12-user-gpu-uapi.html": 16,
+  "part-03-user-address-objects/13-context-isolation.html": 12,
+  "part-03-user-address-objects/13-user-gpu-uapi.html": 16,
+  "part-03-user-address-objects/14-buffer-objects.html": 12,
+  "part-03-user-address-objects/14-context-isolation.html": 12,
+  "part-03-user-address-objects/15-buffer-objects.html": 12,
+  "part-03-user-address-objects/15-gpuva-reservations.html": 12,
+  "part-03-user-address-objects/16-gpu-page-walker.html": 13,
+  "part-03-user-address-objects/16-gpuva-reservations.html": 12,
+  "part-03-user-address-objects/17-gpu-page-walker.html": 13,
+  "part-04-memory-coherence/18-memory-pools.html": 12,
+  "part-04-memory-coherence/19-stream-ordered-free.html": 17,
+  "part-04-memory-coherence/20-managed-address-space.html": 15,
+  "part-04-memory-coherence/21-managed-cpu-fault.html": 15,
+  "part-04-memory-coherence/22-managed-gpu-fault.html": 15,
+  "part-04-memory-coherence/23-warp-fault-resume.html": 15,
+  "part-04-memory-coherence/24-managed-ownership-transfer.html": 15,
+  "part-04-vm-context-management/17-context-tlb.html": 13,
+  "part-04-vm-context-management/18-context-tlb.html": 13,
+  "part-04-vm-context-management/18-vm-bind-transactions.html": 14,
+  "part-04-vm-context-management/19-async-vm-bind.html": 14,
+  "part-04-vm-context-management/19-vm-bind-transactions.html": 14,
+  "part-04-vm-context-management/20-async-vm-bind.html": 14,
+  "part-04-vm-context-management/20-driver-current-context.html": 12,
+  "part-04-vm-context-management/21-driver-current-context.html": 12,
+  "part-04-vm-context-management/21-runtime-primary-context.html": 12,
+  "part-04-vm-context-management/22-runtime-primary-context.html": 12,
+  "part-05-asynchronous-runtime/22-module-kernel-arguments.html": 19,
+  "part-05-asynchronous-runtime/23-module-kernel-arguments.html": 19,
+  "part-05-asynchronous-runtime/23-streams.html": 17,
+  "part-05-asynchronous-runtime/24-events.html": 18,
+  "part-05-asynchronous-runtime/24-streams.html": 17,
+  "part-05-asynchronous-runtime/25-events.html": 18,
+  "part-05-asynchronous-runtime/25-resource-lifetimes.html": 17,
+  "part-05-asynchronous-runtime/26-host-pinning.html": 9,
+  "part-05-asynchronous-runtime/26-resource-lifetimes.html": 17,
+  "part-05-asynchronous-runtime/27-host-pinning.html": 9,
+  "part-05-vm-context-management/25-context-tlb.html": 13,
+  "part-05-vm-context-management/26-vm-bind-transactions.html": 14,
+  "part-05-vm-context-management/27-async-vm-bind.html": 14,
+  "part-05-vm-context-management/28-driver-current-context.html": 12,
+  "part-05-vm-context-management/29-runtime-primary-context.html": 12,
+  "part-06-asynchronous-runtime/30-module-kernel-arguments.html": 19,
+  "part-06-asynchronous-runtime/31-streams.html": 17,
+  "part-06-asynchronous-runtime/32-events.html": 18,
+  "part-06-asynchronous-runtime/33-resource-lifetimes.html": 17,
+  "part-06-asynchronous-runtime/34-host-pinning.html": 9,
+  "part-06-copy-engines/27-pitched-copies.html": 9,
+  "part-06-copy-engines/28-device-to-device-copy.html": 14,
+  "part-06-copy-engines/28-pitched-copies.html": 9,
+  "part-06-copy-engines/29-copy-compute-engines.html": 10,
+  "part-06-copy-engines/29-device-to-device-copy.html": 14,
+  "part-06-copy-engines/30-copy-compute-engines.html": 10,
+  "part-06-copy-engines/30-cross-engine-dependencies.html": 18,
+  "part-06-copy-engines/31-cross-engine-dependencies.html": 18,
+  "part-07-copy-engines/35-pitched-copies.html": 9,
+  "part-07-copy-engines/36-device-to-device-copy.html": 14,
+  "part-07-copy-engines/37-copy-compute-engines.html": 10,
+  "part-07-copy-engines/38-cross-engine-dependencies.html": 18,
+  "part-07-memory-coherence/31-memory-pools.html": 12,
+  "part-07-memory-coherence/32-memory-pools.html": 12,
+  "part-07-memory-coherence/32-stream-ordered-free.html": 17,
+  "part-07-memory-coherence/33-managed-address-space.html": 15,
+  "part-07-memory-coherence/33-stream-ordered-free.html": 17,
+  "part-07-memory-coherence/34-managed-address-space.html": 15,
+  "part-07-memory-coherence/34-managed-cpu-fault.html": 15,
+  "part-07-memory-coherence/35-managed-cpu-fault.html": 15,
+  "part-07-memory-coherence/35-managed-gpu-fault.html": 15,
+  "part-07-memory-coherence/36-managed-gpu-fault.html": 15,
+  "part-07-memory-coherence/36-warp-fault-resume.html": 15,
+  "part-07-memory-coherence/37-managed-ownership-transfer.html": 15,
+  "part-07-memory-coherence/37-warp-fault-resume.html": 15,
+  "part-07-memory-coherence/38-managed-ownership-transfer.html": 15,
+  "part-08-graphs/38-graph-capture.html": 0,
+  "part-08-graphs/39-graph-capture.html": 0,
+  "part-08-graphs/39-graph-instantiation.html": 0,
+  "part-08-graphs/40-graph-instantiation.html": 0,
+  "part-08-graphs/40-graph-replay.html": 0,
+  "part-08-graphs/41-graph-replay.html": 0,
+  "part-08-graphs/41-resident-indirect-buffers.html": 0,
+  "part-08-graphs/42-graph-update-lifetime.html": 0,
+  "part-08-graphs/42-resident-indirect-buffers.html": 0,
+  "part-08-graphs/43-graph-update-lifetime.html": 0,
+  "part-09-multicard-observability/43-multi-device-contexts.html": 29,
+  "part-09-multicard-observability/44-host-staged-transport.html": 29,
+  "part-09-multicard-observability/44-multi-device-contexts.html": 29,
+  "part-09-multicard-observability/45-host-staged-transport.html": 29,
+  "part-09-multicard-observability/45-multi-device-exchange.html": 29,
+  "part-09-multicard-observability/46-multi-device-exchange.html": 29,
+  "part-09-multicard-observability/46-timeline-tracing.html": 23,
+  "part-09-multicard-observability/47-cycle-tracing.html": 24,
+  "part-09-multicard-observability/47-timeline-tracing.html": 23,
+  "part-09-multicard-observability/48-cycle-tracing.html": 24,
+  "part-10-operators-model-assets/48-gemv-kernel.html": 28,
+  "part-10-operators-model-assets/49-gemv-kernel.html": 28,
+  "part-10-operators-model-assets/49-normalization-reduction.html": 27,
+  "part-10-operators-model-assets/50-attention-kv-cache.html": 27,
+  "part-10-operators-model-assets/50-normalization-reduction.html": 27,
+  "part-10-operators-model-assets/51-attention-kv-cache.html": 27,
+  "part-10-operators-model-assets/51-gated-mlp.html": 27,
+  "part-10-operators-model-assets/52-gated-mlp.html": 27,
+  "part-10-operators-model-assets/52-model-import.html": 26,
+  "part-10-operators-model-assets/53-model-import.html": 26,
+  "part-11-transformer-generation/53-transformer-block.html": 27,
+  "part-11-transformer-generation/54-autoregressive-generation.html": 27,
+  "part-11-transformer-generation/54-transformer-block.html": 27,
+  "part-11-transformer-generation/55-autoregressive-generation.html": 27,
+  "part-11-transformer-generation/55-six-card-sharding.html": 29,
+  "part-11-transformer-generation/56-asynchronous-fast-operators.html": 28,
+  "part-11-transformer-generation/56-six-card-sharding.html": 29,
+  "part-11-transformer-generation/57-asynchronous-fast-operators.html": 28,
+  "part-12-integrated-system/57-fast-mapping-cache.html": 28,
+  "part-12-integrated-system/58-fast-mapping-cache.html": 28,
+  "part-12-integrated-system/58-reset-and-recovery.html": 11,
+  "part-12-integrated-system/59-qwen-end-to-end.html": 29,
+  "part-12-integrated-system/59-reset-and-recovery.html": 11,
+  "part-12-integrated-system/60-integrated-system-workload.html": 30,
+  "part-12-integrated-system/60-qwen-end-to-end.html": 29,
+  "part-12-integrated-system/61-integrated-system-workload.html": 30,
+  "preparation.html": 1
 }

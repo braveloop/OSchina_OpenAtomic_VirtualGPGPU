@@ -1,8 +1,10 @@
-name: Static and fixture checks
+name: Linux stack static checks
 on:
   push:
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   static-fixtures:
     runs-on: ubuntu-24.04
@@ -10,9 +12,18 @@ jobs:
       - uses: actions/checkout@v4
       - name: Shell and Python syntax
         run: |
-          bash -n rvosgpgpu.sh scripts/build-rvosgpgpu.sh scripts/smoke-rvosgpgpu.sh scripts/lib/rvosgpgpu-qemu.sh scripts/compare-qwen-hidden.sh scripts/test-compare-qwen-hidden.sh
-          python3 -m py_compile scripts/prepare-qwen-assets.py linux-gpgpu-driver/tools/dump_weights.py scripts/export-gpgpu-trace.py
-      - name: Model-free fixtures
+          for script in scripts/*.sh scripts/*/*.sh platform/boot/stages.sh platform/env.sh platform/qemu/virt.sh \
+                        platform/boot/bootrom/build.sh tests/security/*.sh; do
+            bash -n "$script"
+          done
+          for script in platform/linux/initramfs/init platform/linux/rootfs/init; do
+            sh -n "$script"
+          done
+          python3 scripts/where.py --check
+          python3 -m py_compile scripts/*.py scripts/*/*.py platform/images/*.py platform/security/*.py tests/linux/*.py
+      - name: Check public headers and client programs
         run: |
-          bash scripts/test-compare-qwen-hidden.sh
-          python3 scripts/test-export-gpgpu-trace.py
+          cc -std=gnu11 -Wall -Wextra -pthread -fsyntax-only -Iuserspace/include \
+            userspace/libtgpu/tgpu.c tests/linux/vec_add.c tests/linux/memory.c
+      - name: Check trace export
+        run: python3 scripts/trace/test-export-gpgpu-trace.py

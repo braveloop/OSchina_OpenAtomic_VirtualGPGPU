@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+out=${OUT:-$root/build/linux-stack}
+qemu="$root/qemu-10.2.50"
+machine=virt,aia=aplic-imsic,large-pcie-window=on
+args=(-m 2G -smp 4 -cpu rv64 -display none -serial stdio -monitor none
+      -nodefaults -no-reboot -device riscv-iommu-pci,addr=1
+      -drive "if=none,format=raw,id=system,file=${TGPU_NVME:-$out/nvme.img},cache=writethrough"
+      -device nvme,drive=system,serial=TGPU001,addr=2)
+for i in {0..5}; do
+    preload=
+    case "${TGPU_QWEN_CARDS:-0}:$i" in
+        1:0) weights=qwen2-0.5b-fp32.bin ;;
+        6:*) weights=qwen2-0.5b-fp32.card$i.bin ;;
+        *) weights= ;;
+    esac
+    if [[ -n $weights && ${1:-} != dtb ]]; then
+        preload=",preload-file=$root/model-assets/$weights,preload-offset=0x10000000"
+        preload+=",sincos-file=$root/model-assets/sincos.bin,sincos-offset=0x0f000000"
+    fi
+    args+=(-device "pcie-root-port,id=rp$i,addr=$((i+3)),chassis=$((i+1)),slot=$((i+1))"
+           -device "gpgpu,id=gpu$i,bus=rp$i,addr=0,trace-device-id=$i,vram_size=4294967296$preload")
+done
+if [[ ${1:-} == dtb ]]; then
+    args+=(-bios none)
+    machine+=",dumpdtb=$out/virt.dtb"
+else
+    machine+=",tgpu-otp=${TGPU_OTP:-$out/otp.bin}"
+    args+=(-bios "${TGPU_BROM:-$out/brom.elf}"
+           -drive "if=pflash,unit=0,format=raw,readonly=on,file=${TGPU_FLASH:-$out/flash.bin}")
+fi
+exec "$out/qemu/qemu-system-riscv64" -L "$qemu/pc-bios" -M "$machine" "${args[@]}"

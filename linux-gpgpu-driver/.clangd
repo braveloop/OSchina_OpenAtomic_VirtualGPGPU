@@ -1,6 +1,0 @@
-CompileFlags:
-  Add:
-    - --target=riscv64-linux-gnu
-  Compiler: clang
-Diagnostics:
-  UnusedIncludes: Strict
