@@ -70,6 +70,10 @@ int tgpu_issue(struct tgpu_ctx *c, struct tgpu_request *r, GPGPUCommand *cmd, u3
     struct tgpu_fence *f;
     int ret = 0;
 
+    /* A single ioctl can publish multiple chunks. Finish only the one
+     * already accepted when shutdown closes admission. */
+    if (READ_ONCE(d->stopping))
+        return -ESHUTDOWN;
     if (cmd->opcode == GPGPU_CMD_INDIRECT)
         record.work_kind = GPGPU_TRACE_WORK_NONE;
     else if (!eng && (cmd->shared_mem_size & GPGPU_FAST_KERNEL_MASK) == GPGPU_FAST_KERNEL_MAGIC)

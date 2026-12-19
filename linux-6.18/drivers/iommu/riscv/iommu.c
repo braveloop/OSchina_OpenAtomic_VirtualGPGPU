@@ -20,6 +20,7 @@
 #include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/kexec.h>
 #include <linux/pci.h>
 
 #include <linux/of_address.h>
@@ -213,6 +214,58 @@ static int riscv_iommu_queue_vec(struct riscv_iommu_device *iommu, int n)
 	return (iommu->icvec >> (n * 4)) & RISCV_IOMMU_ICVEC_CIV;
 }
 
+/* The disable write closes admission. ON may outlive EN while implicit
+ * reads or writes drain. Do not race a previous CSR operation, even when
+ * recovering a queue left by a different kernel.
+ */
+#define RISCV_IOMMU_QUEUE_LIVE (RISCV_IOMMU_QUEUE_ENABLE | \
+				RISCV_IOMMU_QUEUE_ACTIVE | RISCV_IOMMU_QUEUE_BUSY)
+
+static int riscv_iommu_queue_stop(struct riscv_iommu_device *iommu, u16 qcr)
+{
+	u32 csr;
+	int rc;
+
+	rc = riscv_iommu_readl_timeout(iommu, qcr, csr,
+				       !(csr & RISCV_IOMMU_QUEUE_BUSY),
+				       10, RISCV_IOMMU_QCSR_TIMEOUT);
+	if (!rc) {
+		riscv_iommu_writel(iommu, qcr, 0);
+		rc = riscv_iommu_readl_timeout(iommu, qcr, csr,
+					       !(csr & RISCV_IOMMU_QUEUE_LIVE),
+					       10, RISCV_IOMMU_QCSR_TIMEOUT);
+	}
+	if (rc)
+		dev_err(iommu->dev, "queue stop timeout: qcsr=%#x value=%#x\n",
+			qcr, csr);
+	return rc;
+}
+
+static int riscv_iommu_queue_disable(struct riscv_iommu_queue *queue)
+{
+	struct riscv_iommu_device *iommu = queue->iommu;
+	struct riscv_iommu_devres res = { .addr = queue->base };
+	int rc;
+
+	if (!iommu)
+		return 0;
+
+	/* The threaded handlers can write back the CSR. Join them first. */
+	free_irq(iommu->irqs[riscv_iommu_queue_vec(iommu, queue->qid)], queue);
+	rc = riscv_iommu_queue_stop(iommu, queue->qcr);
+	if (rc) {
+		/* Do not recycle RAM on failed probe/remove while hardware may
+		 * still own the ring. Fixed MMIO queues have no pages devres.
+		 */
+		if (!devres_destroy(iommu->dev, riscv_iommu_devres_pages_release,
+				    riscv_iommu_devres_pages_match, &res))
+			dev_err(iommu->dev, "retaining queue #%u pages until reboot\n",
+				queue->qid);
+	}
+	queue->iommu = NULL;
+	return rc;
+}
+
 /*
  * Enable queue processing in the hardware, register interrupt handler.
  *
@@ -267,10 +320,7 @@ static int riscv_iommu_queue_enable(struct riscv_iommu_device *iommu,
 	if (RISCV_IOMMU_QUEUE_ACTIVE != (csr & (RISCV_IOMMU_QUEUE_ACTIVE |
 						RISCV_IOMMU_QUEUE_BUSY |
 						RISCV_IOMMU_QUEUE_MEM_FAULT))) {
-		/* Best effort to stop and disable failing hardware queue. */
-		riscv_iommu_writel(iommu, queue->qcr, 0);
-		free_irq(irq, queue);
-		queue->iommu = NULL;
+		riscv_iommu_queue_disable(queue);
 		dev_err(iommu->dev, "queue #%u failed to start\n", queue->qid);
 		return -EBUSY;
 	}
@@ -279,31 +329,6 @@ static int riscv_iommu_queue_enable(struct riscv_iommu_device *iommu,
 	riscv_iommu_writel(iommu, RISCV_IOMMU_REG_IPSR, Q_IPSR(queue));
 
 	return 0;
-}
-
-/*
- * Disable queue. Wait for the hardware to acknowledge request and
- * stop processing enqueued requests. Report errors but continue.
- */
-static void riscv_iommu_queue_disable(struct riscv_iommu_queue *queue)
-{
-	struct riscv_iommu_device *iommu = queue->iommu;
-	u32 csr;
-
-	if (!iommu)
-		return;
-
-	free_irq(iommu->irqs[riscv_iommu_queue_vec(iommu, queue->qid)], queue);
-	riscv_iommu_writel(iommu, queue->qcr, 0);
-	riscv_iommu_readl_timeout(iommu, queue->qcr,
-				  csr, !(csr & RISCV_IOMMU_QUEUE_BUSY),
-				  10, RISCV_IOMMU_QCSR_TIMEOUT);
-
-	if (csr & (RISCV_IOMMU_QUEUE_ACTIVE | RISCV_IOMMU_QUEUE_BUSY))
-		dev_err(iommu->dev, "fail to disable hardware queue #%u, csr 0x%x\n",
-			queue->qid, csr);
-
-	queue->iommu = NULL;
 }
 
 /*
@@ -492,7 +517,7 @@ static void riscv_iommu_cmd_send(struct riscv_iommu_device *iommu,
 }
 
 /* Send IOFENCE.C command and wait for all scheduled commands to complete. */
-static void riscv_iommu_cmd_sync(struct riscv_iommu_device *iommu,
+static int riscv_iommu_cmd_sync(struct riscv_iommu_device *iommu,
 				 unsigned int timeout_us)
 {
 	struct riscv_iommu_command cmd;
@@ -502,11 +527,14 @@ static void riscv_iommu_cmd_sync(struct riscv_iommu_device *iommu,
 	prod = riscv_iommu_queue_send(&iommu->cmdq, &cmd, sizeof(cmd));
 
 	if (!timeout_us)
-		return;
+		return 0;
 
-	if (riscv_iommu_queue_wait(&iommu->cmdq, prod, timeout_us))
+	if (riscv_iommu_queue_wait(&iommu->cmdq, prod, timeout_us)) {
 		dev_err_once(iommu->dev,
 			     "Hardware error: command execution timeout\n");
+		return -ETIMEDOUT;
+	}
+	return 0;
 }
 
 /*
@@ -650,26 +678,34 @@ static struct riscv_iommu_dc *riscv_iommu_get_dc(struct riscv_iommu_device *iomm
 	return (struct riscv_iommu_dc *)ddtp;
 }
 
-/*
- * This is best effort IOMMU translation shutdown flow.
- * Disable IOMMU without waiting for hardware response.
- */
-void riscv_iommu_disable(struct riscv_iommu_device *iommu)
-{
-	riscv_iommu_writeq(iommu, RISCV_IOMMU_REG_DDTP,
-			   FIELD_PREP(RISCV_IOMMU_DDTP_IOMMU_MODE,
-				      RISCV_IOMMU_DDTP_IOMMU_MODE_BARE));
-	riscv_iommu_writel(iommu, RISCV_IOMMU_REG_CQCSR, 0);
-	riscv_iommu_writel(iommu, RISCV_IOMMU_REG_FQCSR, 0);
-	riscv_iommu_writel(iommu, RISCV_IOMMU_REG_PQCSR, 0);
-}
-
 #define riscv_iommu_read_ddtp(iommu) ({ \
 	u64 ddtp; \
 	riscv_iommu_readq_timeout((iommu), RISCV_IOMMU_REG_DDTP, ddtp, \
 				  !(ddtp & RISCV_IOMMU_DDTP_BUSY), 10, \
 				  RISCV_IOMMU_DDTP_TIMEOUT); \
 	ddtp; })
+
+/* Stop inherited hardware without touching another kernel's IRQs or
+ * sending commands through a queue we do not own.
+ */
+static int riscv_iommu_stop_inherited(struct riscv_iommu_device *iommu)
+{
+	u64 ddtp;
+
+	riscv_iommu_writeq(iommu, RISCV_IOMMU_REG_DDTP,
+			   FIELD_PREP(RISCV_IOMMU_DDTP_IOMMU_MODE,
+				      RISCV_IOMMU_DDTP_IOMMU_MODE_BARE));
+	ddtp = riscv_iommu_read_ddtp(iommu);
+	if ((ddtp & RISCV_IOMMU_DDTP_BUSY) ||
+	    FIELD_GET(RISCV_IOMMU_DDTP_IOMMU_MODE, ddtp) != RISCV_IOMMU_DDTP_IOMMU_MODE_BARE)
+		return -EBUSY;
+
+	if (riscv_iommu_queue_stop(iommu, RISCV_IOMMU_REG_CQCSR) ||
+	    riscv_iommu_queue_stop(iommu, RISCV_IOMMU_REG_FQCSR) ||
+	    riscv_iommu_queue_stop(iommu, RISCV_IOMMU_REG_PQCSR))
+		return -EBUSY;
+	return 0;
+}
 
 static int riscv_iommu_iodir_alloc(struct riscv_iommu_device *iommu)
 {
@@ -800,9 +836,11 @@ static int riscv_iommu_iodir_set_mode(struct riscv_iommu_device *iommu,
 	riscv_iommu_cmd_inval_vma(&cmd);
 	riscv_iommu_cmd_send(iommu, &cmd);
 
-	/* IOFENCE.C */
-	riscv_iommu_cmd_sync(iommu, RISCV_IOMMU_IOTINVAL_TIMEOUT);
+	/* Bound the final drain and propagate a missing IOFENCE.C acknowledgement. */
+	if (mode <= RISCV_IOMMU_DDTP_IOMMU_MODE_BARE)
+		return riscv_iommu_cmd_sync(iommu, RISCV_IOMMU_QUEUE_TIMEOUT);
 
+	riscv_iommu_cmd_sync(iommu, RISCV_IOMMU_IOTINVAL_TIMEOUT);
 	return 0;
 }
 
@@ -1597,10 +1635,12 @@ static int riscv_iommu_init_check(struct riscv_iommu_device *iommu)
 		return -EBUSY;
 
 	if (FIELD_GET(RISCV_IOMMU_DDTP_IOMMU_MODE, ddtp) >
-	     RISCV_IOMMU_DDTP_IOMMU_MODE_BARE) {
-		if (!is_kdump_kernel())
+	    RISCV_IOMMU_DDTP_IOMMU_MODE_BARE ||
+	    (riscv_iommu_readl(iommu, RISCV_IOMMU_REG_CQCSR) & RISCV_IOMMU_QUEUE_LIVE) ||
+	    (riscv_iommu_readl(iommu, RISCV_IOMMU_REG_FQCSR) & RISCV_IOMMU_QUEUE_LIVE) ||
+	    (riscv_iommu_readl(iommu, RISCV_IOMMU_REG_PQCSR) & RISCV_IOMMU_QUEUE_LIVE)) {
+		if (!is_kdump_kernel() || riscv_iommu_stop_inherited(iommu))
 			return -EBUSY;
-		riscv_iommu_disable(iommu);
 	}
 
 	/* Configure accesses to in-memory data structures for CPU-native byte order. */
@@ -1635,6 +1675,27 @@ static int riscv_iommu_init_check(struct riscv_iommu_device *iommu)
 		return -EINVAL;
 
 	return 0;
+}
+
+/* Shutdown runs after DMA clients. Keep CQ operational for the final
+ * directory invalidation, then wait for each queue independently.
+ */
+void riscv_iommu_disable(struct riscv_iommu_device *iommu)
+{
+	unsigned int mode = kexec_in_progress ? RISCV_IOMMU_DDTP_IOMMU_MODE_BARE :
+						RISCV_IOMMU_DDTP_IOMMU_MODE_OFF;
+	int dir, cq, fq, pq;
+
+	dir = riscv_iommu_iodir_set_mode(iommu, mode);
+	cq = riscv_iommu_queue_disable(&iommu->cmdq);
+	fq = riscv_iommu_queue_disable(&iommu->fltq);
+	pq = riscv_iommu_queue_stop(iommu, RISCV_IOMMU_REG_PQCSR);
+	if (dir || cq || fq || pq)
+		dev_err(iommu->dev, "shutdown unconfirmed: DDTP=%d CQ=%d FQ=%d PQ=%d\n",
+			dir, cq, fq, pq);
+	else
+		dev_notice(iommu->dev, "shutdown: DDTP=%s CQ/FQ/PQ stopped\n",
+			   kexec_in_progress ? "BARE" : "OFF");
 }
 
 void riscv_iommu_remove(struct riscv_iommu_device *iommu)

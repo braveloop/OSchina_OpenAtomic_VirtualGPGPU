@@ -493,6 +493,86 @@ static void test_riscv_iommu_nested(void)
     run_riscv_iommu_translation(&cfg);
 }
 
+static void test_riscv_iommu_queue_stop(void)
+{
+    static const struct {
+        uint32_t qb, csr;
+    } queues[] = {
+        { RISCV_IOMMU_REG_CQB, RISCV_IOMMU_REG_CQCSR },
+        { RISCV_IOMMU_REG_FQB, RISCV_IOMMU_REG_FQCSR },
+        { RISCV_IOMMU_REG_PQB, RISCV_IOMMU_REG_PQCSR },
+    };
+    const uint32_t en = RISCV_IOMMU_QUEUE_ENABLE;
+    const uint32_t on = RISCV_IOMMU_QUEUE_ACTIVE;
+    const uint32_t busy = RISCV_IOMMU_QUEUE_BUSY;
+    QGenericPCIBus gbus;
+    QPCIDevice *iommu;
+    uint64_t base;
+    QTestState *qts;
+
+    qts = qtest_init("-machine virt,acpi=off -cpu max -smp 1 -m 512M "
+                     "-bios none -net none "
+                     "-device riscv-iommu-pci,addr=1,queue-stop-delay-us=1000");
+    qpci_init_generic(&gbus, qts, NULL, false);
+    riscv_config_qpci_bus(&gbus);
+    iommu = find_riscv_iommu_pci(&gbus, &base);
+    g_assert_nonnull(iommu);
+    for (size_t i = 0; i < ARRAY_SIZE(queues); i++) {
+        uint64_t qb = base + queues[i].qb;
+        uint64_t csr = base + queues[i].csr;
+        uint64_t value = ((0x81000000ULL + i * 4096) >> 2) | 5;
+
+        qtest_writeq(qts, qb, value);
+        qtest_writel(qts, csr, en);
+        g_assert_cmphex(qtest_readl(qts, csr), ==, en | on);
+        qtest_writeq(qts, qb, 0);
+        g_assert_cmphex(qtest_readq(qts, qb), ==, value);
+        qtest_writel(qts, csr, 0);
+        qtest_writel(qts, qb, 0);
+        qtest_writel(qts, qb + 4, 1);
+        qtest_writel(qts, csr, en);
+        g_assert_cmphex(qtest_readq(qts, qb), ==, value);
+        g_assert_cmphex(qtest_readl(qts, csr), ==, on | busy);
+    }
+    qtest_clock_step(qts, 999999);
+    for (size_t i = 0; i < ARRAY_SIZE(queues); i++) {
+        g_assert_cmphex(qtest_readl(qts, base + queues[i].csr), ==, on | busy);
+    }
+    qtest_clock_step(qts, 1);
+    for (size_t i = 0; i < ARRAY_SIZE(queues); i++) {
+        uint64_t qb = base + queues[i].qb;
+        uint64_t csr = base + queues[i].csr;
+        uint64_t next = ((0x82000000ULL + i * 4096) >> 2) | 6;
+
+        g_assert_cmphex(qtest_readl(qts, csr), ==, 0);
+        qtest_writeq(qts, qb, next);
+        g_assert_cmphex(qtest_readq(qts, qb), ==, next);
+        qtest_writel(qts, csr, en);
+        g_assert_cmphex(qtest_readl(qts, csr), ==, en | on);
+        qtest_writel(qts, csr, 0);
+    }
+
+    /* A pre-reset timer must not finish a newly requested disable early. */
+    qtest_clock_step(qts, 500000);
+    qtest_system_reset(qts);
+    g_free(iommu);
+    iommu = find_riscv_iommu_pci(&gbus, &base);
+    g_assert_nonnull(iommu);
+    for (size_t i = 0; i < ARRAY_SIZE(queues); i++) {
+        uint64_t csr = base + queues[i].csr;
+
+        g_assert_cmphex(qtest_readl(qts, csr), ==, 0);
+        qtest_writel(qts, csr, en);
+        qtest_writel(qts, csr, 0);
+    }
+    qtest_clock_step(qts, 500000);
+    for (size_t i = 0; i < ARRAY_SIZE(queues); i++) {
+        g_assert_cmphex(qtest_readl(qts, base + queues[i].csr), ==, on | busy);
+    }
+    g_free(iommu);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -506,6 +586,7 @@ int main(int argc, char **argv)
                    test_riscv_iommu_g_stage_only);
     qtest_add_func("/iommu-testdev/translation/ns-nested",
                    test_riscv_iommu_nested);
+    qtest_add_func("/virt/iommu/queue-stop", test_riscv_iommu_queue_stop);
     qtest_add_func("/virt/gpgpu/iommu-cross-page",
                    test_virt_gpgpu_cross_page_dma);
     return g_test_run();

@@ -4,8 +4,13 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 out=${OUT:-$root/build/linux-stack}
 qemu="$root/qemu-10.2.50"
 machine=virt,aia=aplic-imsic,large-pcie-window=on
+stop_delay=${TGPU_IOMMU_STOP_DELAY_US:-0}
+if [[ ! $stop_delay =~ ^(0|[1-9][0-9]{0,9})$ ]] || ((stop_delay > 4294967295)); then
+    echo "TGPU_IOMMU_STOP_DELAY_US must be a uint32 in decimal" >&2
+    exit 2
+fi
 args=(-m 2G -smp 4 -cpu rv64 -display none -serial stdio -monitor none
-      -nodefaults -no-reboot -device riscv-iommu-pci,addr=1
+      -nodefaults -no-reboot -device "riscv-iommu-pci,addr=1,queue-stop-delay-us=$stop_delay"
       -device pcie-root-port,id=storage,addr=9,chassis=7,slot=7,x-width=4,x-speed=16)
 if [[ ${TGPU_TEST_EMPTY_PORT:-0} != 1 ]]; then
     args+=(-drive "if=none,format=raw,id=system,file=${TGPU_NVME:-$out/nvme.img},cache=writethrough"

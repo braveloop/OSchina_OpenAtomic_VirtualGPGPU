@@ -27,6 +27,12 @@
 
 typedef enum riscv_iommu_igs_modes riscv_iommu_igs_mode;
 
+typedef struct RISCVIOMMUQueueStop {
+    RISCVIOMMUState *iommu;
+    QEMUTimer *timer;
+    void (*finish)(RISCVIOMMUState *);
+} RISCVIOMMUQueueStop;
+
 struct RISCVIOMMUState {
     /*< private >*/
     DeviceState parent_obj;
@@ -85,6 +91,10 @@ struct RISCVIOMMUState {
 
     /* HPM cycle counter */
     QEMUTimer *hpm_timer;
+
+    /* Optional delayed disable acknowledgement for CQ, FQ and PQ. */
+    uint32_t queue_stop_delay_us;
+    RISCVIOMMUQueueStop queue_stop[3];
     uint64_t hpmcycle_val;      /* Current value of cycle register */
     uint64_t hpmcycle_prev;     /* Saved value of QEMU_CLOCK_VIRTUAL clock */
     uint64_t irq_overflow_left; /* Value beyond INT64_MAX after overflow */

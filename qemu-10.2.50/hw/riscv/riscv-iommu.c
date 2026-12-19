@@ -121,7 +121,8 @@ static void riscv_iommu_fault(RISCVIOMMUState *s,
     trace_riscv_iommu_flt(s->parent_obj.id, PCI_BUS_NUM(devid), PCI_SLOT(devid),
                           PCI_FUNC(devid), ev->hdr, ev->iotval);
 
-    if (!(ctrl & RISCV_IOMMU_FQCSR_FQON) ||
+    if (!(ctrl & RISCV_IOMMU_QUEUE_ENABLE) ||
+        !(ctrl & RISCV_IOMMU_FQCSR_FQON) ||
         !!(ctrl & (RISCV_IOMMU_FQCSR_FQOF | RISCV_IOMMU_FQCSR_FQMF))) {
         return;
     }
@@ -157,7 +158,8 @@ static void riscv_iommu_pri(RISCVIOMMUState *s,
     trace_riscv_iommu_pri(s->parent_obj.id, PCI_BUS_NUM(devid), PCI_SLOT(devid),
                           PCI_FUNC(devid), pr->payload);
 
-    if (!(ctrl & RISCV_IOMMU_PQCSR_PQON) ||
+    if (!(ctrl & RISCV_IOMMU_QUEUE_ENABLE) ||
+        !(ctrl & RISCV_IOMMU_PQCSR_PQON) ||
         !!(ctrl & (RISCV_IOMMU_PQCSR_PQOF | RISCV_IOMMU_PQCSR_PQMF))) {
         return;
     }
@@ -1807,7 +1809,8 @@ static void riscv_iommu_process_cq_tail(RISCVIOMMUState *s)
     head = riscv_iommu_reg_get32(s, RISCV_IOMMU_REG_CQH) & s->cq_mask;
 
     /* Check for pending error or queue processing disabled */
-    if (!(ctrl & RISCV_IOMMU_CQCSR_CQON) ||
+    if (!(ctrl & RISCV_IOMMU_QUEUE_ENABLE) ||
+        !(ctrl & RISCV_IOMMU_CQCSR_CQON) ||
         !!(ctrl & (RISCV_IOMMU_CQCSR_CMD_ILL | RISCV_IOMMU_CQCSR_CQMF))) {
         return;
     }
@@ -2222,6 +2225,40 @@ static void riscv_iommu_write_reg_val(RISCVIOMMUState *s,
     stn_le_p(dest, size, ((rw & ro) | (data & ~ro)) & ~(data & wc));
 }
 
+static void riscv_iommu_finish_queue_stop(void *opaque)
+{
+    RISCVIOMMUQueueStop *stop = opaque;
+
+    stop->finish(stop->iommu);
+}
+
+/* Each xQB holds both PPN and LOG2SZ. Protect both halves until xQON
+ * and BUSY clear, even when the software enable bit is already zero.
+ */
+static bool riscv_iommu_queue_write_blocked(RISCVIOMMUState *s, uint32_t reg,
+                                            unsigned size)
+{
+    static const struct {
+        uint32_t base, csr;
+    } queues[] = {
+        { RISCV_IOMMU_REG_CQB, RISCV_IOMMU_REG_CQCSR },
+        { RISCV_IOMMU_REG_FQB, RISCV_IOMMU_REG_FQCSR },
+        { RISCV_IOMMU_REG_PQB, RISCV_IOMMU_REG_PQCSR },
+    };
+
+    for (size_t i = 0; i < ARRAY_SIZE(queues); i++) {
+        if ((reg & ~7U) == queues[i].base) {
+            return riscv_iommu_reg_get32(s, queues[i].csr) &
+                   (RISCV_IOMMU_QUEUE_ACTIVE | RISCV_IOMMU_QUEUE_BUSY);
+        }
+        if (reg == queues[i].csr) {
+            return size != 4 ||
+                   (riscv_iommu_reg_get32(s, reg) & RISCV_IOMMU_QUEUE_BUSY);
+        }
+    }
+    return false;
+}
+
 static MemTxResult riscv_iommu_mmio_write(void *opaque, hwaddr addr,
                                           uint64_t data, unsigned size,
                                           MemTxAttrs attrs)
@@ -2241,6 +2278,10 @@ static MemTxResult riscv_iommu_mmio_write(void *opaque, hwaddr addr,
     if (addr + size > RISCV_IOMMU_REG_MSI_CONFIG) {
         /* Unsupported MMIO access location. */
         return MEMTX_ACCESS_ERROR;
+    }
+
+    if (riscv_iommu_queue_write_blocked(s, regb, size)) {
+        return MEMTX_OK;
     }
 
     /* Track actionable MMIO write. */
@@ -2331,6 +2372,30 @@ static MemTxResult riscv_iommu_mmio_write(void *opaque, hwaddr addr,
     if (regb >= RISCV_IOMMU_REG_IOCOUNTOVF &&
         regb <= (RISCV_IOMMU_REG_IOHPMEVT(RISCV_IOMMU_IOCOUNT_NUM) + 4)) {
         riscv_iommu_process_hpm_writes(s, regb, cy_inh);
+    }
+
+    /* Delay only the ON/BUSY acknowledgement. No new work is accepted
+     * once xQEN drops. Separate timers allow independent queue shutdown.
+     */
+    if (s->queue_stop_delay_us && regb >= RISCV_IOMMU_REG_CQCSR &&
+        regb <= RISCV_IOMMU_REG_PQCSR) {
+        uint32_t ctrl = riscv_iommu_reg_get32(s, regb);
+
+        if ((ctrl & RISCV_IOMMU_QUEUE_ACTIVE) &&
+            !(ctrl & RISCV_IOMMU_QUEUE_ENABLE)) {
+            unsigned i = (regb - RISCV_IOMMU_REG_CQCSR) / 4;
+            RISCVIOMMUQueueStop *stop = &s->queue_stop[i];
+
+            if (!stop->timer) {
+                stop->iommu = s;
+                stop->finish = process_fn;
+                stop->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           riscv_iommu_finish_queue_stop, stop);
+            }
+            timer_mod_ns(stop->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                         (int64_t)s->queue_stop_delay_us * 1000);
+            return MEMTX_OK;
+        }
     }
 
     if (process_fn) {
@@ -2610,6 +2675,9 @@ static void riscv_iommu_unrealize(DeviceState *dev)
 {
     RISCVIOMMUState *s = RISCV_IOMMU(dev);
 
+    for (size_t i = 0; i < ARRAY_SIZE(s->queue_stop); i++) {
+        g_clear_pointer(&s->queue_stop[i].timer, timer_free);
+    }
     g_hash_table_unref(s->iot_cache);
     g_hash_table_unref(s->ctx_cache);
 
@@ -2623,6 +2691,12 @@ void riscv_iommu_reset(RISCVIOMMUState *s)
 {
     uint32_t reg_clr;
     int ddtp_mode;
+
+    for (size_t i = 0; i < ARRAY_SIZE(s->queue_stop); i++) {
+        if (s->queue_stop[i].timer) {
+            timer_del(s->queue_stop[i].timer);
+        }
+    }
 
     /*
      * Clear DDTP while setting DDTP_mode back to user
@@ -2657,6 +2731,8 @@ void riscv_iommu_reset(RISCVIOMMUState *s)
 static const Property riscv_iommu_properties[] = {
     DEFINE_PROP_UINT32("version", RISCVIOMMUState, version,
         RISCV_IOMMU_SPEC_DOT_VER),
+    DEFINE_PROP_UINT32("queue-stop-delay-us", RISCVIOMMUState,
+                       queue_stop_delay_us, 0),
     DEFINE_PROP_UINT32("pas-bits", RISCVIOMMUState, pas_bits, 0),
     DEFINE_PROP_UINT32("bus", RISCVIOMMUState, bus, 0x0),
     DEFINE_PROP_UINT32("ioatc-limit", RISCVIOMMUState, iot_limit,

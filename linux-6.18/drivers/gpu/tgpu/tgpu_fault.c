@@ -24,11 +24,18 @@ static pci_ers_result_t tgpu_mmio(struct pci_dev *pci)
 
 static pci_ers_result_t tgpu_slot_reset(struct pci_dev *pci)
 {
-    if (pci_enable_device_mem(pci))
-        return PCI_ERS_RESULT_DISCONNECT;
-    pci_restore_state(pci);
-    pci_set_master(pci);
-    return PCI_ERS_RESULT_RECOVERED;
+    struct tgpu_card *d = pci_get_drvdata(pci);
+    pci_ers_result_t result = PCI_ERS_RESULT_DISCONNECT;
+
+    /* Serialize recovery with the final pci_clear_master() in shutdown. */
+    mutex_lock(&d->lock);
+    if (!READ_ONCE(d->stopping) && !pci_enable_device_mem(pci)) {
+        pci_restore_state(pci);
+        pci_set_master(pci);
+        result = PCI_ERS_RESULT_RECOVERED;
+    }
+    mutex_unlock(&d->lock);
+    return result;
 }
 
 static void tgpu_resume(struct pci_dev *pci)
@@ -36,8 +43,10 @@ static void tgpu_resume(struct pci_dev *pci)
     struct tgpu_card *d = pci_get_drvdata(pci);
 
     mutex_lock(&d->lock);
-    tgpu_init_hw(d);
-    d->offline = false;
+    if (!READ_ONCE(d->stopping)) {
+        tgpu_init_hw(d);
+        d->offline = false;
+    }
     mutex_unlock(&d->lock);
 }
 

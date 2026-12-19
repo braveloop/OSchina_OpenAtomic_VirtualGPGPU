@@ -1181,6 +1181,60 @@ static void gpgpu_reg64_write_hi(uint64_t *target, uint64_t value)
     *target = (*target & 0xffffffffULL) | ((value & 0xffffffff) << 32);
 }
 
+/* Both engines use the same layout. An idle enabled ring still owns its
+ * backing. Drain before disabling, or use a reset to cancel outstanding work.
+ */
+static void gpgpu_ring_write(GPGPUState *s, hwaddr reg, uint32_t val)
+{
+    bool copy = reg >= GPGPU_REG_COPY_RING_BASE_LO;
+    GPGPURingState *ring = copy ? &s->copy_ring : &s->ring;
+    bool running = copy ? s->copy_continuation.active : s->continuation.active;
+    bool enabled = ring->ctrl & GPGPU_RING_ENABLE;
+    uint32_t pending = ring->tail - ring->head;
+
+    if (copy) {
+        reg -= GPGPU_REG_COPY_RING_BASE_LO - GPGPU_REG_RING_BASE_LO;
+    }
+    switch (reg) {
+    case GPGPU_REG_RING_CTRL:
+        val &= GPGPU_RING_ENABLE | GPGPU_RING_ASYNC;
+        if (val != ring->ctrl && (running || pending)) {
+            goto fault;
+        }
+        ring->ctrl = val;
+        if ((val & GPGPU_RING_ENABLE) &&
+            !(copy ? gpgpu_copy_ring_valid(s) : gpgpu_ring_config_valid(s))) {
+            ring->ctrl = 0;
+            goto fault;
+        }
+        return;
+    case GPGPU_REG_RING_TAIL:
+        /* Only forward progress within the free slots, including u32 wrap. */
+        if (!enabled || pending > ring->size ||
+            val - ring->tail > ring->size - pending) {
+            goto fault;
+        }
+        ring->tail = val;
+        return;
+    default:
+        if (enabled || running || pending) {
+            goto fault;
+        }
+        if (reg == GPGPU_REG_RING_BASE_LO) {
+            gpgpu_reg64_write_lo(&ring->base, val);
+        } else if (reg == GPGPU_REG_RING_BASE_HI) {
+            gpgpu_reg64_write_hi(&ring->base, val);
+        } else {
+            assert(reg == GPGPU_REG_RING_SIZE);
+            ring->size = val;
+        }
+        return;
+    }
+
+fault:
+    gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
+}
+
 static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
                              unsigned size)
 {
@@ -1245,51 +1299,22 @@ static void gpgpu_ctrl_write(void *opaque, hwaddr addr, uint64_t val,
             }
             break;
         case GPGPU_REG_RING_BASE_LO:
-            gpgpu_reg64_write_lo(&s->ring.base, val);
-            break;
         case GPGPU_REG_RING_BASE_HI:
-            gpgpu_reg64_write_hi(&s->ring.base, val);
-            break;
         case GPGPU_REG_RING_SIZE:
-            s->ring.size = val & 0xffffffff;
-            break;
         case GPGPU_REG_RING_TAIL:
-            s->ring.tail = val & 0xffffffff;
-            break;
         case GPGPU_REG_RING_CTRL:
-            s->ring.ctrl = val & (GPGPU_RING_ENABLE | GPGPU_RING_ASYNC);
-            if ((s->ring.ctrl & GPGPU_RING_ENABLE) &&
-                !gpgpu_ring_config_valid(s)) {
-                s->ring.ctrl = 0;
-                gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
-            }
+        case GPGPU_REG_COPY_RING_BASE_LO:
+        case GPGPU_REG_COPY_RING_BASE_HI:
+        case GPGPU_REG_COPY_RING_SIZE:
+        case GPGPU_REG_COPY_RING_TAIL:
+        case GPGPU_REG_COPY_RING_CTRL:
+            gpgpu_ring_write(s, addr, val);
             break;
         case GPGPU_REG_FAULT_INJECT:
             s->fault_inject = val & GPGPU_FAULT_HANG_NEXT;
             break;
         case GPGPU_REG_ASYNC_DELAY_ONCE:
             s->async_delay_once_ns = MIN((uint64_t)val, 10000000ULL);
-            break;
-        case GPGPU_REG_COPY_RING_BASE_LO:
-            gpgpu_reg64_write_lo(&s->copy_ring.base, val);
-            break;
-        case GPGPU_REG_COPY_RING_BASE_HI:
-            gpgpu_reg64_write_hi(&s->copy_ring.base, val);
-            break;
-        case GPGPU_REG_COPY_RING_SIZE:
-            s->copy_ring.size = val & 0xffffffff;
-            break;
-        case GPGPU_REG_COPY_RING_TAIL:
-            s->copy_ring.tail = val & 0xffffffff;
-            break;
-        case GPGPU_REG_COPY_RING_CTRL:
-            s->copy_ring.ctrl = val & (GPGPU_RING_ENABLE |
-                                       GPGPU_RING_ASYNC);
-            if ((s->copy_ring.ctrl & GPGPU_RING_ENABLE) &&
-                !gpgpu_copy_ring_valid(s)) {
-                s->copy_ring.ctrl = 0;
-                gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
-            }
             break;
         case GPGPU_REG_PERF_CTRL:
             if (val & GPGPU_PERF_RESET) {
@@ -1578,7 +1603,9 @@ static void gpgpu_doorbell_write(void *opaque, hwaddr addr, uint64_t val,
             gpgpu_raise_error(s, GPGPU_ERR_RING_FAULT);
             return;
         }
-        qemu_bh_schedule(s->copy_ring_bh);
+        if (s->copy_ring.head != s->copy_ring.tail) {
+            qemu_bh_schedule(s->copy_ring_bh);
+        }
         return;
     }
     if (addr != GPGPU_DOORBELL_SUBMIT ||
@@ -1921,6 +1948,7 @@ static void gpgpu_reset(DeviceState *dev)
     s->tlb_clock = 0;
     s->kernel_failed = false;
     s->direct_dispatch_active = false;
+    s->async_delay_once_ns = 0;
     timer_del(s->ring_timer);
     qemu_bh_cancel(s->ring_bh);
     qemu_bh_cancel(s->copy_ring_bh);

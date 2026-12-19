@@ -39,6 +39,8 @@ struct tgpu_card {
     u32 npages, generation, tail[2];
     u64 timeline[2];
     bool offline;
+    bool stopping;       /* final removal/shutdown, never reopened by AER */
+    bool irq_quiesced;   /* under irq_lock, including a late MSI-X */
 };
 struct tgpu_bo {
     u32 va, phys, pages, permissions;

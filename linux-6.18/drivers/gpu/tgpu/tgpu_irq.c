@@ -9,6 +9,10 @@ irqreturn_t tgpu_irq(int irq, void *opaque)
     u32 pending;
 
     spin_lock_irqsave(&d->irq_lock, flags);
+    if (d->irq_quiesced) {
+        spin_unlock_irqrestore(&d->irq_lock, flags);
+        return IRQ_HANDLED;
+    }
     pending = rd(d, REG(IRQ_STATUS)) & rd(d, REG(IRQ_ENABLE));
     if (pending) {
         wr(d, REG(IRQ_ACK), pending);

@@ -17,8 +17,8 @@ int tgpu_open(struct drm_device *drm, struct drm_file *file)
     }
     mutex_lock(&d->lock);
     c->id = find_next_zero_bit(&d->contexts, GPGPU_VM_MAX_CONTEXTS, 1);
-    if (d->offline || c->id >= GPGPU_VM_MAX_CONTEXTS) {
-        ret = d->offline ? -ENODEV : -EBUSY;
+    if (READ_ONCE(d->stopping) || d->offline || c->id >= GPGPU_VM_MAX_CONTEXTS) {
+        ret = c->id >= GPGPU_VM_MAX_CONTEXTS ? -EBUSY : -ENODEV;
         kfree(c);
     } else {
         set_bit(c->id, &d->contexts);

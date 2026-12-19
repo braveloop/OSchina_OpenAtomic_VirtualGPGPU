@@ -32,7 +32,7 @@ def boot(name, expected, command=None, forbidden=(), timeout=60, prompt=READY, *
     logfile = LOG / (name + ".log")
     env = {k: v for k, v in os.environ.items()
            if k not in ("TGPU_FLASH", "TGPU_OTP", "TGPU_NVME", "TGPU_BROM",
-                        "TGPU_TEST_EMPTY_PORT")}
+                        "TGPU_TEST_EMPTY_PORT", "TGPU_IOMMU_STOP_DELAY_US")}
     env.update(OUT=str(OUT), **images)
     # NVMe now has persistent A/B metadata. Tests never alter the live disk.
     with tempfile.TemporaryDirectory(prefix="tgpu-boot-") as scratch, logfile.open("wb") as output:
@@ -52,7 +52,7 @@ def boot(name, expected, command=None, forbidden=(), timeout=60, prompt=READY, *
                     p.stdin.flush()
                     command = None
                 if expected in log and not command:
-                    if expected == "reboot: Power down" and p.wait(timeout=10):
+                    if expected.startswith("reboot: ") and p.wait(timeout=10):
                         raise RuntimeError(f"QEMU failed, see {logfile}")
                     break
                 if p.poll() is not None or time.monotonic() > deadline:
@@ -170,6 +170,42 @@ def benchmark():
     print("PASS all greedy token IDs match the reference")
 
 
+def check_shutdown(shutdown, final="reboot: Power down"):
+    # All six PCI functions must have stopped with a fresh generation
+    # before translation goes away, including when tracing is enabled.
+    marker = "shutdown: DDTP=OFF CQ/FQ/PQ stopped"
+    require_order(shutdown, marker, final)
+    cards = re.findall(r"tgpu 0000:(0[1-6]):00\.0: stopped: rings=off IRQ=off "
+                       r"BME=0 gen=(\d+)->(\d+)", shutdown.split(marker)[0])
+    if (sorted(bdf for bdf, _, _ in cards) != [f"0{i}" for i in range(1, 7)] or
+            any(int(new) != ((int(old) + 1) & 0xffffffff) for _, old, new in cards)):
+        raise RuntimeError(f"Incomplete GPU shutdown before IOMMU stop: {cards}")
+
+
+def restart():
+    # virt.sh uses -no-reboot. Stop at the actual Linux restart boundary.
+    final = "reboot: Restarting system"
+    log = boot("restart", final, b"reboot -f\n",
+               forbidden=("stop unconfirmed:", "shutdown unconfirmed:"))
+    check_shutdown(log, final)
+    print("PASS Linux restart, six DMA clients stopped before IOMMU shutdown")
+
+
+def stop_timeout():
+    # Longer than the Linux 150 ms per-queue timeout. Poweroff still proceeds
+    # because PCI shutdown callbacks cannot veto a system poweroff.
+    log = boot("queue-timeout", "reboot: Power down", "true",
+               forbidden=("CQ/FQ/PQ stopped", "stop unconfirmed:"),
+               TGPU_IOMMU_STOP_DELAY_US="500000")
+    require_order(log, "queue stop timeout: qcsr=0x48",
+                  "queue stop timeout: qcsr=0x4c",
+                  "shutdown unconfirmed: DDTP=0 CQ=-110 FQ=-110 PQ=0",
+                  "reboot: Power down")
+    if log.count("retaining queue #") != 2:
+        raise RuntimeError(f"Missing retained queue pages in {LOG}/queue-timeout.log")
+    print("PASS IOMMU stop timeout, retained CQ/FQ memory, no false success")
+
+
 def smoke():
     log = boot("linux", "reboot: Power down", """
 for arg in $(cat /proc/cmdline); do
@@ -188,7 +224,15 @@ tgpu-memory-test
 grep page_fault /sys/kernel/tracing/trace
 cat /sys/bus/pci/devices/0000:01:00.0/reset_method
 echo flr > /sys/bus/pci/devices/0000:01:00.0/reset_method && echo 1 > /sys/bus/pci/devices/0000:01:00.0/reset && tgpu-vec-add 0 && tgpu-vec-add 5 && echo "FLR-"OK
-""")
+echo 0000:01:00.0 > /sys/bus/pci/drivers/tgpu/unbind
+grep 'tgpu_job: stop_' /sys/kernel/tracing/trace
+echo 0000:01:00.0 > /sys/bus/pci/drivers/tgpu/bind && tgpu-vec-add 0 && echo "REBIND-"OK
+""", TGPU_IOMMU_STOP_DELAY_US="3000",
+               forbidden=("shutdown unconfirmed:", "queue stop timeout:", "stop unconfirmed:"))
+    require_order(log, "\nFLR-OK\n", "tgpu_job: stop_drained bdf=0100 ",
+                  "tgpu_job: stop_irqs bdf=0100 ", "tgpu_job: stop_done bdf=0100 ",
+                  "\nREBIND-OK\n")
+    check_shutdown(log.split("\nREBIND-OK\n", 1)[1])
     require(log, "TGPU memory PASS", "GBI A verified", "sha256,rsa3072:fit+ sha256+",
             "TGPU: S2 AVB verified", "TGPU: init verified vbmeta digest",
             "system_a -> verity", "vendor_a -> verity", "product_a -> verity",
@@ -208,7 +252,7 @@ echo flr > /sys/bus/pci/devices/0000:01:00.0/reset_method && echo 1 > /sys/bus/p
     for i in range(6):
         require(log, f"accel{i}, 4096 MiB, translated DMA, 4 MSI-X, signed RV32",
                 f"accel{i} dma RV32 vec_add: 32/32 lanes, C[0]={i+1} C[31]={i+94}")
-    print("PASS Linux, six PCIe GPUs, DMA/streams, context isolation/VM_BIND, 3 Managed faults, FLR and reuse")
+    print("PASS Linux, six PCIe GPUs, DMA/streams, context isolation/VM_BIND, 3 Managed faults, FLR, rebind and ordered shutdown")
 
 
 def capture():
@@ -225,6 +269,7 @@ cat /sys/kernel/tracing/trace
 """, TGPU_TRACE="1", TGPU_CYCLE_TRACE="1",
                TGPU_TRACE_DIR=folder, TGPU_TRACE_CAPACITY="4096",
                TGPU_CYCLE_TRACE_CAPACITY="8192")
+    check_shutdown(log)
     require(log, "tgpu enqueue", "tgpu ioctl_return", "tgpu_job: doorbell",
             "tgpu_job: page_fault", "tgpu_job: fence_done")
     (folder / "guest.ftrace").write_text("\n".join(
@@ -464,6 +509,8 @@ if __name__ == "__main__":
     LOG.mkdir(exist_ok=True)
     if sys.argv[1:] == ["test"]:
         smoke()
+        restart()
+        stop_timeout()
     elif sys.argv[1:] == ["bench"]:
         benchmark()
     elif sys.argv[1:] == ["trace"]:

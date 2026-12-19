@@ -814,6 +814,78 @@ static uint64_t perf_read(QPCIDevice *pdev, QPCIBar bar0,
     return ((uint64_t)high_after << 32) | low;
 }
 
+static void ring_write_rejected(QPCIDevice *pdev, QPCIBar bar,
+                                uint32_t reg, uint32_t val)
+{
+    uint32_t original = qpci_io_readl(pdev, bar, reg);
+
+    g_assert_cmphex(original, !=, val);
+    g_assert_cmphex(qpci_io_readl(pdev, bar, GPGPU_REG_ERROR_STATUS), ==, 0);
+    qpci_io_writel(pdev, bar, reg, val);
+    g_assert_cmphex(qpci_io_readl(pdev, bar, reg), ==, original);
+    g_assert_cmphex(qpci_io_readl(pdev, bar, GPGPU_REG_ERROR_STATUS), ==,
+                    GPGPU_ERR_RING_FAULT);
+    qpci_io_writel(pdev, bar, GPGPU_REG_ERROR_STATUS, GPGPU_ERR_RING_FAULT);
+}
+
+static void gpgpu_test_ring_lifecycle(void *obj, void *data,
+                                      QGuestAllocator *alloc)
+{
+    QGPGPU *gpgpu = obj;
+    QPCIDevice *pdev = &gpgpu->dev;
+    QPCIBar bar0, bar4;
+    uint32_t generation;
+
+    qpci_device_enable(pdev);
+    bar0 = qpci_iomap(pdev, 0, NULL);
+    bar4 = qpci_iomap(pdev, 4, NULL);
+    generation = qpci_io_readl(pdev, bar0, GPGPU_REG_RESET_GENERATION);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_ENABLE);
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t delta = i * (GPGPU_REG_COPY_RING_BASE_LO -
+                              GPGPU_REG_RING_BASE_LO);
+        uint32_t lo = GPGPU_REG_RING_BASE_LO + delta;
+        uint32_t size = GPGPU_REG_RING_SIZE + delta;
+        uint32_t ctrl = GPGPU_REG_RING_CTRL + delta;
+        uint32_t tail = GPGPU_REG_RING_TAIL + delta;
+        uint32_t flags = GPGPU_RING_ENABLE | GPGPU_RING_ASYNC;
+
+        qpci_io_writel(pdev, bar0, lo, 0x1000 + i * 4096);
+        qpci_io_writel(pdev, bar0, size, 4);
+        qpci_io_writel(pdev, bar0, ctrl, flags);
+        ring_write_rejected(pdev, bar0, lo, 0x9000);
+        ring_write_rejected(pdev, bar0, GPGPU_REG_RING_BASE_HI + delta, 1);
+        ring_write_rejected(pdev, bar0, size, 8);
+        qpci_io_writel(pdev, bar0, ctrl, 0);
+        ring_write_rejected(pdev, bar0, tail, 1);
+        qpci_io_writel(pdev, bar0, lo, 0x3000 + i * 4096);
+        g_assert_cmphex(qpci_io_readl(pdev, bar0, lo), ==, 0x3000 + i * 4096);
+        qpci_io_writel(pdev, bar0, ctrl, flags);
+        qpci_io_writel(pdev, bar0, tail, 1);
+        ring_write_rejected(pdev, bar0, ctrl, 0);
+        ring_write_rejected(pdev, bar0, tail, 0);
+        ring_write_rejected(pdev, bar0, tail, 5);
+        ring_write_rejected(pdev, bar0, lo, 0x5000);
+    }
+
+    qpci_io_writel(pdev, bar0, GPGPU_REG_ASYNC_DELAY_ONCE, 10000000);
+    qpci_io_writel(pdev, bar4, GPGPU_DOORBELL_SUBMIT, 1);
+    g_assert_true(qpci_io_readl(pdev, bar0, GPGPU_REG_GLOBAL_STATUS) &
+                  GPGPU_STATUS_BUSY);
+    qpci_io_writel(pdev, bar0, GPGPU_REG_GLOBAL_CTRL, GPGPU_CTRL_RESET);
+    qtest_clock_step(pdev->bus->qts, 11000000);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RESET_GENERATION),
+                     ==, generation + 1);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_CTRL), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_COPY_RING_CTRL), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_RING_TAIL), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_COPY_RING_TAIL), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_ERROR_STATUS), ==, 0);
+    g_assert_cmpuint(qpci_io_readl(pdev, bar0, GPGPU_REG_IRQ_STATUS), ==, 0);
+    qpci_iounmap(pdev, bar4);
+    qpci_iounmap(pdev, bar0);
+}
+
 static void gpgpu_test_command_ring(void *obj, void *data,
                                     QGuestAllocator *alloc)
 {
@@ -4150,6 +4222,8 @@ static void gpgpu_register_nodes(void)
                  gpgpu_test_disabled_dispatch, NULL);
     qos_add_test("kmd-invalid-geometry", "gpgpu",
                  gpgpu_test_invalid_geometry, NULL);
+    qos_add_test("kmd-ring-lifecycle", "gpgpu",
+                 gpgpu_test_ring_lifecycle, NULL);
     qos_add_test("kmd-command-ring", "gpgpu",
                  gpgpu_test_command_ring, NULL);
     qos_add_test("kmd-async-command-ring", "gpgpu",

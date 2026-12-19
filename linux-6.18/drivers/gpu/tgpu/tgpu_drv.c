@@ -10,6 +10,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_gem.h>
 #include "tgpu.h"
+#include "tgpu_trace.h"
 
 static int tgpu_exec(struct drm_device *drm, void *data, struct drm_file *file)
 {
@@ -27,7 +28,7 @@ static int tgpu_exec(struct drm_device *drm, void *data, struct drm_file *file)
     r->context = c->id;
     r->generation = c->generation;
     r->seqno = 0;
-    if (d->offline || c->generation != d->generation) {
+    if (READ_ONCE(d->stopping) || d->offline || c->generation != d->generation) {
         ret = -EIO;
     } else if (r->op == TGPU_OP_MODEL) {
         ret = capable(CAP_SYS_RAWIO) ? tgpu_map_model(c, r) : -EPERM;
@@ -99,6 +100,65 @@ static int tgpu_reserve_blob(struct tgpu_card *d, u64 base, u64 bytes,
     *phys = base;
     *size = bytes;
     return 0;
+}
+
+/*
+ * The current submitter holds lock through the last fence or a synchronous
+ * reset on timeout. Leave its IRQs live until then. Never take lock from
+ * the ISR, and never wait for the ISR with irq_lock held.
+ */
+static void tgpu_quiesce(struct pci_dev *pci)
+{
+    struct tgpu_card *d = pci_get_drvdata(pci);
+    unsigned long flags;
+    u16 command;
+    u32 before;
+    int i, ret = 0;
+
+    WRITE_ONCE(d->stopping, true);
+    mutex_lock(&d->lock);
+    if (d->irq_quiesced)
+        goto out;
+
+    before = d->generation;
+    trace_tgpu_job("stop_drained", pci_dev_id(pci), before, 0, 0, 0, 0, 0, 0);
+    d->offline = true;
+    spin_lock_irqsave(&d->irq_lock, flags);
+    d->irq_quiesced = true;
+    if (!pci_channel_offline(pci)) {
+        wr(d, REG(IRQ_ENABLE), 0);
+        rd(d, REG(IRQ_ENABLE));
+    }
+    spin_unlock_irqrestore(&d->irq_lock, flags);
+
+    /* An ISR past ACK may still be submitting a Trace mailbox DMA. */
+    for (i = 0; i < 4; i++)
+        synchronize_irq(pci_irq_vector(pci, i));
+    trace_tgpu_job("stop_irqs", pci_dev_id(pci), before, 0, 0, 0, 0, 0, 0);
+
+    if (pci_channel_offline(pci)) {
+        ret = -ENODEV;
+    } else {
+        /* The model joins old workers and cancels both BHs on reset. */
+        wr(d, REG(GLOBAL_CTRL), GPGPU_CTRL_RESET);
+        d->generation = rd(d, REG(RESET_GENERATION));
+        if (d->generation != before + 1 || rd(d, REG(RING_CTRL)) ||
+            rd(d, REG(COPY_RING_CTRL)) || rd(d, REG(IRQ_ENABLE)) ||
+            (rd(d, REG(GLOBAL_STATUS)) & GPGPU_STATUS_BUSY))
+            ret = -EIO;
+        pci_clear_master(pci);
+        if (pci_read_config_word(pci, PCI_COMMAND, &command) ||
+            (command & PCI_COMMAND_MASTER))
+            ret = -EIO;
+    }
+    trace_tgpu_job("stop_done", pci_dev_id(pci), d->generation, 0, 0, 0, 0, 0, ret);
+    if (ret)
+        dev_err(&pci->dev, "stop unconfirmed: %d\n", ret);
+    else
+        dev_notice(&pci->dev, "stopped: rings=off IRQ=off BME=0 gen=%u->%u\n",
+                   before, d->generation);
+out:
+    mutex_unlock(&d->lock);
 }
 
 static int tgpu_probe(struct pci_dev *pci, const struct pci_device_id *id)
@@ -181,8 +241,7 @@ static int tgpu_probe(struct pci_dev *pci, const struct pci_device_id *id)
     tgpu_init_hw(d);
     ret = drm_dev_register(&d->drm, 0);
     if (ret) {
-        wr(d, REG(IRQ_ENABLE), 0);
-        pci_clear_master(pci);
+        tgpu_quiesce(pci);
         return ret;
     }
     dev_info(dev, "accel%d, %u MiB, translated DMA, 4 MSI-X, signed RV32\n",
@@ -194,16 +253,9 @@ static void tgpu_remove(struct pci_dev *pci)
 {
     struct tgpu_card *d = pci_get_drvdata(pci);
 
+    WRITE_ONCE(d->stopping, true);
     drm_dev_unplug(&d->drm);
-    mutex_lock(&d->lock);
-    if (!d->offline) {
-        wr(d, REG(IRQ_ENABLE), 0);
-        wr(d, REG(GLOBAL_CTRL), GPGPU_CTRL_RESET);
-        rd(d, REG(RESET_GENERATION));
-    }
-    d->offline = true;
-    pci_clear_master(pci);
-    mutex_unlock(&d->lock);
+    tgpu_quiesce(pci);
 }
 
 static const struct pci_device_id tgpu_ids[] = {
@@ -216,6 +268,7 @@ static struct pci_driver tgpu_pci = {
     .id_table = tgpu_ids,
     .probe = tgpu_probe,
     .remove = tgpu_remove,
+    .shutdown = tgpu_quiesce,
     .err_handler = &tgpu_aer,
 };
 module_pci_driver(tgpu_pci);
