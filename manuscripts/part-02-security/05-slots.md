@@ -80,6 +80,52 @@ static inline int tgpu_select(const struct tgpu_meta *m)
 }
 ```
 
+### 1.3 在宿主机读出两份选槽记录
+
+先关闭使用这块盘的虚拟机，再在仓库根目录执行。下面只读取数据，`misc.init` 留着制盘时的原始状态，`nvme.img` 则保留实际开机留下的记录。默认布局里 p15 从第 16367 MiB 起。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+from struct import unpack_from
+from zlib import crc32
+
+out = Path("build/linux-stack")
+for name, offset in (("misc.init", 0), ("nvme.img", 16367 << 20)):
+    with (out / name).open("rb") as disk:
+        disk.seek(offset)
+        for i in range(2):
+            raw = disk.read(512)
+            if len(raw) != 512:
+                raise SystemExit("记录不足一个扇区")
+            magic, seq, active, ver, *state = unpack_from("<4I8B", raw)
+            checksum, = unpack_from("<I", raw, 508)
+            valid = (magic == 0x32425454 and active < 2 and
+                     crc32(raw[:508]) == checksum)
+            print(name, i, valid, seq, active, ver, state[:4], state[4:])
+PY
+```
+
+[`struct tgpu_meta`](../../platform/boot/include/slot.h) 的前 16 字节依次为标识、序号、活动槽和系统版本。随后两个四字节数组分别属于 A 和 B，数组内部按上表顺序排列。最后四个字节是前 508 字节的 CRC32。
+
+```text
+文件        扇区 有效 序号 槽 版本  A             B
+misc.init  0   True 0   0  0   [15, 1, 0, 7] [14, 1, 0, 7]
+misc.init  1   True 1   0  0   [15, 1, 0, 7] [14, 1, 0, 7]
+```
+
+#### 1.3.1 从新盘第一次成功启动，哪个扇区会变
+
+以系统版本 1、无故障、此前从未启动过的盘为例。新盘两份记录都有效，扇区 1 的序号更大，S1 先采用序号 1。下面是按 [S1](../../platform/boot/s1/tgpu_boot.c) 和 [boot-ok](../../platform/linux/rootfs/boot-ok.c) 的写入顺序推演的结果。
+
+| 谁刚写完 | 写到哪个扇区 | 新序号 | 系统版本 | A 的四个字段 |
+| --- | --- | --- | --- | --- |
+| S1 选中 A，预扣一次 | 0 | 2 | 0 | `[15, 1, 0, 6]` |
+| S2 校验通过，S1 写入版本 | 1 | 3 | 1 | `[15, 1, 0, 6]` |
+| 六卡通过检查，Linux 确认 | 0 | 4 | 1 | `[15, 1, 1, 6]` |
+
+因此，开机后同时读到一个 `successful_boot=0` 和一个 `successful_boot=1` 是正常的。看哪个扇区更新，才能知道本轮有没有确认。若开机停在挂载系统分区，最新记录应停在第二次写入。此时 S2 已经放行内核，Linux 还没有认可这个系统。
+
 ## 2. 为什么剩余次数为 0 还能看到 A 启动
 
 看一次新盘连续挂载失败的过程。
@@ -146,6 +192,24 @@ mapper(full, "verity", bytes/512, args);
 printf("TGPU: %s -> verity -> linear -> super @%lu\n", full, (unsigned long)start);
 ```
 
+#### 3.2.1 串口里的 @133120 是怎样算出来的
+
+[制盘程序](../../platform/images/image.py) 在 `super` 内给 A、B 各保留一片空间。A 的第一份数据从相对偏移 1 MiB 开始，B 再向后移 4096 MiB。同一槽内，每下一个分区的起点相隔 64 MiB。LP 表中的偏移单位是 512 字节扇区。
+
+| 逻辑分区 | 文件系统数据 | 分配区间长度 | A 相对 p13 起点 | B 相对 p13 起点 |
+| --- | --- | --- | --- | --- |
+| system | 32 MiB | 34 MiB | 1 MiB | 4097 MiB |
+| vendor | 16 MiB | 18 MiB | 65 MiB | 4161 MiB |
+| product | 8 MiB | 10 MiB | 129 MiB | 4225 MiB |
+
+以 `vendor_a` 为例，系统启动后 `insmod /lib/modules/tgpu.ko` 会经过 `/lib` 到 `vendor/lib` 的符号链接。驱动文件所在的分区可以按下面的方法找到。
+
+1. 从 `super` 内部算，`65 × 2048 = 133120` 个扇区。串口打印 `vendor_a -> verity -> linear -> super @133120`。
+2. 从整块盘算，还要加上 p13 前面的 207 MiB，所以 `vendor_a` 从盘上第 272 MiB 开始。对 `/dev/nvme0n1p13` 建表时直接使用相对扇区号，不能再加一次 207 MiB。
+3. 前 16 MiB 是文件系统。余下空间容纳校验树、签名元数据及填充。驱动文件在文件系统中的具体块号由 ext4 决定。读取时，dm-verity 检查相应数据块，dm-linear 负责找到盘上对应的位置。
+
+如果只有 `vendor_a` 的块校验失败，先对照本次选槽和上述偏移，再核对 `vendor` 的树根。已经成功挂载 `system_a` 只能说明这一段路径可用。
+
 ## 4. 谁来确认本次启动成功
 
 系统完成挂载并检查六个加速器节点后，`boot-ok` 再读一次最新记录，核实当前槽号和版本，设置成功和可启动标记，写到另一个扇区并执行 `fsync`。只看见 `Starting kernel` 时，这次确认还没有发生。
@@ -173,4 +237,4 @@ if (pwrite(fd, &next, sizeof(next), (1 - index) * 512) != sizeof(next) || fsync(
 | 已确认槽以后才发生运行期坏块 | Linux | verity 拒绝有问题的读取。当前没有常驻健康服务自动撤销既有成功标记 |
 | 两槽均不可用或 misc 两份都无效 | S1 | 进入恢复入口。模拟生产策略停机，开发态开放受限串口命令 |
 
-开发态的恢复入口支持受限串口下载、向 p1～p12 刷写和选择活动槽。它不提供完整的 USB Fastboot。刷写完成后还要重新启动，让 S1、S2 和 Linux 分别检查新镜像。
+开发态的恢复入口支持受限串口下载、向 p1～p12 刷写和选择活动槽。它不提供完整的 USB Fastboot。在开发态，`set_active` 验证通过后就返回 S1 选槽循环，当次开机可以继续进入 Linux。再次开机用来检验确认状态是否持久保存，操作过程见[第 06 章](06-security-tests.md)。

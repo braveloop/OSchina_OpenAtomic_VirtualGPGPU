@@ -103,6 +103,41 @@ pci 0000:01:00.0: BAR 2 [mem 0x800000000-0x8ffffffff 64bit pref]: assigned
 pci 0000:06:00.0: BAR 2 [mem 0xd00000000-0xdffffffff 64bit pref]: assigned
 ```
 
+### 3.2 为什么一台机器有三份设备树
+
+同一台虚拟机，SPL 要找验证固件的公钥，U-Boot 主程序要找验证 S2 的公钥，Linux 则要知道哪些设备可以交给自己的驱动。三份 DTB 的起点相同，制作过程从复制文件这一步开始分开。
+
+1. [制盘脚本](../../scripts/tgpu-linux.sh) 调用 `virt.sh dtb`，使用与开机相同的 CPU、内存、PCIe 和中断控制器参数。脚本传入 `-bios none` 和 `dumpdtb`，QEMU 导出 `virt.dtb` 后退出。此时终端没有 Linux 输出是正常现象。
+2. 脚本写入 `/chosen/bootargs` 作为初始命令行，再复制出 `control.dtb` 和 `spl.dtb`。仅在交给 Linux 的那份树中，把地址为 `0x24000000` 和 `0x0c000000` 的机器态中断控制器标成 `disabled`。监督态 Linux 使用它自己的中断资源。
+3. [制作 S2](../../platform/images/image.py) 时，`mkimage` 用 `-K control.dtb -r` 写入必需的验证公钥。`control.dtb` 接下来会被装入[固件 FIT](../../platform/boot/spl/firmware.its)。先完成这一步，才能保证交给 U-Boot 的那棵树已经含有正确的公钥。
+4. 制作固件 FIT 时，`mkimage` 再把验证它的公钥写入 `spl.dtb`。最终，SPL 的树受外层 GBI 保护，U-Boot 的树受固件 FIT 保护，Linux 的树以 `dtbo.img` 的名字进入系统镜像，受主 vbmeta 中的摘要保护。
+
+#### 3.2.1 按使用者检查 DTB
+
+在宿主机执行下面几条只读命令。文件都来自同一次 `make image`。
+
+```bash
+(
+    cd build/linux-stack || exit 1
+    fdtget -l spl.dtb /signature
+    fdtget -l control.dtb /signature
+    fdtget -t s virt.dtb /soc/interrupt-controller@24000000 status
+    fdtget -t s virt.dtb /chosen bootargs
+    cmp virt.dtb dtbo.img
+)
+```
+
+前四条命令在默认镜像上依次读到以下内容。最后一条 `cmp` 成功时不打印内容。
+
+```text
+key-spl
+key-fit
+disabled
+console=ttyS0,115200 earlycon=sbi iommu.passthrough=0 iommu.strict=1 panic=-1
+```
+
+**为什么这里看不到本次的槽号？** 生成 `virt.dtb` 时还不知道本次会选 A 还是 B。槽号和本次启动的校验信息在运行时确定。进入客体执行 `cat /proc/cmdline` 和 `cat /proc/bootconfig`，能看到最终传给 Linux 的内容。两者的来源见[第 03 章](03-boot.md)第 2.2.2 节。
+
 ## 4. 少一张卡时从哪里查
 
 进入客体后把下面三组结果放在一起看。

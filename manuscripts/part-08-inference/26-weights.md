@@ -112,3 +112,42 @@ int tgpu_map_model(struct tgpu_ctx *c, struct tgpu_request *r)
 单卡权重填满 38462 个 64 KiB 页，最后还剩 24064 字节，实际需要 38463 页。正余弦表再占 8 页。于是 `model.sincos` 应等于 `model.weights + 38463 × 65536`。直接加文件长度会落在权重末页内。两个 GPU 地址相邻排列，背后的显存偏移却来自两个不同的区域。
 
 如果向量加能跑，`tgpuMapModel` 却返回 `-ENODATA`，先检查是否启动了 `build/linux-stack/bench/` 下的推理环境，以及当前卡是否同时加载了这两份文件。
+
+### 3.3 跟踪第 0 层 Q 矩阵的第一个数
+
+权重进入显存后，程序怎么知道去哪里读 Q 矩阵？以单卡为例，打包文件和 `prepare()` 按同样的顺序排列各段。程序从模型的起始 GPUVA 往后走，途中只移动指针，无需重新拷贝矩阵。
+
+[`qwen.c`](../../tests/linux/qwen.c) · 第 91–100 行
+
+```c
+/* FP32 offsets follow scripts/model/dump_weights.py, relative to this shard. */
+for (unsigned l = 0; l < layers; l++, w += LAYER_BYTES) {
+    uint32_t key = va + CACHE_OFFSET + l * KV_BYTES, value = key + layers * KV_BYTES;
+    ADD(RMSNORM, RMSNORM, 1, .u = {a, x, w, H, RMS_INV_D, EPS});
+    ADD(GEMM, QKV_PROJ, HEADS, .qkv = {
+        .input = x, .inner_size = H, .q_columns = H, .kv_columns = KV,
+        .q_weight = w + 3584,    .q_bias = w + 3214848, .q_output = q,
+        .k_weight = w + 3218432, .k_bias = w + 3677184, .k_output = k,
+        .v_weight = w + 3677696, .v_bias = w + 4136448, .v_output = v,
+    });
+```
+
+1. **跳过词嵌入**　`w` 最初等于 `model.weights`。嵌入表用掉 `151936 × 896 × 4 = 544538624` 字节。越过它，`w` 正好指向第 0 层开头。
+2. **跳过本层的归一化参数**　前 896 个浮点数用于 RMSNorm，占 3584 字节。于是 `q_weight` 对应文件偏移 `544542208`。这里的 `w` 按字节计数。
+3. **查 GPU 页表**　驱动返回的权重起点按 64 KiB 对齐。这个数位于从 0 开始数的第 8309 页，页内偏移 `0xe00`。在当前 Context 中访问 `model.weights + 544542208`，最终读到本卡显存偏移 `0x30750e00`。
+4. **换到下一层**　循环每轮把 `w` 增加 `59649536`。只在进入第 0 层之前越过一次嵌入表。若每次都多加一次嵌入表大小，从第 1 层起就会读错。
+
+在仓库根目录直接读取这个数，既不用开机，也不用把整份权重读进内存。
+
+```bash
+python3 - <<'PY'
+import struct
+offset = 151936 * 896 * 4 + 896 * 4
+with open("model-assets/qwen2-0.5b-fp32.bin", "rb") as f:
+    f.seek(offset)
+    raw = f.read(4)
+print(offset, raw.hex(" "), struct.unpack("<f", raw)[0])
+PY
+```
+
+项目这份 FP32 文件读出 `544542208 00 00 20 bb -0.00244140625`。这个检查只核对一个位置。完整性仍以整份文件的 SHA-256 为准。若文件内容正确而计算错误，下一步按上面的偏移检查算子参数和本卡的映射。

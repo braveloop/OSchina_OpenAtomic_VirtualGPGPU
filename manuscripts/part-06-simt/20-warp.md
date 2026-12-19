@@ -237,7 +237,22 @@ default:
 ```bash
 out="$PWD/build/linux-stack"
 source platform/env.sh
-riscv64-linux-gnu-objdump -d "$out/fw/divergence.elf"
+"${CROSS_COMPILE}objdump" -d "$out/fw/divergence.elf"
 ```
 
 运行 `make qtest` 时可对照[分支和缺页测试](../../qemu-10.2.50/tests/qtest/gpgpu-test.c) 中的 `divergence-lane-mask` 和 `managed-divergence`。
+
+### 4.1 用真实指令地址走一次奇偶分支
+
+上面讲的是选择规则。下面用 [divergence.S](../../firmware/rv32/divergence.S) 编译出的 `divergence.elf` 逐步观察 lane 0 和 lane 1。表中 PC 都相对程序起点。假设本次访存正常，当前 Warp 的 32 个线程都在运行。
+
+| 刚执行过的指令 | lane 0 的下一条 | lane 1 的下一条 | 接下来轮到谁 |
+| --- | --- | --- | --- |
+| `0x18  bnez t4,odd_case` | `0x1c` | `0x30` | 偶数线程取 `0x1c` |
+| `0x28  sw t3,0(t2)` | `0x2c` | `0x30` | 偶数线程继续取跳转指令 |
+| `0x2c  j after` | `0x40` | `0x30` | 奇数线程开始执行自己的分支 |
+| `0x3c  sw t3,0(t2)` | `0x40` | `0x40` | 所有仍活动的线程取 `ebreak` |
+
+**为什么奇数线程不会少执行一次加法？** 偶数线程执行 `0x1c` 的 `add` 时，lane 1 对应的掩码位是 0。它的寄存器和 PC 都保留原值。等轮到 `0x30`，lane 1 才用 B 的基址加上 4，随后在 `0x3c` 写入 `B[1]`。这段时间 lane 0 一直停在 `0x40`，并没有提前退出。
+
+**为什么偏移之间有空档？** 表里省略了准备常量的指令。源文件中一条 `li t3,0xAAAA` 实际展开为 `0x20` 处的 `lui` 和 `0x24` 处的 `addi`。跟踪设备 PC 要按反汇编地址走。

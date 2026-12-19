@@ -151,6 +151,17 @@ static int tgpu_exec(struct drm_device *drm, void *data, struct drm_file *file)
 3. INFO 可以直接返回容量。模型映射和性能计数要求 `CAP_SYS_RAWIO`。计算和拷贝进入 `tgpu_submit`，分配和修改权限进入 `tgpu_memory`。
 4. 只有需要设备执行的路径才继续构造 `GPGPUCommand`。内核从对象表解析地址，分配本引擎的序号，写入命令环并等待处理结果。
 
+### 2.3 参数表句柄怎样变成两条可以访问的地址
+
+跟着 [vec_add.c](../../tests/linux/vec_add.c) 里的 `tgpuLaunchKernel` 走一遍。假设刚创建的 Context 没有分配其他数据对象，A、B、C 和参数表连续占用四个 GPU 虚拟页。
+
+1. **应用传入。** `buffers[3]` 是参数表句柄。程序提前把 `0x01000000`、`0x01010000`、`0x01020000` 三个 GPU 地址写入这张表。本次调用只传表的句柄和偏移 0。
+2. **Runtime 入队。** 请求携带 `GPU_KERNEL_VEC_ADD`、句柄、偏移、一个线程块和每块 32 个线程的配置。流线程从软件队列取到请求后，用本 Context 打开的文件描述符调用 `DRM_IOCTL_TGPU_EXEC`。
+3. **KMD 生成入口。** [编号表](../../userspace/include/abi/tgpu_uapi.h) 中向量加的编号为 17。程序区从 `0x10000` 开始，每个程序占用 64 KiB。因此 `kernel_addr = 0x10000 + 17 × 0x10000 = 0x120000`。
+4. **KMD 生成参数地址。** 对象表把 `buffers[3]` 解析成 BO。[`tgpu_dispatch`](../../linux-6.18/drivers/gpu/tgpu/tgpu_queue.c) 把 `bo->va + offset` 填入 `kernel_args`，本例为 `0x01030000`。设备要先从程序入口取指，再按这个地址读参数表，才能找到 A、B、C。
+
+如果程序能取指，却读不到 A，按顺序查参数表本身的映射、表内第一个 32 位地址以及 A 页的读权限。只核对 `kernel_addr` 无法覆盖这三处。
+
 ## 3. 查接口时从哪里开始
 
 | 操作 | [tgpu.h](../../userspace/include/tgpu.h) 入口 |

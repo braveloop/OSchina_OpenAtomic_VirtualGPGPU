@@ -99,22 +99,66 @@ static AvbIOResult rollback(AvbOps *ops, size_t loc, uint64_t *floor)
 
 ## 3. 如何核对手里的镜像
 
-在宿主机仓库根目录执行下面一组命令。先看两份 GBI 的版本，再看主 vbmeta 中的 boot 子密钥和三个哈希树描述符。最后将计算出的摘要与本次镜像串口的 `init verified vbmeta digest` 对照。
+### 3.1 从一条 SE 记录找到实际执行的程序
+
+在宿主仓库根目录执行这一组命令。每条记录先给出相对于当前 GBI 的位置，再给出实际字节数。以 SE 为例，清单只占 512 字节，第一项程序却从 `0x1000` 开始。中间还要存放清单签名、签发者公钥和委派签名。[打包工具](../../platform/security/tgpu-sign.py)在制作镜像时把剩余空间填充到规定的边界。
 
 ```bash
 cd build/linux-stack
 python3 - <<'PY'
 from pathlib import Path
 from struct import unpack
+from hashlib import sha384
 with Path("flash.bin").open("rb") as flash:
     for slot in (0x40000, 0x440000):
         flash.seek(slot)
         magic, fmt, version, count, size = unpack("<8s4I", flash.read(24))
         print(hex(slot), magic, fmt, version, count, size)
         assert (magic, fmt, count, size) == (b"TGPUGBI2", 2, 6, 4 << 20)
+        flash.seek(slot + 128)
+        offset, length, expected = unpack("<II48s", flash.read(56))
+        assert offset == 0x1000 and 0 < length <= 0x10000
+        flash.seek(slot + offset)
+        image = flash.read(length)
+        assert len(image) == length
+        print("SE", hex(slot + offset), length, sha384(image).digest() == expected)
 PY
+```
+
+一次版本 1 开发镜像的输出如下。重新编译 SE 后，长度和摘要会随程序变化。
+
+```text
+0x40000 b'TGPUGBI2' 2 1 6 4194304
+SE 0x41000 464 True
+0x440000 b'TGPUGBI2' 2 1 6 4194304
+SE 0x441000 464 True
+```
+
+1. 第一行中，`2` 是 GBI 格式，`1` 是这次发行的镜像版本。升级镜像时可以只改变后者。
+2. `0x41000` 是宿主文件偏移。加上 NOR 窗口起点，ROM 从 `0x20041000` 取出这 464 字节，复制到 `0x86200000` 运行。即使换用备用包，目标地址仍然相同。
+3. 最后一列只比较文件内容与清单记录。要知道**谁批准了这份清单**，还要回到第 1.3 节，查 ROM 对根公钥、委派证书和头部签名的检查。
+
+### 3.2 怎样核对主 vbmeta 和 boot 子镜像
+
+继续在 `build/linux-stack/` 下执行。保留 `boot.img` 和 `vbmeta.img` 在同一目录，计算组合摘要时工具会按子分区名查找文件。
+
+```bash
 python3 avbtool.py info_image --image vbmeta.img
+python3 avbtool.py info_image --image boot.img
 python3 avbtool.py calculate_vbmeta_digest --image vbmeta.img --hash_algorithm sha256
 ```
 
-若开发 ROM 读到全零 OTP，会告警并使用编译时内嵌的开发策略。模拟生产 ROM 要求 OTP 已配置且调试锁生效。两种模式的差异可用[第 06 章的负向测试](06-security-tests.md)验证。
+- **主表**　先找 `Chain Partition descriptor` 中的 `boot`，它使用回滚索引位置 1。再找三个 Hash 和三个 Hashtree 描述符。`system` 的 `Image Size` 是 33554432 字节，`Tree Offset` 也是 33554432。这表示第一块树数据紧接在文件系统数据之后。
+- **子表**　打开 `boot.img` 时，工具从镜像尾部读出子 vbmeta。通过其中 `boot` 的 Hash 描述符，才找到需要校验的镜像范围。
+- **最后一条命令**　把输出与本轮串口的 `init verified vbmeta digest` 逐位比较。这里比较的是主、子两份 vbmeta 的组合摘要。对 `vbmeta.img` 文件单独执行 `sha256sum` 会遗漏子表。
+
+### 3.3 为什么固件能启动，两个系统槽却都被拒绝
+
+假定开发镜像的 GBI、S2、主表和子表起初都是版本 1。现在把最低允许版本提高到 2。观察[版本实验](../../tests/linux/check.py)中的两个步骤。
+
+1. 盘和固件都保持原样。ROM 读到最低版本 2，两个版本 1 的 GBI 都不合格。串口在 `Authentication Fail` 停下，S1 根本没有读盘。
+2. 仅把外层固件包更新到版本 2。现在能看到 `GBI A verified`。S1 从盘上读到的两份 S2 仍是版本 1，`load_s2` 先后拒绝 A、B。此时应核对 NVMe 上的版本。
+
+假如 S2 也升到 2，就轮到 [`verify_avb`](../../platform/boot/s1/tgpu_boot.c) 检查主、子两份表。`rollback` 给位置 0 和 1 返回同一个最低版本。项目另外要求两张表的版本都**等于所选 S2 的版本**。例如 S2 为 2、子表为 3，尽管都高于下限 1，混合版本仍会被拒绝。诊断时应分别记录最低版本、固件版本和这一槽的系统版本。
+
+**全零 OTP 怎么处理？** 开发 ROM 逐字节检查 4096 字节，确实全零时才告警并使用内嵌开发策略。这个动作只改变 ROM 内部读策略的位置，OTP 设备仍保持原值。模拟生产 ROM 要求已配置的 OTP 和调试锁。相关串口断言见[第 06 章](06-security-tests.md)。

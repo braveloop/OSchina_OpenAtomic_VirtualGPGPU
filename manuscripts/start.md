@@ -4,11 +4,13 @@
 
 ## 1. 从上电到进入 Linux
 
-1. **固件准备**　[BootROM](../platform/boot/bootrom/start.S) 校验 NOR 中的启动包，SE 和 PM 准备后续固件，SPL 验证 OpenSBI 和 U-Boot。按[第 03 章](part-01-boot/03-boot.md)核对串口顺序。
-2. **系统加载**　[S1](../platform/boot/s1/tgpu_boot.c) 读 NVMe 的 `misc`，选择 A 或 B。[S2](../platform/boot/s2/loader.c) 负责检查本槽的启动镜像。看到 `remaining=0` 仍在启动 A，可以从[最后一次重试](part-02-security/05-slots.md)看原因。
-3. **进入用户空间**　[首阶段 init](../platform/linux/initramfs/init) 校验并挂载系统分区。切换根目录后再装驱动。六张卡全部就绪，[boot-ok](../platform/linux/rootfs/boot-ok.c) 才把启动成功写回磁盘。
+[第 03 章　从复位到 Linux 串口](part-01-boot/03-boot.md) 按一轮开机的先后顺序讲解。第一次阅读，可以先在宿主机按[第 01 章](part-01-boot/01-first-run.md)构建并执行 `make run`，把这三段日志和屏幕上的输出逐段对起来。
 
-本工程用 QEMU 10.2.50 模拟 RISC-V 机器，客体运行 Linux 6.18。宿主命令从仓库根目录执行。`make run` 后，等串口出现 shell 提示再输入客体命令。只跑向量加无需下载模型。
+1. **启动准备**　从 `TGPU BROM` 读到 `U-Boot 2025.10`。第 1.1～1.6 节介绍 BROM、SE、PM、SPL、OpenSBI 和 U-Boot 各自在哪里运行，怎样把下一段代码交给 CPU。想查公钥和固件包的位置，参照[第 04 章](part-02-security/04-trust.md)。
+2. **系统加载**　从 `S1 misc committed` 读到 `Starting kernel`。第 2.1 节按两个槽的实际状态推演选择过程。第 2.2 节跟踪 S2 怎样验镜像、组装 ramdisk 和设备树，再由 `booti` 进入 Linux。核对实物可以查看[设备树](part-01-boot/02-machine.md)和[磁盘布局](part-02-security/05-slots.md)。
+3. **用户空间初始化**　从 `/init` 读到 `OS slot A confirmed` 或 `OS slot B confirmed`。第 3 节用一次 `system_a` 读取解释动态分区和块校验，再跟着 `/sbin/init` 看哪一项检查会阻止系统确认成功。第 4 节对照异常串口，完整复现实验见[第 06 章](part-02-security/06-security-tests.md)。
+
+QEMU 10.2.50 在宿主机上运行，虚拟机里是 RV64 Linux 6.18。宿主命令从仓库根目录执行，客体命令等开发镜像出现串口 shell 后再输入。只跑向量加无需下载模型。
 
 ## 2. 从应用提交到取回结果
 

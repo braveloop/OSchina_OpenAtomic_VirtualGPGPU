@@ -193,3 +193,57 @@ static void gpgpu_trace_append(GPGPUState *s, GPGPUTraceRecord *record)
 ```
 
 `8589934594` 拆开是第 2 代的第 2 条。第一行属于 Copy，第二行属于 Compute，连卡号、Context 和 ticket 都相同。查设备事件时要一起核对卡、代次、引擎和序号。查用户态调用时再带上 Context、Stream 和 ticket。IRQ 只记录当时观察到的来源，允许一次通知覆盖多个状态位。
+
+## 4. 一条 Managed 计算从入队到返回，时间花在哪里
+
+下面使用与第 25 章相同的 `capture-xl97uk89` 样本。运行了普通向量加和 Managed 向量加，两次都可能出现 `stream=2 ticket=2`。先找到设备执行记录，再在相邻时间内按应用线程、Context 和流核对，避免串到前一个进程。
+
+### 4.1 先读客体的 guest.ftrace
+
+| 客体时间（秒） | 事件 | 这时谁在做什么 |
+| --- | --- | --- |
+| 1.502140 | enqueue | 应用把计算交给流 2，取得 ticket 2 |
+| 1.502956 | ioctl_begin | 计算流的线程已经处理完前面的等待项，准备进入内核 |
+| 1.503030 | doorbell | KMD 发布 Compute 命令，序号 `8589934594` |
+| 1.503929、1.504217、1.504355 | page_fault | 等待线程先后处理三次缺页 |
+| 1.504426 | irq | 这张卡上观察到了中断，来源位为 1 |
+| 1.504483 | fence_done | 本次提交得到最终状态 0 |
+| 1.504503 | ioctl_return | 工作线程从计算 ioctl 返回 |
+
+从入队到工作线程开始 ioctl 相隔 816 µs。工作线程可能在等前面的依赖，也可能尚未获得 CPU。本次参数表所在的上传流到 1.502704 秒才出现 `fence_done`，这部分等待值得先查。最后一行是**后台线程**的返回时刻，应用线程的异步调用已经在入队后返回。
+
+### 4.2 再读同一条命令的设备记录
+
+在采集目录执行下列脚本。先限定设备 0、代次 2 和 Compute 引擎，再筛序号。设备的阶段值见[`GPGPUTraceStage`](../../userspace/include/abi/gpgpu_trace.h)。新采集请按自己的 `doorbell` 调整筛选值。
+
+```bash
+python3 - <<'PY'
+import json
+stages = {4: "RING_PUBLISH", 5: "ENGINE_BEGIN", 6: "ENGINE_END",
+          7: "FENCE_PUBLISH", 10: "GPUVA_FAULT", 11: "GPUVA_RESUME",
+          17: "FENCE_OBSERVED"}
+with open("gpgpu-trace-device-0.ndjson") as src:
+    for line in src:
+        r = json.loads(line)
+        if (r.get("reset_generation"), r.get("engine_id"), r.get("seqno")) != (2, 0, 8589934594):
+            continue
+        if r.get("stage") in stages:
+            print(r["host_ns"], stages[r["stage"]])
+PY
+```
+
+```text
+5906743842630 RING_PUBLISH
+5906743866441 ENGINE_BEGIN
+5906744233446 GPUVA_FAULT
+5906744804235 GPUVA_RESUME
+5906744837037 GPUVA_FAULT
+5906745046742 GPUVA_RESUME
+5906745069219 GPUVA_FAULT
+5906745182769 GPUVA_RESUME
+5906745202747 ENGINE_END
+5906745202823 FENCE_PUBLISH
+5906745297937 FENCE_OBSERVED
+```
+
+三对缺页和恢复都落在同一次 `ENGINE_BEGIN` 与 `ENGINE_END` 之间。命令只发了一次，Worker 在其中停下并恢复了三次。`FENCE_PUBLISH` 记录设备发布结果，`FENCE_OBSERVED` 记录驱动确认结果后送达宿主的事件。这两个位置的时间差还包括通知、调度和记录传递。

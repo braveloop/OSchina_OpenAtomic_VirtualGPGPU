@@ -20,8 +20,26 @@ sudo apt install build-essential gcc-riscv64-linux-gnu binutils-riscv64-linux-gn
     libelf-dev libgmp-dev libzstd-dev flex bison bc device-tree-compiler xxd openssl swig libgnutls28-dev \
     curl xz-utils bzip2 gzip fdisk e2fsprogs util-linux
 JOBS=8 make all
+```
+
+#### 1.1.1 一次 make all 会生成哪些文件
+
+以默认输出目录 `build/linux-stack/` 为例。在这一步，宿主机先准备程序，最后才把程序放进虚拟机能读到的介质。下面按构建脚本的实际调用顺序看。
+
+1. `sources` 校验下载的 BusyBox 和 avbtool。`build_qemu` 生成 `qemu/qemu-system-riscv64`。后面的制盘脚本还会运行一次这个程序，取回这台机器的设备树。
+2. `build_kernel` 先调用 `firmware`。它把 [RV32 向量加](../../firmware/rv32/vec_add.S) 等程序按固定顺序装进 `fw/rv32.bin`，生成分离签名 `fw/rv32.p7s`，并把签名证书转换为 `kernel/certs/tgpu.der`。先准备证书，驱动编译时才能嵌入它。
+3. Linux 依据 [virt.config](../../platform/linux/virt.config) 生成 `kernel/.config`，再编译 `kernel/arch/riscv/boot/Image` 和模块。构建脚本给 GPU 模块签名，输出顶层的 `tgpu.ko`。
+4. `build_uboot` 生成 SPL、U-Boot 主程序和制作用的 `mkimage`。`build_busybox` 与 `build_userspace` 分别生成串口环境需要的工具和测试程序。
+5. `build_image` 把内核、两个 ramdisk、设备树和系统分区装入 `nvme.img`。它还生成 `brom.elf`、`otp.bin` 和 `flash.bin`。QEMU 启动时同时使用这些文件。
+
+**怎样确认准备好了？** 在宿主机检查本轮打包清单，接着启动虚拟机。
+
+```bash
+(cd build/linux-stack && sha256sum -c SHA256SUMS)
 make run
 ```
+
+如果清单里某项显示 `FAILED`，先查这个产物是在哪一步更新的。清单只覆盖打包时列出的文件。`nvme.img` 会随开机次数和成功状态发生变化，未列入清单。要判断这块盘最近选过哪个槽，可以按[第 05 章](../part-02-security/05-slots.md)直接读取 `misc`。
 
 ### 1.2 怎样判断已经进入客体
 

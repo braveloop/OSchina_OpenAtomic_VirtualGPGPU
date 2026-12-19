@@ -158,3 +158,28 @@ worker->sim_cycle++;
 若还有加载会返回，模型可以把周期推进到最近一次完成，记录中间的空闲时间。若只剩下等待缺页恢复的任务，执行器返回 WAITING，等驱动应答。只有既无就绪任务，也没有能推进的等待事件时，才进入异常处理。
 
 在[设备测试](../../qemu-10.2.50/tests/qtest/gpgpu-test.c) 中分别查 `raw-scoreboard`、`waw-scoreboard` 和 `shuffle-donor`。对照[第 24 章](../part-07-trace/24-cycle.md)的实测记录时要注意，一个 Warp 等待的同一周期，另一个 Warp 仍可能成功发射。不能把所有 Warp 的等待周期相加当作 Worker 空闲时间。
+
+## 5. 加载返回时，怎样确认结果仍属于这个 Warp
+
+等待寄存器时，执行器还要记住返回值应该交给谁。一个 Worker 槽可以反复容纳不同的 Warp，单靠槽号和目标寄存器号无法确定接收者。
+
+1. `worker_init_slot` 先把旧 `slot_generation` 加 1，暂存在局部变量。清空整个槽后，把新代次和线性 Warp 编号写回，再初始化每个 lane 的 PC 和寄存器。
+2. 加载发射后，模型保留这条加载对应的目标寄存器、参与线程掩码和可返回周期。还没到 `ready_cycle` 时，后续依赖它的指令要继续等待。
+3. 到达返回周期时，先检查调度器有无取消当前工作，再依次检查 dispatch、设备复位代次和槽的代次。通过后，才按掩码给相应线程写回。
+
+[`gpgpu_core.c`](../../qemu-10.2.50/hw/gpgpu/gpgpu_core.c) · 第 1206–1215 行
+
+```c
+if (!completion->valid || completion->ready_cycle >
+                          worker->sim_cycle) {
+    continue;
+}
+if (!qatomic_read(&s->warp_scheduler.cancelled) &&
+    completion->dispatch_epoch == worker->dispatch_epoch &&
+    completion->reset_generation ==
+        worker->dispatch_reset_generation &&
+    completion->reset_generation == s->reset_generation &&
+    completion->slot_generation == slot->slot_generation) {
+```
+
+**这三种编号分别防什么错误？** 假设 Worker 0 的槽 2 被复用。即使没有发生卡复位，同一次计算里先后占用该槽的两个 Warp 仍要靠 `slot_generation` 区分。换了一次计算要看 `dispatch_epoch`。整张卡复位后，还要用 `reset_generation` 排除旧代执行结果。这些字段都属于执行器内部，应用程序不负责填写。

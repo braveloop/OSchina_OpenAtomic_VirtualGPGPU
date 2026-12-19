@@ -109,3 +109,19 @@ static void gpgpu_vram_write(void *opaque, hwaddr addr, uint64_t val,
 ```bash
 grep 'pci 0000:01:00.0: BAR .*assigned' build/linux-stack/test-logs/linux.log
 ```
+
+### 3.1 实例　驱动写了三次，QEMU 分别进入哪段代码
+
+按这次启动的 BAR 分配结果，跟踪 Copy 环的第 66 条命令。以下是客体物理地址的换算，实际内核通过 `pcim_iomap_region` 返回的映射访问。设备回调只收到窗口内的偏移、访问宽度和数据。
+
+| 访问目的 | 本轮窗口起点 | 窗口内偏移 | 对应的客体物理地址 |
+| --- | --- | --- | --- |
+| 写 Copy 槽 1 的首字节 | BAR2 `0x800000000` | `0x1040` | `0x800001040` |
+| 发布 Copy 队尾 | BAR0 `0x40000000` | `0x0550` | `0x40000550` |
+| 通知 Copy 引擎 | BAR4 `0x40100000` | `0x0004` | `0x40100004` |
+
+1. [`tgpu_issue`](../../linux-6.18/drivers/gpu/tgpu/tgpu_queue.c) 用 `memcpy_toio` 写入 64 字节。这次拷贝会拆成多次窗口访问。[`gpgpu_vram_write`](../../qemu-10.2.50/hw/gpgpu/gpgpu.c) 把字节写到这张卡的显存，设备随后可以从这个槽取回命令。
+2. `wmb()` 之后写队尾 66。`gpgpu_ctrl_write` 根据 `COPY_RING_TAIL` 更新这条环的生产进度。这里的 66 代表队尾位置，既不包含主存地址，也不包含要搬运的数据。
+3. 最后向门铃写 66。`gpgpu_doorbell_write` 从偏移 4 识别 Copy，引擎回调读取刚才的槽。真正访问主存用的是槽里的 DMA 地址，详见[第 09 章](09-dma.md)。
+
+因此，若在回调里只看见 `addr=4`，先看命中的是哪个 `MemoryRegion`。同一张卡的三个窗口都可以有偏移 4，它们各自对应的动作完全不同。

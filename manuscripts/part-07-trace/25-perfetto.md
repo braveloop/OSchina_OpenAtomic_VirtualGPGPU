@@ -95,3 +95,34 @@ def merge(folder):
 4. `FENCE_PUBLISH` 已出现而调用迟迟未返回，继续查 IRQ、`fence_done` 和 `ioctl_return`。
 
 只想复查客体时，可以在客体执行 `echo 1 > /sys/kernel/tracing/events/tgpu/enable`，再运行 `TGPU_TRACE_RUNTIME=1 tgpu-vec-add 0 managed`，从 `/sys/kernel/tracing/trace` 查看记录。
+
+### 4.1 三次缺页分别落在 A、B、C 的哪里
+
+上面已经确认三条缺页属于同一条 Compute 命令。现在打开同一份设备 0 的原始记录，对照 [`gpgpu_core.c`](../../qemu-10.2.50/hw/gpgpu/gpgpu_core.c) 中三个 `cycle_slot` 调用。这里最容易读错的是字段名 `pc`。
+
+- `fault_wait` 写入的是设备记录的缺页虚拟地址，回答“访问哪块数据时停下”。
+- `fault_resume` 在这个字段写 0。它说明调度器已收到恢复通知。
+- `fault_retry` 写入重试指令的 PC，回答“回到哪条指令继续执行”。
+
+```bash
+python3 - <<'PY'
+import json
+with open("gpgpu-trace-device-0.ndjson") as src:
+    for line in src:
+        r = json.loads(line)
+        if r.get("seqno") == 8589934594 and r.get("event") in (
+                "fault_wait", "fault_resume", "fault_retry"):
+            print(r["worker_id"], r["slot_id"], r["slot_generation"],
+                  r["event"], hex(r["pc"]), r["cycle_begin"])
+PY
+```
+
+本轮只涉及一个 Warp。按同一 Worker、槽号及槽代次将相邻事件配对，再用重试 PC 减去入口 `0x120000`，就能在 [vec_add.S](../../firmware/rv32/vec_add.S) 的反汇编中找到对应操作。
+
+| 缺页 GPUVA | 重试 PC | 对应指令 | 本轮访问 |
+| --- | --- | --- | --- |
+| `0x01000000` | `0x12001c` | `lw t3,0(t2)` | 读取 A |
+| `0x01010000` | `0x120024` | `lw t5,0(t4)` | 读取 B |
+| `0x01020000` | `0x120030` | `sw t6,0(t2)` | 写入 C |
+
+最后一组 `fault_wait` 和 `fault_retry` 的模型周期都为 100。两条记录的 `host_ns` 却从 `5906745056964` 增到 `5906745187219`，间隔约 130 µs。Worker 等待期间模型周期可以停住，宿主机处理缺页仍然花了时间。读性能图时，先看字段代表的是哪一种时间，再判断这段停顿对程序实际耗时的影响。

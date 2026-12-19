@@ -135,3 +135,86 @@ cd build/linux-stack/test-logs
 grep -E 'attempt|misc committed|corrupted|verification failed|confirmed' \
     S5-root.log S9-retry7.log S9-os.log
 ```
+
+### 3.3 两个槽都坏了，怎样从串口修复 A
+
+**实验要回答的问题**　两份 S2 都不能执行时，机器靠谁收下新镜像？修复完成后，哪一步才允许继续启动？按 [`recover`](../../platform/boot/s1/tgpu_boot.c) 和测试程序的顺序看一遍。
+
+#### 3.3.1 进入恢复入口
+
+1. 测试在虚拟磁盘副本的 1 MiB 和 5 MiB 处分别再偏移 1024 字节，各改动一个字节。命中 `s2_a` 和 `s2_b`。BROM 和 NOR 中的固件仍然可用，U-Boot 可以执行恢复程序。
+2. S1 先后拒绝两份 S2，把每个失败槽的 `bootable` 和 `successful_boot` 清零，并写回 `misc`。下一轮选槽找不到候选，转入 `recover`。
+3. 检查 `S2-recovery.log`。应该按顺序看到以下四行，并且后面没有 `Starting kernel`。
+
+```text
+TGPU: OS slot A rejected (-13)
+TGPU: OS slot B rejected (-13)
+TGPU: OS Authentication Fail
+TGPU: minifastboot
+```
+
+**看到提示后没有响应怎么办？** `recover` 先打印入口名称，再读 OTP 的生命周期。只有值为 1 时才会接收串口命令。生产策略在这里停止。若串口只到 `invalid NVMe layout`，S1 还没有取得可用的分区表，连选槽都没开始。
+
+#### 3.3.2 为什么修复过程会出现三个 OKAY
+
+测试程序重新启动同一份测试盘。收到恢复提示后，它把本次构建出的 `s2-0.itb` 按二进制原样发给 S1。下面的 `data` 是文件内容，直接在串口粘贴文件名无法完成下载。
+
+[`check.py`](../../tests/linux/check.py) · 第 301–310 行
+
+```python
+disk = corrupt("nvme.img", (1 << 20) + 1024, (5 << 20) + 1024)
+log = boot("S2-recovery", "TGPU: minifastboot", TGPU_NVME=disk,
+           forbidden=("Starting kernel",))
+require(log, "OS slot A rejected", "OS slot B rejected", "OS Authentication Fail")
+data = (OUT / "s2-0.itb").read_bytes()
+command = f"download:{len(data):08x}\n".encode() + data + b"flash:s2_a\nset_active:a\n"
+log = boot("S2-repair", READY, command, prompt="TGPU: minifastboot", TGPU_NVME=disk)
+require(log, "OKAY", "OS slot A confirmed")
+log = boot("S2-confirmed", READY, TGPU_NVME=disk)
+require(log, "boot_a previously confirmed", "slot=a remaining=6 success=1")
+```
+
+| 串口交互 | S1 具体做了什么 | 如何判断这一步通过 |
+| --- | --- | --- |
+| `download:` 加八位十六进制长度 | 长度必须在 1 字节到 64 MiB 之间。S1 返回 `DATA` 和长度，随后从串口接收指定字节数，暂存在 `0x94000000` | 第一个 `OKAY` 表示已收齐，最后一个扇区的空余字节已补零 |
+| `flash:s2_a` | 只在前 12 个 GPT 分区中按名字查找，检查扇区数是否放得下，再调用 `blk_dwrite` | 第二个 `OKAY` 表示块写入成功，签名尚待检查 |
+| `set_active:a` | `load_s2` 重新读盘验 FIT，`execute_s2` 继续检查系统镜像。全部成功后把 A 设为 `[15, 1, 0, 7]` 并写回 | 第三个 `OKAY` 允许 S1 返回选槽循环。验签失败会收到 `FAILverification` |
+
+#### 3.3.3 谁把最后一个 0 改成了 1
+
+`S2-repair.log` 中，S1 在同一次启动里重新选择 A，先扣掉一次尝试。Linux 启动后，第二阶段 init 确认六张卡可用，`boot-ok` 才把 `successful_boot` 置 1。下一轮复用这块盘，读取 `S2-confirmed.log`。
+
+```bash
+(
+    cd build/linux-stack/test-logs || exit 1
+    grep -E '^(DATA|OKAY|TGPU: NVMe boot_|TGPU: S1 misc|TGPU: OS slot)' \
+        S2-repair.log S2-confirmed.log
+)
+```
+
+```text
+S2-repair.log:TGPU: NVMe boot_a attempt 1
+S2-repair.log:TGPU: S1 misc committed slot=a remaining=6 success=0
+S2-repair.log:TGPU: OS slot A confirmed
+S2-confirmed.log:TGPU: NVMe boot_a previously confirmed
+S2-confirmed.log:TGPU: S1 misc committed slot=a remaining=6 success=1
+```
+
+两次都是 `remaining=6`，第二次的 `success` 已变为 1。这里同时证明两件事，Linux 的确认结果已写到盘上，S1 也识别了它。若每次都打印 `attempt 1`，先确认启动命令有没有重新制盘或把 `misc.init` 复制回测试盘。
+
+### 3.4 系统能启动，为什么驱动仍然装不上
+
+`S6-S7.log` 中有两次刻意安排的失败。两次都在同一台开发虚拟机里，先看失败发生在哪一级，再检查换回正常文件后的结果。
+
+1. **模块装载阶段**　测试先卸载驱动，从原模块中取出不带尾部签名的副本，尝试装入。内核打印 `Loading of unsigned module is rejected`。这一次驱动没有注册，检查 GPU 程序没有意义。
+2. **设备探测阶段**　测试用临时文件覆盖固件的访问路径，保留原来的分离签名，再装入正确签名的模块。这次 PCI 总线调用了六次 `probe`，每次都在读固件后失败。查看失败行前面的总线地址，可以逐卡确认。
+3. **恢复验证**　取消临时挂载、重载正常驱动，再运行卡 0 的向量加。若此时计算也失败，就需要单独查正常镜像和驱动，不能只凭前面的拒绝日志判定实验成功。
+
+```bash
+log=build/linux-stack/test-logs/S6-S7.log
+grep 'Loading of unsigned module is rejected' "$log"
+grep 'RV32 firmware refused' "$log"
+grep '32/32 lanes' "$log"
+```
+
+本次日志中，第一组只有一条拒绝记录，第二组从 `0000:01:00.0` 到 `0000:06:00.0` 各一条，最后一组出现 `C[0]=1 C[31]=94`。如果要从这些设备地址继续追到驱动入口，见[第 07 章](../part-03-pcie/07-enumeration.md)。

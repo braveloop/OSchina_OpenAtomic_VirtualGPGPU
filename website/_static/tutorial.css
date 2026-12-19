@@ -8,11 +8,23 @@
 .content code { overflow-wrap: anywhere; }
 .content pre { border-radius: .45rem; }
 .content table { display: block; overflow-x: auto; width: max-content; max-width: 100%; }
-.content h1, .content h2, .content h3 { scroll-margin-top: 1.5rem; }
-@media (min-width: 105em) {
+.content article :is(h1, h2, h3, h4) { scroll-margin-top: 1.5rem; line-height: 1.45; }
+.content article h3 { font-size: 1.22rem; margin-top: 1.75em; }
+.content article h4 { font-size: 1.08rem; margin-top: 1.6em; }
+.content article :is(ul, ol) { padding-left: 1.65em; }
+.content article li + li { margin-top: .45em; }
+.content article li::marker { color: var(--color-brand-primary); font-weight: 600; }
+.content article li > ul { list-style-type: circle; }
+.content article :not(pre) > code { border-radius: .2rem; }
+.content article td { line-height: 1.65; }
+.toc-tree a.reference { line-height: 1.5; }
+.toc-tree a.reference:hover { color: var(--color-brand-content); }
+
+/* Use the existing, scroll-aware chapter outline on the left on wide screens.
+   Smaller screens retain Furo's two independent navigation drawers. */
+@media screen and (min-width: 82.01em) {
   .page {
-    --tutorial-sidebar-width: clamp(16rem, 16vw, 17rem);
-    width: calc(100% - 12rem);
+    --tutorial-sidebar-width: clamp(15rem, 18vw, 18rem);
     max-width: 94rem;
     margin-inline: auto;
   }
@@ -23,7 +35,35 @@
   .sidebar-drawer, .main, .content { min-width: 0; }
   .sidebar-container { width: 100%; }
   .content { width: auto; flex: 1; }
+  .page:has(.current-page) { flex-direction: row-reverse; }
+  .page:has(.current-page) .main { flex-direction: row-reverse; }
+  .page:has(.current-page) .sidebar-drawer {
+    border-right: none;
+    border-left: 1px solid var(--color-sidebar-background-border);
+  }
+  .page:has(.current-page) .toc-drawer {
+    padding: 0;
+    border-right: 1px solid var(--color-background-border);
+  }
+  .page:has(.current-page) .toc-title-container { display: none; }
+  .page:has(.current-page) .toc-tree {
+    padding: 1.8rem 1rem;
+    border-left: none;
+    font-size: .875rem;
+  }
+  .page:has(.current-page) .toc-tree > ul { padding-left: 0; }
+  .page:has(.current-page) .toc-tree > ul > li:first-child > a {
+    display: block;
+    color: var(--color-brand-content);
+    font-size: 1rem;
+    font-weight: 700;
+    margin-bottom: .5rem;
+  }
 }
+@media (max-width: 63em) {
+  .content article :is(h1, h2, h3, h4) { scroll-margin-top: calc(var(--header-height) + 1rem); }
+}
+
 @media (max-width: 67em) {
   .content { overflow-wrap: anywhere; }
   .content pre { overflow-x: auto; }

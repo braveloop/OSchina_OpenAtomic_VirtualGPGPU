@@ -247,3 +247,27 @@ log=build/linux-stack/test-logs/linux.log
 grep -F '[1234:1337]' "$log"
 grep -F 'translated DMA, 4 MSI-X, signed RV32' "$log"
 ```
+
+### 4.1 实例　串口提示 id 0x8 找不到映射，为什么六张卡都能工作
+
+默认镜像的启动记录里有这样一行。
+
+```text
+OF: /soc/pci@30000000: no iommu-map translation for id 0x8 on (null)
+```
+
+看到地址翻译告警，先查这次请求来自哪个 PCI 功能。不能把其中的 8 当成第八张卡，也不能直接拿它去对照 Linux 的 IOMMU 分组号。
+
+1. **查设备位置。** PCI 的 Requester ID 由总线号、设备号、功能号拼成。`00:01.0` 的编号为 `0x0008`，正是 [virt.sh](../../platform/qemu/virt.sh) 挂载的 IOMMU 自己。NVMe 在 `00:02.0`，对应 `0x0010`。第一张 GPU 在 `01:00.0`，对应 `0x0100`。
+2. **查设备树。** 在宿主机读取本轮制盘使用的表。每四个数是一组，依次为起始 RID、IOMMU 的 phandle、映射起点、覆盖数量。命令按十六进制打印。
+
+```bash
+fdtget -tx build/linux-stack/virt.dtb /soc/pci@30000000 iommu-map
+```
+
+```text
+0 8000 0 8 9 8000 9 fff7
+```
+
+3. **解释结果。** [QEMU 生成设备树](../../qemu-10.2.50/hw/riscv/virt.c)时把范围拆成了两段。第一段覆盖 0～7，第二段从 9 开始，恰好跳过 IOMMU 本身。NVMe 和六个 GPU 的 RID 均落在第二段。
+4. **回到驱动确认。** 在同一份日志中搜索 `tgpu 0000:01:00.0: accel0`，可以看到 `translated DMA`。这才是该卡通过驱动检查的证据。若报错 ID 指向 `0x0100`，就需要检查该端点的映射和探测结果，不能照搬上面的判断。

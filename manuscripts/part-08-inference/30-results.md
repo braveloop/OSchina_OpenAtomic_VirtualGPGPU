@@ -152,6 +152,57 @@ for log in sorted(Path('build/linux-stack/bench/test-logs').glob('qwen-*-standar
 PY
 ```
 
+### 4.1 六卡更慢，时间究竟花在哪里
+
+先读同一目录的两份 `standard` 批量日志。下面用同一组样本，逐步排除输入、算子数和传输量的差异。
+
+```text
+QWEN_PERF profile=standard submit=batch fast=9395 doorbells=247 exec_ns=4114840713
+QWEN cards=1 input=12 generated=32 prefill_ns=1038157700 decode_ns=3187685600
+
+QWEN_PERF profile=standard submit=batch fast=9395 doorbells=978 exec_ns=4086310059
+QWEN cards=6 input=12 generated=32 prefill_ns=1202211700 decode_ns=3413695200
+```
+
+#### 4.1.1 先看两次计算的结果
+
+在宿主机仓库根目录执行。这里选取上面的两份原始日志。新脚本如果给文件名增加了分块后缀，应同时选取同一种分块。
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+logs = Path("build/linux-stack/bench/test-logs")
+def output(cards):
+    file = logs / f"qwen-{cards}-standard-batch.log"
+    lines = file.read_text(errors="replace").splitlines()
+    row, = [s for s in lines if s.startswith("QWEN_IDS ")]
+    return list(map(int, row.split()[1:]))
+a, b = output(1), output(6)
+for i, (x, y) in enumerate(zip(a, b)):
+    if x != y:
+        raise SystemExit(f"第 {i+1} 个输出开始不同，单卡 {x}，六卡 {y}")
+assert len(a) == len(b) == 32, (len(a), len(b))
+print(len(a), a[:3], a[-3:])
+PY
+```
+
+这组记录输出 `32 [104455, 9909, 9286] [5373, 113272, 5373]`。上面的循环检查全部 32 个 ID。两次输出相同还可能来自同一个实现错误，因此正式验收还要用 `check.py` 对照参考 ID。若第一个差异出现在第二项，就沿第 27 章的 `pos=12` 查找，之后的输入已经发生改变。
+
+#### 4.1.2 把多出来的 731 次门铃分开
+
+- **状态上传**　原来每个位置上传 1 份，现在每张卡各 1 份，增加 `43 × 5 = 215` 次。
+- **跨卡交接**　每个位置交接 5 次，每次一读一写，增加 `43 × 5 × 2 = 430` 次。对应的有效数据合计 `430 × 3584 = 1541120` 字节。
+- **计算提交**　原来每个位置拆 4 组。分层后每卡一组，共 6 组，增加 `43 × 2 = 86` 次。
+- **输出回读**　两次都只回读 32 个 ID。这一项没有增加。
+
+加起来是 `215 + 430 + 86 = 731`，与 `978 − 247` 一致。若换成逐条提交或输入提前结束，必须重新计算这四项。
+
+#### 4.1.3 计时器分别围住了哪段代码
+
+[客体 bench()](../../tests/linux/qwen.c) 在预热后开始计时，首个输出多用了约 164.05 ms，后续解码多用了约 226.01 ms。[设备模型](../../qemu-10.2.50/hw/gpgpu/gpgpu.c) 则按设备累计命令执行时间。六卡相加的 `exec_ns` 反而比单卡少约 28.53 ms。
+
+两份日志能证明同样的输出经历了更多次提交和交接。要确定有多少时间花在等待上一张卡，需要跟踪同一个位置，依次标出上一张卡计算完成、下载返回、下一张卡上传返回和开始计算的时刻。客体计时和宿主设备累计值覆盖的范围不同，直接相减得不到 DMA 耗时。
+
 ## 5. 现有记录还不能证明什么
 
 - 空闲卡 FLR 不能证明在途任务能够按 Context 单独终止。还要检查错误 Fence、其他 Context 的结果、AER 回调顺序和 DMA 页面回收。
