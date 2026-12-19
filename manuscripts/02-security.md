@@ -107,7 +107,9 @@ SE 在交给 SPL 前发现镜像损坏，可以退回 ROM 尝试另一份 GBI。
 AMD 的 [Zynq UltraScale+ BootROM 错误记录](https://docs.amd.com/r/en-US/ug1085-zynq-ultrascale-trm/CSU-BootROM-Error-Codes) 会保留首次和末次镜像的错误。
 本机用串口按尝试顺序记录包名和失败阶段，重新上电后需要从宿主保存的日志追查。
 
-下面截取 `S2-pm.log`。
+下面截取 `S2-pm.log`。在 `test-logs/S2-pm/latest/` 里，这些行都应来自 `se.log`。
+两份 PM 都没通过时，`ap.log` 必须为零字节。若它已有 SPL 横幅，说明在验证失败时仍发生了交接，应查放行条件。
+若仅第一份损坏，SE 应出现 `GBI B verified`，随后 AP 才能出现 SPL。
 测试让两份 NOR 包的 PM 载荷都与清单中的摘要不符。
 
 ```text

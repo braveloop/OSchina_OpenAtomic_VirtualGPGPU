@@ -13,8 +13,11 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "platform/qemu"))
+import bootlog
+
 OUT = Path(os.environ.get("OUT", ROOT / "build/linux-stack")).resolve()
-LOG = OUT / "test-logs"
+LOG = Path(os.environ.get("TGPU_TEST_LOG", OUT / "test-logs"))
 SLOTS = (0x40000, 0x440000)
 READY = "Run tgpu-vec-add"
 AUTH_FAIL = "TGPU BROM: Authentication Fail"
@@ -33,35 +36,35 @@ def boot(name, expected, command=None, forbidden=(), timeout=60, prompt=READY, *
     env = {k: v for k, v in os.environ.items()
            if k not in ("TGPU_FLASH", "TGPU_OTP", "TGPU_NVME", "TGPU_BROM",
                         "TGPU_TEST_EMPTY_PORT", "TGPU_IOMMU_STOP_DELAY_US")}
-    env.update(OUT=str(OUT), **images)
+    session = bootlog.create(LOG / name)
+    env.update(OUT=str(OUT), TGPU_UART_DIR=str(session), **images)
     # NVMe now has persistent A/B metadata. Tests never alter the live disk.
-    with tempfile.TemporaryDirectory(prefix="tgpu-boot-") as scratch, logfile.open("wb") as output:
+    with tempfile.TemporaryDirectory(prefix="tgpu-boot-") as scratch, (session / "qemu.log").open("wb") as diagnostics:
         if "TGPU_NVME" not in env:
             env["TGPU_NVME"] = Path(scratch) / "nvme.img"
             fresh_disk(env["TGPU_NVME"])
-        p = subprocess.Popen(["bash", "platform/qemu/virt.sh"], cwd=ROOT,
-                             env=env, stdin=subprocess.PIPE, stdout=output,
-                             stderr=subprocess.STDOUT)
+        p = subprocess.Popen(["bash", "platform/qemu/virt.sh", "batch"], cwd=ROOT,
+                             env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=diagnostics)
         try:
             deadline = time.monotonic() + timeout
             while True:
-                log = logfile.read_text(errors="replace").replace("\r", "")
-                if command and prompt in log:
+                se = bootlog.plain(session, "se")
+                ap = bootlog.plain(session, "ap")
+                # Only the AP UART can accept a command, including recovery.
+                if command and prompt in ap:
                     payload = command if isinstance(command, bytes) else (command + "\npoweroff -f\n").encode()
                     p.stdin.write(payload)
                     p.stdin.flush()
                     command = None
-                if expected in log and not command:
+                observed = se if expected == AUTH_FAIL else ap
+                if expected in observed and not command:
                     if expected.startswith("reboot: ") and p.wait(timeout=10):
-                        raise RuntimeError(f"QEMU failed, see {logfile}")
+                        raise RuntimeError(f"QEMU failed, see {session}/qemu.log")
                     break
                 if p.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError(f"{name}: missing {expected!r} in {logfile}")
+                    raise RuntimeError(f"{name}: missing {expected!r}, see {session}")
                 time.sleep(0.05)
-            for bad in ("Kernel panic", "BUG:", "WARNING:", *forbidden):
-                if bad in log:
-                    raise RuntimeError(f"{name}: unexpected {bad!r} in {logfile}")
-            return log
         finally:
             if p.poll() is None:
                 p.terminate()
@@ -71,6 +74,27 @@ def boot(name, expected, command=None, forbidden=(), timeout=60, prompt=READY, *
                     p.kill()
                     p.wait()
             p.stdin.close()
+            # Preserve plain-text test artifacts and TAP/trace consumers, even
+            # when an expected failure halted ROM before the AP was released.
+            se = bootlog.plain(session, "se")
+            ap = bootlog.plain(session, "ap")
+            log = se + ap
+            logfile.write_text(log)
+
+        early = re.compile(r"^(?:TGPU (?:BROM|SE|PM):|\[(?:DEBUG|TRACE)\] \[(?:BROM|AUTH|SE|PM)\] )")
+        if any(early.match(line) for line in ap.splitlines()):
+            raise RuntimeError(f"{name}: early firmware on AP, see {session}")
+        if any(not early.match(line) for line in se.splitlines() if line):
+            raise RuntimeError(f"{name}: unexpected SE output, see {session}")
+        if expected == AUTH_FAIL:
+            if ap:
+                raise RuntimeError(f"{name}: AP ran after a ROM failure, see {session}")
+        elif not re.search(r"TGPU BROM: GBI [AB] verified", se) or "U-Boot SPL" not in ap:
+            raise RuntimeError(f"{name}: missing SE/AP handoff, see {session}")
+        for bad in ("Kernel panic", "BUG:", "WARNING:", *forbidden):
+            if bad in log:
+                raise RuntimeError(f"{name}: unexpected {bad!r} in {logfile}")
+        return log
 
 
 def require(log, *items):
@@ -229,6 +253,11 @@ grep 'tgpu_job: stop_' /sys/kernel/tracing/trace
 echo 0000:01:00.0 > /sys/bus/pci/drivers/tgpu/bind && tgpu-vec-add 0 && echo "REBIND-"OK
 """, TGPU_IOMMU_STOP_DELAY_US="3000",
                forbidden=("shutdown unconfirmed:", "queue stop timeout:", "stop unconfirmed:"))
+    if "tgpu.life=1" in log:
+        require_order(log, "[DEBUG] [BROM] M-mode verifier",
+                      "[DEBUG] [SPL] loaded opensbi dst=0x80100000 bytes=",
+                      "[DEBUG] [NVME] admin SQ/CQ online", "[DEBUG] [AVB] avb_slot_verify",
+                      "<7>initcall ", "compute ring base=", READY)
     require_order(log, "\nFLR-OK\n", "tgpu_job: stop_drained bdf=0100 ",
                   "tgpu_job: stop_irqs bdf=0100 ", "tgpu_job: stop_done bdf=0100 ",
                   "\nREBIND-OK\n")
@@ -491,7 +520,8 @@ insmod /lib/modules/tgpu.ko || poweroff -f
                     ROOT / "u-boot-2025.10"], check=True, cwd=ROOT)
     prod = tmp / "brom.elf"
     log = boot("S8-production", "production guest shell disabled", TGPU_BROM=prod,
-               TGPU_OTP=tmp / "otp.bin", forbidden=(READY, "=> "))
+               TGPU_OTP=tmp / "otp.bin", forbidden=(READY, "=> ", "[DEBUG] [", "[TRACE] [",
+                                                   "initcall_debug", "compute ring base="))
     require(log, "tgpu.life=2", " confirmed")
     rejected("S8-debug", TGPU_OTP=test_otp, TGPU_BROM=prod)
     print("PASS S8-production shell locked", flush=True)

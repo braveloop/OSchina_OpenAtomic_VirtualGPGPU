@@ -92,9 +92,22 @@ static int assemble(struct loader *l)
     copy(rd + used + len, trailer, 8);
     copy(rd + used + len + 8, "#BOOTCONFIG\n", 12);
     l->rd_size = used + len + 20;
+    if (l->lifecycle == 1) {
+        char msg[160];
+        l->format(msg, sizeof(msg),
+                  "[DEBUG] [S2] kernel=%#lx bytes=%lu dtb=%#lx bytes=%lu\n",
+                  KERNEL_ADDR, kernel, DT_ADDR, l->parts[3].size);
+        l->log(msg);
+        l->format(msg, sizeof(msg),
+                  "[DEBUG] [S2] ramdisk=%#lx generic=%lu vendor=%lu bootconfig=%lu total=%u\n",
+                  RD_ADDR, first, second, len, l->rd_size);
+        l->log(msg);
+    }
     n = l->format(l->args, sizeof(l->args),
-                  "%s %s bootconfig tgpu.slot=%u tgpu.version=%u tgpu.life=%u",
-                  boot + 44, vendor + 28, l->image->slot, l->image->version, l->lifecycle);
+                  "%s %s%s bootconfig tgpu.slot=%u tgpu.version=%u tgpu.life=%u",
+                  boot + 44, vendor + 28,
+                  l->lifecycle == 1 ? " console_msg_format=syslog loglevel=8 initcall_debug" : "",
+                  l->image->slot, l->image->version, l->lifecycle);
     return n > 0 && n < sizeof(l->args) ? 0 : -5;
 }
 
@@ -102,7 +115,7 @@ __attribute__((section(".entry")))
 int s2_main(struct loader *l)
 {
     static const char *const requested[] = {"boot", "init_boot", "vendor_boot", "dtbo", 0};
-    l->log("\nTGPU: S2 verifying vbmeta and chained boot\n");
+    l->log("TGPU: S2 verifying vbmeta and chained boot\n");
     if (l->verify(l, requested))
         return -1;
     l->log("TGPU: S2 AVB verified, assembling boot v4 + bootconfig\n");

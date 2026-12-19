@@ -26,19 +26,26 @@ case ${seq:-} in
     ''|*[!0-9]*) refuse ;;
 esac
 echo 'TGPU: init first_stage'
+debug() {
+    if [ "${life:-}" = 1 ]; then echo "[DEBUG] [INIT] $*"; fi
+}
+debug "slot=$suffix seq=$seq waiting for /dev/nvme0n1p15"
 i=0
 while [ ! -b /dev/nvme0n1p15 ] && [ "$i" -lt 100 ]; do
     $bb usleep 100000
     i=$((i+1))
 done
+debug "NVMe wait iterations=$i interval_ms=100"
 /verity "$slot" || refuse
 for name in system vendor product; do
     target=/root/$name
     [ "$name" != system ] || target=/root
     $bb mount -t ext4 -o ro,noload "/dev/mapper/${name}_$suffix" "$target" || refuse
+    debug "mounted ${name}_$suffix on $target ext4 ro,noload"
 done
 echo 'TGPU: init policy check'
 read -r board < /root/product/etc/board || refuse
 [ "$board" = tgpu-virt ] && [ -r /root/vendor/lib/modules/tgpu.ko ] || refuse
 for dir in dev sys proc; do $bb mount --move "/$dir" "/root/$dir"; done
+debug "board=$board moving to verified root /sbin/init"
 exec /bin/busybox switch_root /root /sbin/init "$slot" "$version" "$life" "$seq"

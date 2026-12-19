@@ -59,18 +59,34 @@
 
 ## 构建与运行
 
+在仓库根目录执行 `make core`，可以按开发顺序查看重写范围和当前行数。每一项都指向编译时使用的源码。
+
+| 查询命令 | 源码目录 | 起点 |
+| --- | --- | --- |
+| `make core TOPIC=linux` | `linux-6.18/drivers/gpu/tgpu/` | [PCI 驱动探测](../linux-6.18/drivers/gpu/tgpu/tgpu_drv.c)、[命令提交](../linux-6.18/drivers/gpu/tgpu/tgpu_queue.c) |
+| `make core TOPIC=qemu` | `qemu-10.2.50/hw/gpgpu/` | [设备模型](../qemu-10.2.50/hw/gpgpu/gpgpu.c)、[GPUVM](../qemu-10.2.50/hw/gpgpu/gpgpu_vm.c)、[SIMT](../qemu-10.2.50/hw/gpgpu/gpgpu_core.c) |
+| `make core TOPIC=platform` | `platform/` | [虚拟机拓扑](../platform/qemu/virt.sh)、[S1](../platform/boot/s1/tgpu_boot.c)、[首阶段 init](../platform/linux/initramfs/init) |
+
+用户库在 [userspace/libtgpu/tgpu.c](../userspace/libtgpu/tgpu.c)，向量加程序在 [firmware/rv32/vec_add.S](../firmware/rv32/vec_add.S)。
+
 在 Ubuntu 宿主机的仓库根目录执行以下命令。仓库根目录下的 `u-boot-2025.10/`、`linux-6.18/` 和 `qemu-10.2.50/` 分别存放启动程序、内核和模拟器源码。首次构建还会下载 BusyBox 1.37.0 和 AOSP avbtool，使用前校验 SHA-256。
 
 ```bash
 sudo apt install build-essential gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu \
-    libc6-dev-riscv64-cross python3 python3-venv python3-cryptography python3-setuptools \
+    libc6-dev-riscv64-cross python3 python3-dev python3-venv python3-cryptography python3-setuptools m4 \
     ninja-build pkg-config libglib2.0-dev libpixman-1-dev zlib1g-dev libssl-dev \
     libelf-dev libgmp-dev libzstd-dev flex bison bc device-tree-compiler xxd openssl swig libgnutls28-dev \
     curl xz-utils bzip2 gzip fdisk e2fsprogs util-linux
 JOBS=8 make all
 ```
 
-构建完成后执行 `make run`。`make run` 启动 QEMU，当前终端随后接到客体串口。开机时先出现固件日志。等到 `Run tgpu-vec-add` 和 shell 提示符出现，再输入下面的命令。最后一行关闭的是虚拟机。
+构建完成后执行 `make run`。同一终端先打印 SE 口的 BROM、SE 和 PM 日志，出现 `[SE → AP]` 后继续显示 U-Boot SPL 到 Linux 的启动过程。左侧的 `[0.000000s]` 从首条串口记录开始计时，切换到 AP 后接着计时。Linux 就绪时会显示启动总秒数。
+
+开发镜像默认显示 `DEBUG`，可以看到 Linux 初始化函数的入口和返回、每张卡的 BAR、MSI-X 和命令环配置。`make run LOG_LEVEL=NORMAL` 保留初始化结果并省去入口。也可以先用 `make run LOG_LEVEL=INFO` 启动，再用 `make boot-log LOG_LEVEL=TRACE` 查看完整细节。`make boot-status` 统计从首条记录到就绪标记的串口非空行数和本档显示行数，排除随后在 Shell 中执行的命令。
+
+等到提示 **按 Enter 进入命令行**，按一次回车。等待回车的时间不计入启动耗时。出现 `~ #` 后输入下面的命令，最后一行关闭虚拟机。
+
+如果停在某个阶段，可以另开终端执行 `make boot-status` 和 `make boot-time`，查看最近一次启动的阶段和时间点。两路原始日志保存在 `$OUT/boot-logs/latest/`，默认 `OUT=build/linux-stack`。详见[启动链与固件交接](01-boot.md)。
 
 ```sh
 ls /dev/accel/
@@ -89,6 +105,29 @@ accel0 dma RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
 accel0 managed RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
 accel5 dma RV32 vec_add: 32/32 lanes, C[0]=6 C[31]=99
 ```
+
+## 按故障位置选择测试
+
+先在宿主完成一次 `make all`。修改 `platform/boot/s1/` 或 U-Boot 后先执行 `make uboot`。单独测试客体时，若设备模型也有改动，先执行 `make qemu`。统一入口 `JOBS=6 make test-all` 会先运行 qtest 并更新 QEMU。
+
+| 可以单独执行的目标 | 在哪里运行 | 检查什么 |
+| --- | --- | --- |
+| `make test-qemu` | 宿主 QEMU qtest | 直接操作虚拟设备和 RISC-V IOMMU，检查队列、翻译、执行与故障状态 |
+| `make test-uboot` | 宿主 U-Boot sandbox | 运行上游 pytest 的驱动匹配、FIT 哈希与配置校验用例，板级 S1 另由启动测试覆盖 |
+| `make test-kunit` | 客体加载 `tgpu.ko` 时 | 普通和 Managed 叶项、环容量，使用内核自带 KUnit 解析器核对结果 |
+| `make test-kselftest` | RV64 客体用户态 | 上游 `hwprobe` 的 5 项检查，以及项目直接访问加速器 ioctl 的 9 项检查 |
+| `make test-ltp` | RV64 客体用户态 | LTP 20250130 的 `getpid01`、`mmap01`、`eventfd01`，检查客体基础系统调用 |
+| `make test-igt` | 宿主 libigt 调度客体 | 项目自定义的 Context 隔离、Managed 缺页和卡 0 FLR 前后卡 5 运算检查 |
+| `make test-runtime` | RV64 客体 | 六卡计算、Stream 依赖、VM_BIND、驱动重绑、重启和 IOMMU 停机超时 |
+| `make test-security` | 临时启动盘 | S1–S10 签名、版本、根分区校验、A/B 重试与回退 |
+
+**第一次运行**　U-Boot pytest 使用独立 Python 虚拟环境。LTP 和 IGT 的下载版本及校验值在 [tools.sh](../tests/suites/tools.sh) 中。默认 IGT 使用 x86-64 Debian 软件包，工具会调用 `dpkg-deb` 解包到构建目录。宿主需要可用的 Cairo、libdrm、libdw、libkmod、libudev、libpciaccess、libunwind、libproc2 等运行库。使用自己的 IGT 时同时设置 `IGT_INCLUDE` 和 `IGT_LIB`，分别指向含 `igt_core.h` 和 `libigt.so` 的目录。
+
+**验证环境**　[测试镜像脚本](../tests/suites/image.sh) 复用基础构建的模拟器、U-Boot 和 BusyBox，单独编译启用 KUnit 的内核和签名模块，生成测试镜像。客体测试使用独立 NVMe 副本，日常 `make run` 的槽位状态不参与本次验收。日常快速检查仍可用 `make test`。
+
+**如何读报告**　[执行器](../tests/suites/run.py) 在 `build/linux-stack/validation/` 下按运行批次保留 `summary.json`、`junit.xml` 和日志，指定 `OUT` 时使用 `$OUT/validation/`。顶层报告只代表最近一次调用，单组复测不会改写之前的批次。`SKIP` 表示覆盖不足，也会令目标返回非零。先看失败组的日志，再看该批次的 `serial/` 串口输出。
+
+这里选取了上游测试和项目自写用例。通过这些检查只能说明所列行为符合预期，不能据此认定通过完整 LTP、IGT 或 Android CTS/VTS 认证。
 
 ## 改动后需要重新生成哪些镜像
 

@@ -7,3 +7,10 @@ config DRM_TGPU
     help
       Linux driver for the TGPU RV32 SIMT endpoint. Firmware is authenticated
       against the public key in the build directory's certs/tgpu.der.
+
+config DRM_TGPU_KUNIT_TEST
+    bool "Test TGPU GPUVM and command ring policies with KUnit"
+    depends on DRM_TGPU && KUNIT=y
+    help
+      Exercise the same page entry encoding and ring capacity checks as
+      the driver. Tests run when the signed TGPU module is loaded.

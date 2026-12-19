@@ -11,6 +11,7 @@
 #include <pci.h>
 #include <time.h>
 #include "tgpu_storage.h"
+#include <tgpu_bootlog.h>
 
 #define FIRST_RP       3
 #define STORAGE_BUS    7
@@ -48,6 +49,8 @@ static int wait_link(struct udevice *port)
         return -EINVAL;
     if (slot == 0xffff)
         return -EIO;
+    tgpu_dbg("PCIE", "RP 00:%02x.0 PCIe cap=%#x LnkCap=%#x SlotSta=%#x",
+             STORAGE_RP, cap, link, slot);
     if (!(slot & SLOT_PRESENT)) {
         printf("TGPU PCIe: RP 00:%02x.0 slot empty\n", STORAGE_RP);
         return -ENODEV;
@@ -63,6 +66,8 @@ static int wait_link(struct udevice *port)
         return -EIO;
     mdelay(100);
     start = get_timer(0);
+    tgpu_dbg("PCIE", "storage bus reset deasserted, polling LnkSta timeout_ms=%u",
+             LINK_TIMEOUT_MS);
     do {
         if (dm_pci_read_config16(port, cap + PCI_EXP_LNKSTA, &status) ||
             status == 0xffff)
@@ -104,6 +109,8 @@ static int enumerate_ports(void)
         rc = device_probe(port);
         if (rc || dev_seq(port) != bus)
             return rc ? rc : -EINVAL;
+        tgpu_dbg("PCIE", "RP 00:%02x.0 bus register=%#x secondary=%u",
+                 FIRST_RP + bus - 1, value, bus);
     }
 
     /* Type 1 non-prefetchable window. Keep the IOMMU on the root side. */
@@ -116,6 +123,7 @@ static int enumerate_ports(void)
         dm_pci_read_config16(port, PCI_COMMAND, &command) ||
         (command & enable) != enable)
         return -EIO;
+    tgpu_dbg("PCIE", "storage bridge window=%#x command=%#x", actual, command);
     return 0;
 }
 
@@ -132,6 +140,8 @@ static int map_bar0(struct udevice *dev, u32 addr)
         dm_pci_read_config32(dev, PCI_BASE_ADDRESS_1, &hi))
         return -EIO;
     size = ~((((u64)hi << 32) | lo) & PCI_BASE_ADDRESS_MEM_MASK) + 1;
+    tgpu_dbg("PCIE", "RID=%04x BAR0 sizing mask=%08x:%08x",
+             dm_pci_get_bdf(dev) >> 8, hi, lo);
     if ((lo & (PCI_BASE_ADDRESS_SPACE_IO | PCI_BASE_ADDRESS_MEM_TYPE_MASK)) !=
         PCI_BASE_ADDRESS_MEM_TYPE_64 || !size || size > WINDOW_SIZE ||
         (size & (size - 1)) || (addr & (size - 1)))
@@ -155,8 +165,10 @@ static int set_directory(u64 value)
     writeq(value, DDTP);
     do {
         u64 actual = readq(DDTP);
-        if (!(actual & DDTP_BUSY))
+        if (!(actual & DDTP_BUSY)) {
+            tgpu_trace("IOMMU", "DDTP request=%#llx readback=%#llx", value, actual);
             return actual == value ? 0 : -EIO;
+        }
     } while (get_timer(start) < 100);
     return -ETIMEDOUT;
 }
@@ -169,6 +181,7 @@ static int allow_storage_dma(unsigned rid)
 
     if (rid >= BIT(15) || readq(DDTP) || !(cap & CAP_SV39) || !(cap & CAP_MSI_FLAT))
         return -EINVAL;
+    tgpu_dbg("IOMMU", "CAP=%#llx DDT index=%u context=%u", cap, rid >> 6, rid & 63);
     /* Two GiB RAM, U/R/W/A/D, no X. The extended device context occupies
      * eight words. Only the boot endpoint gets a valid directory path. */
     root[2] = (0x80000000UL >> 2) | 0xd7;
@@ -176,6 +189,7 @@ static int allow_storage_dma(unsigned rid)
     dc[3] = (8ULL << 60) | ((ulong)root >> 12);
     dc[0] = 1;
     directory[rid >> 6] = ((ulong)contexts >> 2) | 1;
+    tgpu_dbg("IOMMU", "Sv39 storage DMA 0x80000000..0xffffffff RW NX");
     mapped = true;
     rc = set_directory(((ulong)directory >> 2) | DDTP_TWO_LEVEL);
     if (!rc)
@@ -189,6 +203,7 @@ static int stop_storage(void)
     u16 command;
     if (running) {
         rc = nvme_shutdown(controller);
+        tgpu_dbg("NVME", "controller shutdown returned %d", rc);
         running = false;
     }
     if (controller &&
@@ -196,10 +211,13 @@ static int stop_storage(void)
          dm_pci_read_config16(controller, PCI_COMMAND, &command) ||
          (command & PCI_COMMAND_MASTER)))
         rc = -EIO;
+    else if (controller)
+        tgpu_dbg("PCIE", "NVMe DMA revoked PCI_COMMAND=%#x", command);
     if (mapped && set_directory(0)) {
         puts("TGPU storage: DDTP did not return to OFF\n");
         rc = -EIO;
-    }
+    } else if (mapped)
+        tgpu_dbg("IOMMU", "storage translation disabled, DDTP readback=0");
     mapped = false;
     return rc;
 }
@@ -223,6 +241,7 @@ struct blk_desc *tgpu_storage_start(void)
 
     if (rc || dm_pci_read_config32(iommu, PCI_VENDOR_ID, &id) || id != 0x00141b36)
         goto fail;
+    tgpu_dbg("PCIE", "IOMMU 00:01.0 vendor:device=%04x:%04x", id & 0xffff, id >> 16);
     stage = "root port";
     rc = enumerate_ports();
     if (rc)
@@ -233,6 +252,8 @@ struct blk_desc *tgpu_storage_start(void)
         dm_pci_read_config32(dev, PCI_CLASS_REVISION, &class) ||
         (class >> 8) != PCI_CLASS_STORAGE_EXPRESS)
         goto fail;
+    tgpu_dbg("PCIE", "NVMe %02x:00.0 class=%06x rev=%02x", STORAGE_BUS,
+             class >> 8, class & 0xff);
     stage = "BAR0";
     rc = map_bar0(iommu, IOMMU_BAR);
     if (!rc)

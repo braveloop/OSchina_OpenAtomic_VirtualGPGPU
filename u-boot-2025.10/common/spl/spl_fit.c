@@ -18,6 +18,7 @@
 #include <asm/io.h>
 #include <linux/libfdt.h>
 #include <linux/printk.h>
+#include <tgpu_bootlog.h>
 
 DECLARE_GLOBAL_DATA_PTR;
 
@@ -367,6 +368,8 @@ static int load_simple_fit(struct spl_load_info *info, ulong fit_offset,
 		else
 			image_info->entry_point = FDT_ERROR;
 	}
+	tgpu_dbg("SPL", "loaded %s dst=0x%lx bytes=%lu",
+		 fit_get_name(fit, node, NULL), load_addr, (ulong)length);
 	log_debug("- done loading\n");
 
 	upl_add_image(fit, node, load_addr, length);
@@ -920,6 +923,8 @@ int spl_load_simple_fit(struct spl_image_info *spl_image,
 		spl_image->entry_point = spl_image->load_addr;
 
 	spl_image->flags |= SPL_FIT_FOUND;
+	tgpu_dbg("SPL", "FIT entry=0x%lx load=0x%lx",
+		 spl_image->entry_point, spl_image->load_addr);
 	upl_set_fit_info(map_to_sysmem(ctx.fit), ctx.conf_node,
 			 spl_image->entry_point);
 

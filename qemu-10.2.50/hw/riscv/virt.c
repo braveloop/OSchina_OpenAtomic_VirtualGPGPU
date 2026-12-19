@@ -94,6 +94,7 @@ static const MemMapEntry virt_memmap[] = {
     [VIRT_APLIC_S] =      {  0xd000000, APLIC_SIZE(VIRT_CPUS_MAX) },
     [VIRT_UART0] =        { 0x10000000,         0x100 },
     [VIRT_VIRTIO] =       { 0x10001000,        0x1000 },
+    [VIRT_TGPU_SE_UART] = { 0x10009000,         0x100 },
     [VIRT_FW_CFG] =       { 0x10100000,          0x18 },
     [VIRT_FLASH] =        { 0x20000000,     0x4000000 },
     [VIRT_IMSIC_M] =      { 0x24000000, VIRT_IMSIC_MAX_SIZE },
@@ -1724,6 +1725,18 @@ static void virt_machine_init(MachineState *machine)
         0, qdev_get_gpio_in(mmio_irqchip, UART0_IRQ), 399193,
         serial_hd(0), DEVICE_LITTLE_ENDIAN);
 
+    /* Firmware-only UART directly after the eight virtio-mmio slots.
+     * Keep it out of the AP's device tree: SPL, SBI and Linux use UART0. */
+    if (s->tgpu_se_uart) {
+        if (!serial_hd(1)) {
+            error_report("tgpu-se-uart requires a second -serial backend");
+            exit(EXIT_FAILURE);
+        }
+        serial_mm_init(system_memory, s->memmap[VIRT_TGPU_SE_UART].base,
+                       0, qdev_get_gpio_in(mmio_irqchip, TGPU_SE_UART_IRQ),
+                       399193, serial_hd(1), DEVICE_LITTLE_ENDIAN);
+    }
+
     sysbus_create_simple("goldfish_rtc", s->memmap[VIRT_RTC].base,
         qdev_get_gpio_in(mmio_irqchip, RTC_IRQ));
 
@@ -1856,6 +1869,16 @@ static void virt_set_tgpu_otp(Object *obj, const char *path, Error **errp)
 static void virt_machine_finalize(Object *obj)
 {
     g_free(RISCV_VIRT_MACHINE(obj)->tgpu_otp_path);
+}
+
+static bool virt_get_tgpu_se_uart(Object *obj, Error **errp)
+{
+    return RISCV_VIRT_MACHINE(obj)->tgpu_se_uart;
+}
+
+static void virt_set_tgpu_se_uart(Object *obj, bool value, Error **errp)
+{
+    RISCV_VIRT_MACHINE(obj)->tgpu_se_uart = value;
 }
 
 static bool virt_get_large_pcie_window(Object *obj, Error **errp)
@@ -1998,6 +2021,10 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
 
     object_class_property_add_str(oc, "tgpu-otp", virt_get_tgpu_otp,
                                   virt_set_tgpu_otp);
+    object_class_property_add_bool(oc, "tgpu-se-uart", virt_get_tgpu_se_uart,
+                                   virt_set_tgpu_se_uart);
+    object_class_property_set_description(oc, "tgpu-se-uart",
+                                          "Enable the TGPU early firmware UART");
     object_class_property_add_bool(oc, "large-pcie-window",
                                    virt_get_large_pcie_window,
                                    virt_set_large_pcie_window);

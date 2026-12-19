@@ -454,7 +454,8 @@ LP 表中的偏移单位是 512 字节扇区。
 
 - **开发模式**　打印 `Run tgpu-vec-add`，然后执行 `setsid → cttyhack → /bin/sh`。
   前两步建立会话并安排控制终端，BusyBox 的 shell 负责解析输入。
-  QEMU 的 `-serial stdio` 把这个终端接到宿主机。
+  QEMU 用 `-chardev stdio,id=ap,…` 和 `-serial chardev:ap` 把 `ttyS0` 接到[宿主控制台](../platform/qemu/console.py)。开发镜像在客体里启动 Shell，宿主等用户按下回车再转发键盘输入并显示实际提示符。回车只控制终端交互，不提供身份认证。
+  `ap.log` 记录客体输出，终端回显的命令也可能出现在日志里。运行 `poweroff -f` 可以关机。`Ctrl+C` 会送到客体，可用来中断前台命令。
 - **模拟生产模式**　写回确认后打印 `production guest shell disabled` 并进入睡眠循环。
   此时没有交互提示符是预期行为。
 - **服务范围**　本机的启动动作都能在两段 shell 脚本里找到。
@@ -519,3 +520,27 @@ grep -aE '^Kernel command line:|^Run /init |^TGPU: init |^TGPU: OS slot [AB] con
 
 内核入口之后的公共初始化在 [init/main.c](../linux-6.18/init/main.c)。
 本板切根前后的决策分别在 [首阶段 init](../platform/linux/initramfs/init) 和 [第二阶段 init](../platform/linux/rootfs/init)。
+
+## 7 设备节点已经出现，怎么验证驱动真能用
+
+假设 `/dev/accel/accel0` 已经出现，但分配显存后另一个进程竟能释放它。此时先把问题缩小到驱动如何查找对象。两个文件描述符都指向卡 0，能否访问某块内存取决于各自打开设备时得到的 Context。
+
+### 7.1 先从用户态直接发请求
+
+`make test-kselftest` 会让 [tgpu_ioctl.c](../linux-6.18/tools/testing/selftests/drivers/tgpu/tgpu_ioctl.c) 对同一设备独立执行两次 `open`，得到 A 和 B。它直接发 `DRM_IOCTL_TGPU_EXEC`，避免用户库提前拦下错误参数。
+
+1. 从 A 和 B 各查询一次设备。两次应得到不同的 Context ID。这里必须分别打开，`dup` 得到的描述符会共享同一打开文件。
+2. A 申请 65537 字节，刚好跨过一页。测试检查返回的 GPUVA 按 64 KiB 对齐，保留返回的句柄。
+3. B 的对象表为空。B 使用这个数字申请释放，应返回 `-ENOENT`。如果返回成功，检查 [tgpu_memory](../linux-6.18/drivers/gpu/tgpu/tgpu_mem.c) 是否按本次打开得到的 Context 查表。
+4. A 自己释放一次应成功，再释放应得到 `-ENOENT`。这两步分别验证 B 的失败没改变 A 的对象，以及第一次合法释放确实移除了句柄。
+
+### 7.2 再向下检查页表和命令环
+
+`make test-kunit` 在加载签名模块时执行 [三个 KUnit 用例](../linux-6.18/drivers/gpu/tgpu/tgpu_kunit.c)，直接调用驱动使用的两个判断函数。
+
+- **页表**　同一个 Managed 页尚在主存时保留显存偏移和 `MANAGED` 标志，设备访问会请求迁移。设置驻留位后，叶项才带有效位和读写权限。权限清零时应返回空项。
+- **环容量**　`HEAD=193`、`TAIL=256` 时有 63 项在环上，还可写一个。`TAIL=257` 时差值达到 64，环满。两者取模都等于 1，单看槽号会把满环当成空环。
+
+如果上面两组都通过，仍要检查设备执行。`make test-igt` 的 `managed-fault` 用例同时核对 32 个 lane 的结果和三条缺页记录。只对结果无法确认是否发生过迁移，只数缺页也无法确认 Warp 恢复后算对了。
+
+若 `make test-ltp` 的 `eventfd01` 报 `SKIP`，先在该批次的 `serial/ltp.log` 查跳过原因。LTP 会读取客体的 `/proc/config.gz`，所以还要确认测试镜像里能执行 `zcat`。缺少解压工具会让测试在调用目标系统调用前就退出。

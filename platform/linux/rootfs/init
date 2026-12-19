@@ -9,12 +9,25 @@ all_cards() {
         [ -c "/dev/accel/accel$card" ] || return 1
     done
 }
-if insmod /lib/modules/tgpu.ko && all_cards && /sbin/boot-ok "$1" "$2" "$4"; then
+if [ "$3" = 1 ]; then
+    echo "[DEBUG] [INIT] loading tgpu.ko for slot=$1 version=$2 seq=$4"
+    probe=1
+else
+    probe=0
+fi
+if insmod /lib/modules/tgpu.ko log_boot="$probe" && all_cards && /sbin/boot-ok "$1" "$2" "$4"; then
     echo "TGPU: available accelerators"
     ls -l /dev/accel/
     if [ "$3" = 2 ]; then
         echo "TGPU: production guest shell disabled"
         while :; do sleep 3600; done
+    fi
+    # Keep the development shell free of debug-level kernel chatter.
+    if [ "$probe" = 1 ]; then
+        echo 7 > /proc/sys/kernel/printk
+        if [ -w /sys/module/kernel/parameters/initcall_debug ]; then
+            echo 0 > /sys/module/kernel/parameters/initcall_debug
+        fi
     fi
     echo "Run tgpu-vec-add [card ordinal] to submit a SIMT kernel."
 else

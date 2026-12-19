@@ -80,7 +80,7 @@ int tgpu_issue(struct tgpu_ctx *c, struct tgpu_request *r, GPGPUCommand *cmd, u3
         record.work_kind = GPGPU_TRACE_WORK_COMPUTE_HOST_FAST;
     if (index == U32_MAX)
         return -EOVERFLOW;
-    if (index - rd(d, head) >= RING_ENTRIES)
+    if (tgpu_ring_full(index, rd(d, head)))
         return -EBUSY;
     f = kzalloc(sizeof(*f), GFP_KERNEL);
     if (!f)

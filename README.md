@@ -2,7 +2,7 @@
 
 [![Project docs: 15 chapters](https://img.shields.io/badge/Project%20docs-15%20chapters-2ea44f)](manuscripts/start.md) [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE) [![Star on Gitee](https://img.shields.io/badge/Star-Gitee?logo=gitee&style=social)](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU)
 
-**简体中文** · [从这里开始](#从这里开始) · [15 章教程](manuscripts/start.md) · [本地阅读](#本地阅读) · [内容目录](#内容目录) · [系统架构与驱动栈](#系统架构与驱动栈) · [配套计算与实验](#配套计算与实验) · [本地构建](#本地构建) · [仓库结构](#仓库结构)
+**简体中文** · [核心代码重写清单](#核心代码重写清单) · [从这里开始](#从这里开始) · [15 章教程](manuscripts/start.md) · [本地阅读](#本地阅读) · [内容目录](#内容目录) · [系统架构与驱动栈](#系统架构与驱动栈) · [配套计算与实验](#配套计算与实验) · [本地构建](#本地构建) · [仓库结构](#仓库结构)
 
 这个工程从 2026 QEMU Camp GPGPU 实验发展而来。在一台 x86-64 Linux 主机上运行 QEMU 10.2.50，模拟一块 RISC-V 开发板、一块 NVMe 盘和六张 PCIe GPGPU。客体使用 Linux 6.18，每张卡有 4 GiB 显存。没有物理独立显卡也可以运行。
 
@@ -19,9 +19,31 @@ JOBS=8 make all
 make run
 ```
 
+`make run` 先显示 **SE 串口**的 BROM、SE、PM 日志。出现 `[SE → AP]` 后，同一终端继续打印 U-Boot SPL、OpenSBI、U-Boot 和 Linux 的日志。首条串口记录给出 UTC 起始时间，每行左侧显示从这时起经过的秒数，切换串口时连续计时。
+
+开发镜像默认用 `DEBUG`。例如 `[0.000000s] [SE] [DEBUG] [BROM]` 依次表示启动秒数、串口、级别和模块。想保留每个 Linux 初始化函数的返回值和耗时，省去入口记录，用 `make run LOG_LEVEL=NORMAL`。只看常规信息、警告和错误，用 `make run LOG_LEVEL=INFO`。
+
+**Linux 已就绪** 时，终端给出启动总耗时。开发镜像等你按一次 Enter 才显示 `~ #`，这段等待不计入启动时间。进入命令行后，提示符和命令输出保持原样。启动时提前按的键会丢弃。
+
+正常关机用 `poweroff -f`。只有客体卡死、停在固件或无法使用 Shell 时，才用 `Ctrl+]` 强制结束这次虚拟机。两路原始日志分别存放在 `build/linux-stack/boot-logs/latest/`。详见[控制台与故障判断](manuscripts/01-boot.md)。
+
+```bash
+make boot-time      # 从首条串口记录开始，查看关键阶段相对时间
+make boot-log       # 合并最近一次启动的 SE / AP 日志
+make boot-status    # 查看固件包、系统槽、两路非空行数和启动耗时
+make boot-log LOG_LEVEL=TRACE UART=se  # 包含开发固件写出的跟踪记录
+make boot-log LOG_LEVEL=WARN           # 复盘警告和错误
+make boot-live      # 另开终端实时查看两路输出，Ctrl+C 停止查看
+make boot-live UART=se  # 仅看 SE 口，UART=ap 仅看 AP 口
+```
+
+`make boot-live` 会自动跟随下一次启动。要复盘某一次测试，可指定日志目录，如 `make boot-status BOOT_DIR=build/linux-stack/test-logs/linux/latest`。
+
+`LOG_LEVEL` 只过滤宿主显示。开发镜像记录的寄存器、队列和验签细节可以在启动后回放。量产模式关闭新增的开发调试输出和 Shell，`TRACE` 也无法开启它们。旧镜像升级到本版日志需要 `JOBS=8 make kernel uboot image`，尚未支持双串口时先执行 `make qemu`。**重建镜像会重新制盘**，有数据要保留时请另设 `OUT` 运行 `make all`。
+
 ### 2. 在客体里检查设备和结果
 
-等串口打印 `Run tgpu-vec-add` 并出现 shell 提示符，再输入下列命令。前两次用同一张卡比较两种内存访问方式，最后一次换卡。最后一行关闭虚拟机。
+在客体的 `~ #` 提示符下输入下列命令。前两次用同一张卡比较两种内存访问方式，最后一次换卡。最后一行关闭虚拟机。
 
 ```sh
 ls /dev/accel/
@@ -116,12 +138,109 @@ TRY(tgpuMemcpyAsync(c, buffers[2], 0, sum, sizeof(sum), TGPU_MEMCPY_DEVICE_TO_HO
 | 查询与同步 | `tgpuStreamQuery`、`tgpuStreamSynchronize`、`tgpuDeviceSynchronize` |
 | 模型与性能统计 | `tgpuMapModel`、`tgpuLaunchFastBatchAsync`、`tgpuGetPerf` |
 
+## 核心代码重写清单
+
+**写 GPU 驱动和设备模型，只需打开两个目录。** 沿一条命令读源码时，从驱动提交读到设备接收，再回到驱动看完成处理。
+
+- [`linux-6.18/drivers/gpu/tgpu/`](linux-6.18/drivers/gpu/tgpu/)　从 [`tgpu_probe`](linux-6.18/drivers/gpu/tgpu/tgpu_drv.c) 看驱动如何接管设备。提交看 [`tgpu_issue`](linux-6.18/drivers/gpu/tgpu/tgpu_queue.c)，中断看 [`tgpu_irq`](linux-6.18/drivers/gpu/tgpu/tgpu_irq.c)。[Kbuild](linux-6.18/drivers/gpu/tgpu/Kbuild) 列出参与编译的驱动文件。
+- [`qemu-10.2.50/hw/gpgpu/`](qemu-10.2.50/hw/gpgpu/)　从 [`gpgpu_realize`](qemu-10.2.50/hw/gpgpu/gpgpu.c) 看设备如何创建。提交后从同文件的 `gpgpu_doorbell_write` 跟进命令环。设备侧的 GPUVM、SIMT、Host Fast 和 Trace 都在这里，参与编译的 C 文件见 [meson.build](qemu-10.2.50/hw/gpgpu/meson.build)。
+
+`make core` 只列本次选定的重写范围。平台适配、共享 ABI 和测试继续由各自的子系统维护，位置见[仓库结构](#仓库结构)。
+
+```bash
+make core                  # 全部 28 个文件的路径、函数区间与当前行数
+make core TOPIC=linux      # 只看 TGPU 驱动重写范围
+make core TOPIC=qemu       # 只看 GPGPU 设备模型重写范围
+make core TOPIC=platform   # 包括 platform/qemu 和 platform/linux
+make core TOPIC=09-simt    # 只看 SIMT 调度和向量加
+```
+
+| 源码范围 | 本次重写 | 与原有工程的关系 |
+| --- | ---: | --- |
+| [platform](platform/) | 1663 行 | 虚拟机拓扑、BootROM、SE/PM、NVMe 授权、S1/S2、两段 init 和启动确认 |
+| [Linux TGPU](linux-6.18/drivers/gpu/tgpu/) | 1348 行 | 项目接入的 DRM Accel 驱动。PCI、NVMe 和 DMA 通用接口沿用 Linux，另有 [RISC-V IOMMU 适配](linux-6.18/drivers/iommu/riscv/iommu.c) |
+| [QEMU GPGPU](qemu-10.2.50/hw/gpgpu/) | 2700 行 | 在训练营 PCI 设备、RV32 和 Host Fast 基础上扩展双环与调度。新增 GPUVM 和 Trace，本次保留 Trace 实现 |
+| [用户库](userspace/libtgpu/tgpu.c) 与 [向量加](firmware/rv32/vec_add.S) | 524 行 | 用两个 Stream 验证上传、事件依赖、计算和回读 |
+
+6235 行是选定版本的练习量，含空行、注释和已有实现。需要查项目改动时，可用 `git diff --stat 0ad47dc6a:camp-rvosgpgpu/hw/gpgpu HEAD:qemu-10.2.50/hw/gpgpu` 对照最初导入的设备。Linux 源码和 TGPU 驱动在同一次提交中引入，核对内核改动需另对照 [Linux v6.18](https://github.com/torvalds/linux/tree/v6.18)。
+
+<details>
+<summary>展开 10 步重写清单、QEMU 函数区间和分阶段验收方法</summary>
+
+### 1 按什么顺序写
+
+先跑通固件读盘和系统启动，再跟着一笔向量加从驱动走到设备。表内链接直达编译使用的原文件。26 个文件整份重写，`gpgpu.c` 和 `gpgpu_core.c` 只写下面列出的函数区间，行号包含首尾。
+
+<!-- rewrite-index -->
+
+| 步骤 | 目标与检查点 | 源码与行数 |
+| --- | --- | --- |
+| 01-boot | 虚拟板与固件 · 398 行。主 hart 先验证镜像，内存检查和装载成功后才放行其他 hart | [virt.sh](platform/qemu/virt.sh) 55、[start.S](platform/boot/bootrom/start.S) 25、[auth.c](platform/boot/bootrom/auth.c) 266、[se.c](platform/boot/early/se.c) 39、[pm.c](platform/boot/early/pm.c) 13 |
+| 02-loader | NVMe 与 A/B · 905 行。S1 让启动盘获得 DMA 权限，写回选槽记录，验证并调用 S2。交给 Linux 前确认 NVMe 停机和 DMA 授权已撤销 | [storage.c](platform/boot/s1/storage.c) 293、[slot.h](platform/boot/include/slot.h) 61、[tgpu_boot.c](platform/boot/s1/tgpu_boot.c) 428、[loader.c](platform/boot/s2/loader.c) 123 |
+| 03-init | Linux 接管 · 360 行。只挂载选中槽的受保护分区。六张卡就绪后核对槽号、版本和序号，再写成功回执 | [initramfs/init](platform/linux/initramfs/init) 51、[initramfs/verity.c](platform/linux/initramfs/verity.c) 228、[rootfs/init](platform/linux/rootfs/init) 38、[rootfs/boot-ok.c](platform/linux/rootfs/boot-ok.c) 43 |
+| 04-device | PCIe 设备 · 1192 行。注册 BAR，驱动两条 Ring，分别发布成功和故障状态。复位后旧任务不能提交结果 | [gpgpu.c](qemu-10.2.50/hw/gpgpu/gpgpu.c) 选四段 |
+| 05-driver | Linux 驱动接入 · 584 行。PCI 匹配 `1234:1337`，校验 RV32 固件，配置双环、四个 MSI-X 向量与 Accel 节点 | [tgpu.h](linux-6.18/drivers/gpu/tgpu/tgpu.h) 118、[tgpu_drv.c](linux-6.18/drivers/gpu/tgpu/tgpu_drv.c) 355、[tgpu_hw.c](linux-6.18/drivers/gpu/tgpu/tgpu_hw.c) 26、[tgpu_fw.c](linux-6.18/drivers/gpu/tgpu/tgpu_fw.c) 51、[tgpu_irq.c](linux-6.18/drivers/gpu/tgpu/tgpu_irq.c) 34 |
+| 06-memory | 主存与显存 · 333 行。两次打开产生不同 Context。申请 65537 字节占两页，其他 Context 不能释放本次分配 | [tgpu_ctx.c](linux-6.18/drivers/gpu/tgpu/tgpu_ctx.c) 56、[tgpu_mem.c](linux-6.18/drivers/gpu/tgpu/tgpu_mem.c) 163、[tgpu_gpuvm.c](linux-6.18/drivers/gpu/tgpu/tgpu_gpuvm.c) 114 |
+| 07-gpuvm | 设备地址翻译 · 510 行。同一 GPUVA 在不同 Context 下可以指向不同页。权限变更后，旧的 TLB 翻译失效 | [gpgpu_vm.c](qemu-10.2.50/hw/gpgpu/gpgpu_vm.c) 510 |
+| 08-submit | 提交与恢复 · 431 行。发布命令后按引擎和代次确认完成。可恢复缺页要先搬页并更新映射，再用原 token 应答 | [tgpu_queue.c](linux-6.18/drivers/gpu/tgpu/tgpu_queue.c) 289、[tgpu_fault.c](linux-6.18/drivers/gpu/tgpu/tgpu_fault.c) 142 |
+| 09-simt | RV32 SIMT · 1031 行。用最小 PC 选 lane，用记分牌检查依赖，阻塞时调度其他 Warp。缺页恢复后重试原访问 | [gpgpu_core.c](qemu-10.2.50/hw/gpgpu/gpgpu_core.c) 选六段 998、[vec_add.S](firmware/rv32/vec_add.S) 33 |
+| 10-runtime | 用户态 Runtime · 491 行。上传流记录事件，计算流等该事件再执行。事件记录后追加的工作不扩大本次等待范围 | [tgpu.c](userspace/libtgpu/tgpu.c) 491 |
+
+<!-- /rewrite-index -->
+
+### 2 两个大文件各写哪几段
+
+先沿调用关系读，再按段替换。改写以后，下面的原始行号会移动。`make core` 会重新定位首尾函数，保留函数名即可继续使用。
+
+#### 2.1 QEMU 如何接收一条命令
+
+先写设备创建和复位，再写 BAR 回调，最后写两条环的消费逻辑。把已有的 `gpgpu_ctrl_read`、`gpgpu_ctrl_write` 当成寄存器分发表使用，能省下数百行重复的地址分支。
+
+| 原始范围 | 从哪个函数写到哪个函数 | 行数 | 需要处理的问题 |
+| --- | --- | ---: | --- |
+| [1758–1965](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1758-L1965) | `gpgpu_realize` → `gpgpu_reset` | 208 | 六个实例如何各自拥有显存、中断和执行状态？复位怎样阻止旧 Worker 继续写入？ |
+| [1187–1236](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1187-L1236) | `gpgpu_ring_write` | 50 | 驱动在什么时候可以改环基址和容量？ |
+| [1542–1652](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1542-L1652) | `gpgpu_vram_read` → `gpgpu_kernel_complete` | 111 | BAR2 读写如何落到显存？BAR4 如何选择要唤醒的引擎？ |
+| [52–874](qemu-10.2.50/hw/gpgpu/gpgpu.c#L52-L874) | `gpgpu_update_irq` → `gpgpu_dma_start` | 823 | 取命令、校验、分派、等待、报告缺页、成功或失败时，各自更新哪些状态？ |
+
+对照 [tgpu_issue](linux-6.18/drivers/gpu/tgpu/tgpu_queue.c#L55) 阅读第 4 段。驱动先写命令，再更新 TAIL，最后敲门铃。设备有可能已取到命令，但还在等一次缺页恢复。此时把完成序号提前写回，CPU 就可能在运算结束前读走结果。
+
+#### 2.2 一条 RV32 访存如何完成或重试
+
+| 原始范围 | 从哪个函数写到哪个函数 | 行数 | 验证重点 |
+| --- | --- | ---: | --- |
+| [536–1059](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L536-L1059) | `gpgpu_core_init_warp` → `gpgpu_dispatch_validate` | 524 | 每个 lane 有私有 PC。分支后只让本次掩码选中的 lane 发射，相关寄存器就绪后才能读取 |
+| [1134–1244](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1134-L1244) | `worker_init_slot` → `worker_complete_loads` | 111 | 装入 Warp，等待模型周期到达，再把加载结果写回目标寄存器 |
+| [1315–1376](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1315-L1376) | `scheduler_queue_fault` | 62 | 记录同一缺页影响的 Warp，保留重试所需状态 |
+| [1404–1548](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1404-L1548) | `worker_run_scheduler` | 145 | 从轮转位置选择就绪 Warp，区分等待加载、等待缺页和真正结束 |
+| [1730–1786](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1730-L1786) | `gpgpu_core_start_kernel` | 57 | 发布任务、唤醒 Worker，允许命令处理器稍后再查结果 |
+| [1832–1930](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1832-L1930) | `gpgpu_core_poll_kernel` → `gpgpu_core_resolve_fault` | 99 | 区分执行中、待恢复和结束，恢复对应缺页组 |
+
+### 3 哪些内容保留现成实现
+
+- **启动**　保留 OpenSBI、U-Boot SPL、libavb、签名和制盘工具。S1 的两份板级构建入口已经指向 `platform/boot/s1/`，只改一份源码。`virt.sh` 负责连接 NVMe 控制器和镜像，S1 负责让固件能读盘。QEMU 的 NVMe 控制器和 Linux 的 NVMe 主机驱动直接复用。
+- **接口**　先读 [tgpu_uapi.h](userspace/include/abi/tgpu_uapi.h) 和 [gpgpu_abi.h](userspace/include/abi/gpgpu_abi.h)。前者约定用户请求，后者约定 KMD 与设备之间的命令和寄存器。保留它们可以逐组替换实现。
+- **平台扩展**　[Linux IOMMU](linux-6.18/drivers/iommu/riscv/iommu.c) 的队列停机、[QEMU IOMMU](qemu-10.2.50/hw/riscv/riscv-iommu.c) 的 RID 与队列状态、[virt.c](qemu-10.2.50/hw/riscv/virt.c) 的高位 PCIe 窗口和 OTP 都有本项目改动。它们继续参与运行，留作对照。
+- **执行后端**　沿用已有单指令运算辅助函数、Worker 线程池、Host Fast、AVX2 算子、Trace 采集、其余 RV32 算子和 Qwen 应用。首版用 RV32 向量加验收。重写范围不包含整套推理优化。
+
+### 4 如何知道自己写对了
+
+先按[构建与测试说明](manuscripts/start.md)完成 `make all`。保留现有镜像作对照时，可以从一开始在独立终端设置 `export OUT="$PWD/build/rewrite"`，在该终端里完成构建和验证。
+
+1. **01–03**　改过 S1 或它的头文件先 `make uboot`。用 `make test-security` 检查正常启动、错误镜像拒绝、连续未确认后的槽位回退和成功确认。
+2. **04–07**　`make test-qemu` 重编模拟器并跑设备测试。`make test-kunit` 检查叶项和环满边界，`make test-kselftest` 从用户态直接检查 ioctl。
+3. **08–10**　`make test-runtime` 检查双流依赖、六卡、Managed 缺页和复位。`make test-igt` 单独检查跨 Context 隔离、三次缺页和卡间复位影响。只运行需要的组，完整验收用 `make test-all`。
+4. **最终结果**　[向量加程序](tests/linux/vec_add.c) 逐项核对 32 个结果。卡 0 走普通 DMA 和 Managed 两种路径均应得到 `C[31]=94`，卡 5 的普通 DMA 应得到 `C[31]=99`。
+
+</details>
+
 ## 配套计算与实验
 
 在宿主仓库根目录按需执行。除 `make bench` 外，以下实验均可在没有模型权重的环境下完成。
 
 | 命令 | 实验内容 | 对照材料 |
 | --- | --- | --- |
+| `make test-all` | 运行八组测试，输出 JSON 与 JUnit 报告 | [各组用途与环境](manuscripts/start.md) · [执行器](tests/suites/run.py) |
 | `make qtest` | 单独测试 QEMU 设备、IOMMU、SIMT 与 Trace 异常处理 | [设备用例](qemu-10.2.50/tests/qtest/gpgpu-test.c) |
 | `make test` | 启动 Linux，检查六卡计算、VM_BIND、Managed 缺页与空闲单卡 FLR 后复用 | [集成测试](tests/linux/check.py) |
 | `make security` | 在临时镜像中修改签名、版本和根文件系统等，检查拒绝与回退行为 | [S1–S10 测试矩阵](manuscripts/02-security.md) |
@@ -161,6 +280,8 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | 模块 | 要找的代码 | 源码入口 |
 | --- | --- | --- |
 | 构建 | 编译目标、交叉工具链和打包 | [Makefile](Makefile) · [tgpu-linux.sh](scripts/tgpu-linux.sh) · [env.sh](platform/env.sh) |
+| 启动 | SE 与 AP 双串口、终端交接、启动日志时间线 | [se_uart_puts](platform/boot/bootrom/auth.c) · [console.py](platform/qemu/console.py) · [bootlog.py](platform/qemu/bootlog.py) |
+| 启动 | 开发模式的 U-Boot 日志、Linux 启动参数和六卡状态 | [tgpu_bootlog.h](u-boot-2025.10/include/tgpu_bootlog.h) · [loader.c](platform/boot/s2/loader.c) · [tgpu_probe_snapshot](linux-6.18/drivers/gpu/tgpu/tgpu_drv.c) |
 | 启动 | QEMU virt 设备树、PCIe 拓扑、NVMe 与 OTP | [virt.sh](platform/qemu/virt.sh) · [virt.c](qemu-10.2.50/hw/riscv/virt.c) |
 | 启动 | BROM 复位入口、信任根、GBI 验签 | [_start](platform/boot/bootrom/start.S) · [authenticate](platform/boot/bootrom/auth.c) |
 | 启动 | SE 内存检查与 PM 多核放行 | [se_main](platform/boot/early/se.c) · [pm_main](platform/boot/early/pm.c) |
@@ -174,6 +295,8 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | Linux | 首阶段 init、dm-linear 和 dm-verity | [/init](platform/linux/initramfs/init) · [map_partition](platform/linux/initramfs/verity.c) |
 | Linux | 切根后的模块加载、六卡检查、启动确认 | [/sbin/init](platform/linux/rootfs/init) · [boot-ok.c](platform/linux/rootfs/boot-ok.c) |
 | Linux | PCIe 主桥、RISC-V IOMMU 与 NVMe 驱动 | [pci-host-generic.c](linux-6.18/drivers/pci/controller/pci-host-generic.c) · [iommu-pci.c](linux-6.18/drivers/iommu/riscv/iommu-pci.c) · [pci.c](linux-6.18/drivers/nvme/host/pci.c) |
+| 平台适配 | Linux RISC-V IOMMU 队列停机与 MSI 地址保留 | [riscv_iommu_queue_stop](linux-6.18/drivers/iommu/riscv/iommu.c) · [virt_dma_regions](linux-6.18/drivers/iommu/riscv/iommu.c) |
+| 平台适配 | QEMU RISC-V IOMMU 的请求者 ID 和队列停机保护 | [riscv_iommu_rid](qemu-10.2.50/hw/riscv/riscv-iommu.c) · [riscv_iommu_queue_write_blocked](qemu-10.2.50/hw/riscv/riscv-iommu.c) |
 | 用户态 | Runtime API、Context、Stream、Event | [tgpu.h](userspace/include/tgpu.h) · [tgpuLaunchKernel](userspace/libtgpu/tgpu.c) |
 | 接口 | ioctl 与设备命令格式、Trace 记录 | [tgpu_uapi.h](userspace/include/abi/tgpu_uapi.h) · [gpgpu_abi.h](userspace/include/abi/gpgpu_abi.h) · [gpgpu_trace.h](userspace/include/abi/gpgpu_trace.h) |
 | KMD | PCI 绑定、硬件初始化和 GPU 固件验签 | [tgpu_probe](linux-6.18/drivers/gpu/tgpu/tgpu_drv.c) · [tgpu_init_hw](linux-6.18/drivers/gpu/tgpu/tgpu_hw.c) · [tgpu_fw.c](linux-6.18/drivers/gpu/tgpu/tgpu_fw.c) |
@@ -183,6 +306,8 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | QEMU | RV32 SIMT、Warp 调度与 Host Fast | [gpgpu_core_start_kernel](qemu-10.2.50/hw/gpgpu/gpgpu_core.c) · [gpgpu_fast_start_kernel](qemu-10.2.50/hw/gpgpu/gpgpu_fast.c) |
 | 算子 | GPU 向量加和矩阵乘法汇编 | [vec_add.S](firmware/rv32/vec_add.S) · [gemm.S](firmware/rv32/gemm.S) |
 | Trace | 设备记录、Linux 事件与 Perfetto 导出 | [gpgpu_trace.c](qemu-10.2.50/hw/gpgpu/gpgpu_trace.c) · [tgpu_trace.h](linux-6.18/drivers/gpu/tgpu/tgpu_trace.h) · [merge-linux-trace.py](scripts/trace/merge-linux-trace.py) |
+| 测试 | Linux KUnit 与 kselftest | [tgpu_kunit.c](linux-6.18/drivers/gpu/tgpu/tgpu_kunit.c) · [tgpu_ioctl.c](linux-6.18/tools/testing/selftests/drivers/tgpu/tgpu_ioctl.c) |
+| 测试 | QEMU 设备与 IOMMU 的 qtest | [gpgpu-test.c](qemu-10.2.50/tests/qtest/gpgpu-test.c) · [iommu-riscv-test.c](qemu-10.2.50/tests/qtest/iommu-riscv-test.c) |
 | 测试 | 启动安全、六卡向量加与内存测试 | [check.py](tests/linux/check.py) · [vec_add.c](tests/linux/vec_add.c) · [memory.c](tests/linux/memory.c) |
 | Qwen | 权重准备、分片和端到端推理 | [prepare-qwen-assets.py](scripts/model/prepare-qwen-assets.py) · [prepare-qwen-shards.sh](scripts/model/prepare-qwen-shards.sh) · [qwen.c](tests/linux/qwen.c) |
 | 教程 | 15 章正文、网站构建与源码核对 | [start.md](manuscripts/start.md) · [build_site.py](website/build_site.py) · [check_sources.py](website/check_sources.py) |

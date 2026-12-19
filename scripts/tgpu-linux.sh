@@ -121,7 +121,7 @@ firmware() (
 build_kernel() (
     firmware
     source platform/env.sh
-    make -C "$linux" O="$kernel" KCONFIG_ALLCONFIG="$root/platform/linux/virt.config" alldefconfig
+    make -C "$linux" O="$kernel" KCONFIG_ALLCONFIG="${1:-$root/platform/linux/virt.config}" alldefconfig
     make -C "$linux" O="$kernel" -j"$jobs" Image modules
     "$kernel/scripts/sign-file" sha256 "$kernel/certs/signing_key.pem" \
         "$kernel/certs/signing_key.x509" "$kernel/drivers/gpu/tgpu/tgpu.ko" "$out/tgpu.ko"
@@ -178,6 +178,11 @@ build_image() (
     install -m644 "$out/tgpu.ko" "$vendor/lib/modules/"
     install -m644 "$out/fw"/rv32.{bin,p7s} "$vendor/lib/firmware/tgpu/"
     install "$out/tgpu-vec-add" "$out/tgpu-memory-test" "$fs/bin/"
+    if [[ ${1:-} == validation ]]; then
+        install -m755 "$out"/guest-bin/* "$fs/bin/"
+        # LTP reads /proc/config.gz through zcat when checking prerequisites.
+        ln -sfn busybox "$fs/bin/zcat"
+    fi
     if [[ ${1:-} == bench ]]; then
         install "$out/tgpu-qwen" "$fs/bin/"
     fi
@@ -254,6 +259,7 @@ case ${1:-all} in
     qemu) build_qemu ;;
     qtest) run_qtest ;;
     bench) benchmark ;;
+    validation-image) source tests/suites/image.sh ;;
     kernel) build_kernel ;;
     firmware) firmware ;;
     uboot) build_uboot ;;

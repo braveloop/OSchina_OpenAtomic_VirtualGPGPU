@@ -11,6 +11,8 @@
 #include <linux/libfdt.h>
 #include <../lib/libavb/libavb.h>
 #include <stdio.h>
+#include <tgpu_bootlog.h>
+#include <time.h>
 #include "slot.h"
 #include "loader.h"
 #include "tgpu_storage.h"
@@ -43,6 +45,7 @@ static int check_disk(void)
             if (part_get_info(disk, n, p) || p->start != start ||
                 p->size != layout[i].size * 2048 || strcmp((char *)p->name, name))
                 return -EINVAL;
+            tgpu_dbg("GPT", "p%u %s start=%u sectors=%llu", n, name, start, (u64)p->size);
             start += p->size;
         }
     }
@@ -68,6 +71,7 @@ static void persist(int *last, struct tgpu_meta *m)
         memcmp(&check, m, sizeof(check)))
         storage_halt("misc write or readback failed");
     *last = next;
+    tgpu_trace("S1", "misc copy=%d seq=%u write/readback matched", next, m->sequence);
 }
 
 /* Only the selected suffix is visible to AVB. */
@@ -94,6 +98,7 @@ static AvbIOResult read_part(AvbOps *ops, const char *name, int64_t off,
         off += size;
     if (off < 0 || off > size || bytes > size - off)
         return AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+    tgpu_trace("AVB", "read %s offset=%lld bytes=%lu", name, (long long)off, (ulong)bytes);
     while (bytes) {
         size_t skip = off % 512;
         size_t n = min(bytes, 512UL - skip);
@@ -170,9 +175,12 @@ static int verify_avb(struct loader *l, const char *const *requested)
         .get_unique_guid_for_partition = guid,
         .get_size_of_partition = part_size,
     };
+    ulong start = get_timer(0);
     int rc = avb_slot_verify(&ops, requested, l->image->slot ? "_b" : "_a",
                              AVB_SLOT_VERIFY_FLAGS_NONE, AVB_HASHTREE_ERROR_MODE_EIO,
                              &verified);
+    tgpu_dbg("AVB", "avb_slot_verify slot=%c rc=%d elapsed_ms=%lu",
+             'a' + l->image->slot, rc, get_timer(start));
     if (rc) {
         printf("TGPU: AVB verification failed (%d)\n", rc);
         return -EACCES;
@@ -186,6 +194,8 @@ static int verify_avb(struct loader *l, const char *const *requested)
         if (h.flags || h.rollback_index != l->image->version ||
             strcmp(v->partition_name, i ? "boot" : "vbmeta"))
             return -EACCES;
+        tgpu_dbg("AVB", "%s rollback_index=%llu accepted",
+                 v->partition_name, (u64)h.rollback_index);
     }
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -197,6 +207,7 @@ static int verify_avb(struct loader *l, const char *const *requested)
         }
         if (!l->parts[i].data)
             return -EINVAL;
+        tgpu_dbg("AVB", "verified %s bytes=%lu", requested[i], l->parts[i].size);
     }
     avb_slot_verify_data_calculate_vbmeta_digest(verified, AVB_DIGEST_TYPE_SHA256, l->digest);
     return 0;
@@ -211,6 +222,7 @@ static int load_s2(unsigned slot, struct loader *l)
     int node, conf;
     lbaint_t start = gpt[slot].start;
 
+    tgpu_dbg("S1", "reading s2_%c LBA=%llu FIT=%#lx", 'a' + slot, (u64)start, FIT_ADDR);
     if (blk_dread(disk, start, 1, fit) != 1 || fdt_magic(fit) != FDT_MAGIC)
         return -EINVAL;
     bytes = fdt_totalsize(fit);
@@ -231,6 +243,9 @@ static int load_s2(unsigned slot, struct loader *l)
         return -EACCES;
     l->image = s;
     memcpy((void *)S2_ADDR, s->code, size - sizeof(*s));
+    puts("\n"); /* fit_image_verify() leaves its hash list on an open line. */
+    tgpu_dbg("S1", "S2 verified version=%u floor=%u dst=%#lx bytes=%lu",
+             s->version, l->floor, S2_ADDR, (ulong)(size - sizeof(*s)));
     asm volatile("fence.i" ::: "memory");
     return 0;
 }
@@ -353,6 +368,14 @@ static int do_tgpu_boot(struct cmd_tbl *cmd, int flag, int argc, char *const arg
         }
         init_loader(&l);
         m = sectors[last];
+        tgpu_dbg("S1", "misc copy=%d seq=%u active=%c selected=%c",
+                 last, m.sequence, 'a' + m.active, 'a' + slot);
+        for (int i = 0; i < 2; i++) {
+            const struct slot_info *info = &m.slot[i];
+            tgpu_dbg("S1", "slot=%c priority=%u bootable=%u confirmed=%u tries=%u pending=%u",
+                     'a' + i, info->priority, info->bootable, info->successful_boot,
+                     info->tries_remaining, m.pending[i]);
+        }
         s = &m.slot[slot];
         m.active = slot;
         if (s->successful_boot) {
@@ -397,6 +420,7 @@ static int do_tgpu_boot(struct cmd_tbl *cmd, int flag, int argc, char *const arg
         tgpu_storage_stop();
         snprintf(boot, sizeof(boot), "booti %lx %lx:%x %lx", KERNEL_ADDR,
                  RD_ADDR, l.rd_size, DT_ADDR);
+        tgpu_dbg("S1", "launch %s", boot);
         run_command(boot, 0);
         hang();
     }

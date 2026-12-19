@@ -81,15 +81,7 @@ int tgpu_map_model(struct tgpu_ctx *c, struct tgpu_request *r)
 
 void tgpu_map_page(struct tgpu_ctx *c, struct tgpu_bo *bo, u32 i)
 {
-    u64 pte = bo->phys + (u64)i * PAGE64;
-
-    if (!bo->permissions)
-        pte = 0;
-    else if (bo->backing && !test_bit(i, bo->resident))
-        pte |= GPGPU_VM_PTE_MANAGED;
-    else
-        pte |= bo->permissions | GPGPU_VM_PTE_VALID | GPGPU_VM_PTE_LEAF;
-    tgpu_pte(c, bo->va + i * PAGE64, pte);
+    tgpu_pte(c, bo->va + i * PAGE64, tgpu_page_entry(bo, i));
 }
 
 void tgpu_rebind(struct tgpu_ctx *c, struct tgpu_bo *bo, u32 perms)

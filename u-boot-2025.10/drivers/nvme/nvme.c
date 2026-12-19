@@ -16,6 +16,7 @@
 #include <dm/device-internal.h>
 #include <linux/compat.h>
 #include "nvme.h"
+#include <tgpu_bootlog.h>
 
 #define NVME_Q_DEPTH		2
 #define NVME_AQ_DEPTH		2
@@ -346,6 +347,8 @@ static void nvme_init_queue(struct nvme_queue *nvmeq, u16 qid)
 	flush_dcache_range((ulong)nvmeq->cqes,
 			   (ulong)nvmeq->cqes + NVME_CQ_ALLOCATION);
 	dev->online_queues++;
+	tgpu_dbg("NVME", "%s SQ/CQ online qid=%u depth=%u cq_phase=%u",
+		 qid ? "IO" : "admin", qid, nvmeq->q_depth, nvmeq->cq_phase);
 }
 
 static int nvme_configure_admin_queue(struct nvme_dev *dev)
@@ -403,6 +406,8 @@ static int nvme_configure_admin_queue(struct nvme_dev *dev)
 	nvmeq->cq_vector = 0;
 
 	nvme_init_queue(dev->queues[NVME_ADMIN_Q], 0);
+	tgpu_dbg("NVME", "controller enabled CC=%#x CSTS=%#x page_bytes=%u",
+		 dev->ctrl_config, readl(&dev->bar->csts), dev->page_size);
 
 	return result;
 
@@ -635,6 +640,8 @@ static int nvme_get_info_from_identify(struct nvme_dev *dev)
 	}
 
 	dev->nn = le32_to_cpu(ctrl->nn);
+	tgpu_dbg("NVME", "Identify controller namespaces=%u mdts=%u vwc=%#x",
+		 dev->nn, ctrl->mdts, ctrl->vwc);
 	dev->vwc = ctrl->vwc;
 	memcpy(dev->serial, ctrl->sn, sizeof(ctrl->sn));
 	memcpy(dev->model, ctrl->mn, sizeof(ctrl->mn));
@@ -852,6 +859,8 @@ int nvme_init(struct udevice *udev)
 	ndev->cap = nvme_readq(&ndev->bar->cap);
 	ndev->q_depth = min_t(int, NVME_CAP_MQES(ndev->cap) + 1, NVME_Q_DEPTH);
 	ndev->db_stride = 1 << NVME_CAP_STRIDE(ndev->cap);
+	tgpu_dbg("NVME", "CAP=%#llx doorbell stride=%u bytes",
+		 (unsigned long long)ndev->cap, ndev->db_stride * 4);
 	ndev->dbs = ((void __iomem *)ndev->bar) + 4096;
 
 	ret = nvme_configure_admin_queue(ndev);
@@ -868,6 +877,7 @@ int nvme_init(struct udevice *udev)
 		goto free_nvme;
 	}
 	ndev->prp_entry_num = MAX_PRP_POOL >> 3;
+	tgpu_dbg("NVME", "PRP pool entries=%u", ndev->prp_entry_num);
 
 	ret = nvme_setup_io_queues(ndev);
 	if (ret) {
@@ -876,6 +886,8 @@ int nvme_init(struct udevice *udev)
 	}
 
 	nvme_get_info_from_identify(ndev);
+	tgpu_dbg("NVME", "online queues=%u transfer_shift=%u",
+		 ndev->online_queues, ndev->max_transfer_shift);
 
 	/* Create a blk device for each namespace */
 
@@ -898,6 +910,8 @@ int nvme_init(struct udevice *udev)
 		/* skip inactive namespace */
 		if (!id->nsze)
 			continue;
+		tgpu_dbg("NVME", "Identify namespace nsid=%u blocks=%llu flbas=%#x",
+			 i, (unsigned long long)le64_to_cpu(id->nsze), id->flbas);
 
 		/*
 		 * Encode the namespace id to the device name so that

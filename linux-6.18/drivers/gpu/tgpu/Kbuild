@@ -9,3 +9,4 @@ quiet_cmd_tgpucrt = CERT    $@
 $(obj)/fw_cert.h: certs/tgpu.der FORCE
 	$(call if_changed,tgpucrt)
 $(obj)/tgpu_fw.o: $(obj)/fw_cert.h
+tgpu-$(CONFIG_DRM_TGPU_KUNIT_TEST) += tgpu_kunit.o

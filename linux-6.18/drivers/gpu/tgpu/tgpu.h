@@ -57,6 +57,25 @@ struct tgpu_ctx {
     DECLARE_BITMAP(used, SZ_4G / PAGE64);
 };
 
+static inline u64 tgpu_page_entry(const struct tgpu_bo *bo, u32 i)
+{
+    u64 pte = bo->phys + (u64)i * PAGE64;
+
+    if (!bo->permissions)
+        pte = 0;
+    else if (bo->backing && !test_bit(i, bo->resident))
+        pte |= GPGPU_VM_PTE_MANAGED;
+    else
+        pte |= bo->permissions | GPGPU_VM_PTE_VALID | GPGPU_VM_PTE_LEAF;
+    return pte;
+}
+
+/* The cursors are absolute, only the VRAM slot index wraps. */
+static inline bool tgpu_ring_full(u32 tail, u32 head)
+{
+    return tail - head >= RING_ENTRIES;
+}
+
 static inline u32 rd(struct tgpu_card *d, u32 reg)
 {
     return readl(d->ctrl + reg);
