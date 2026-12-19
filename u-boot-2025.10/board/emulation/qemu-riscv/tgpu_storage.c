@@ -1,0 +1,1 @@
+../../../../platform/boot/s1/storage.c

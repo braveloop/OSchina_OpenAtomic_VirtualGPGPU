@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* S-mode board command for U-Boot 2025.10. Only the root-bus NVMe function
- * is allowed to DMA before Linux installs its own IOMMU domains. */
+/* S-mode board command for the authenticated NVMe boot path. */
 #include <asm/io.h>
 #include <blk.h>
 #include <command.h>
@@ -8,68 +7,19 @@
 #include <hang.h>
 #include <image.h>
 #include <init.h>
-#include <nvme.h>
 #include <part.h>
-#include <pci.h>
 #include <linux/libfdt.h>
 #include <../lib/libavb/libavb.h>
 #include <stdio.h>
 #include "slot.h"
 #include "loader.h"
+#include "tgpu_storage.h"
 
 #define OTP        ((void *)0x10101000UL)
-#define IOMMU_CFG  ((void *)0x30008000UL)
-#define NVME_CFG   ((void *)0x30010000UL)
-#define IOMMU_BAR  0x40000000UL
-#define NVME_BAR   0x40010000UL
-#define DDTP       ((void *)(IOMMU_BAR + 0x10))
 #define FIT_ADDR   0x90000000UL
 #define FIT_LIMIT  (4UL << 20)
 
-static u64 ddt[512] __aligned(4096);
-static u64 root[512] __aligned(4096);
 static struct tgpu_meta sectors[2] __aligned(64);
-
-static void bar0(void *cfg, ulong addr)
-{
-    writew(0, cfg + PCI_COMMAND);
-    writel(addr, cfg + PCI_BASE_ADDRESS_0);
-    writel(0, cfg + PCI_BASE_ADDRESS_1);
-    writew(PCI_COMMAND_MEMORY, cfg + PCI_COMMAND);
-}
-
-static int storage_init(void)
-{
-    u64 directory = ((ulong)ddt >> 2) | 2;
-    /* Fixed QEMU virt ECAM topology. Linux owns all downstream bridges. */
-    if (readl(IOMMU_CFG) != 0x00141b36 || readl(NVME_CFG) != 0x00101b36)
-        return -ENODEV;
-    bar0(IOMMU_CFG, IOMMU_BAR);
-    bar0(NVME_CFG, NVME_BAR);
-    if (readq(DDTP) || !(readq((void *)IOMMU_BAR) & BIT_ULL(22)))
-        return -EINVAL;
-    /* Sv39 identity mappings for the two GiB of RAM. U/R/W/A/D, no X. */
-    root[2] = (0x80000000UL >> 2) | 0xd7;
-    root[3] = (0xc0000000UL >> 2) | 0xd7;
-    /* Extended 64-byte DC at RID 16. All other entries stay invalid. */
-    ddt[16 * 8 + 3] = (8ULL << 60) | ((ulong)root >> 12);
-    ddt[16 * 8] = 1;
-    mb();
-    writeq(directory, DDTP);
-    if (readq(DDTP) != directory || pci_init())
-        return -EIO;
-    return nvme_scan_namespace();
-}
-
-static void storage_stop(void)
-{
-    /* Every synchronous block request has completed before revocation. */
-    writew(PCI_COMMAND_MEMORY, NVME_CFG + PCI_COMMAND);
-    readw(NVME_CFG + PCI_COMMAND);
-    writeq(0, DDTP);
-    if (readq(DDTP))
-        hang();
-}
 
 static struct blk_desc *disk;
 static struct disk_partition gpt[15];
@@ -99,7 +49,14 @@ static int check_disk(void)
     return 0;
 }
 
-static int persist(int *last, struct tgpu_meta *m)
+static void __noreturn storage_halt(const char *reason)
+{
+    printf("TGPU S1: %s\n", reason);
+    tgpu_storage_stop();
+    hang();
+}
+
+static void persist(int *last, struct tgpu_meta *m)
 {
     int next = 1 - *last;
     struct tgpu_meta check __aligned(64);
@@ -109,9 +66,8 @@ static int persist(int *last, struct tgpu_meta *m)
     if (blk_dwrite(disk, gpt[14].start + next, 1, &sectors[next]) != 1 ||
         blk_dread(disk, gpt[14].start + next, 1, &check) != 1 ||
         memcmp(&check, m, sizeof(check)))
-        return -EIO;
+        storage_halt("misc write or readback failed");
     *last = next;
-    return 0;
 }
 
 /* Only the selected suffix is visible to AVB. */
@@ -310,9 +266,10 @@ static int recover(int last)
     char cmd[64];
     u8 *download = (void *)0x94000000UL;
     unsigned long bytes = 0;
-    puts("TGPU: OS Authentication Fail\nTGPU: minifastboot\n");
+    puts("TGPU: OS Authentication Fail\n");
     if (readl(OTP + 4) != 1)
-        hang();
+        storage_halt("recovery disabled by lifecycle");
+    puts("TGPU: minifastboot\n");
     for (;;) {
         unsigned n = 0;
         int c;
@@ -366,8 +323,8 @@ static int recover(int last)
                 last = 1;
             m.slot[slot] = (struct slot_info){15, 1, 0, TGPU_MAX_TRIES};
             m.active = slot;
-            if (persist(&last, &m))
-                hang();
+            m.pending[slot] = 0;
+            persist(&last, &m);
             puts("OKAY\n");
             return last;
         }
@@ -378,22 +335,16 @@ static int recover(int last)
 static int do_tgpu_boot(struct cmd_tbl *cmd, int flag, int argc, char *const argv[])
 {
     int last;
-    if (storage_init()) {
-        puts("TGPU: NVMe IOMMU setup failed\n");
-        hang();
-    }
-    disk = blk_get_devnum_by_uclass_id(UCLASS_NVME, 0);
-    if (!disk || disk->blksz != 512 || check_disk() ||
-        blk_dread(disk, gpt[14].start, 2, sectors) != 2) {
-        puts("TGPU: invalid NVMe layout\n");
-        hang();
-    }
+    disk = tgpu_storage_start();
+    if (check_disk() ||
+        blk_dread(disk, gpt[14].start, 2, sectors) != 2)
+        storage_halt("invalid NVMe layout");
     last = tgpu_latest(sectors);
     for (;;) {
         struct tgpu_meta m;
         struct slot_info *s;
         struct loader l;
-        char boot[96];
+        char boot[96], args[sizeof(l.args) + 32];
         int rc, slot = last < 0 ? -1 : tgpu_select(&sectors[last]);
 
         if (slot < 0) {
@@ -404,16 +355,22 @@ static int do_tgpu_boot(struct cmd_tbl *cmd, int flag, int argc, char *const arg
         m = sectors[last];
         s = &m.slot[slot];
         m.active = slot;
-        if (s->successful_boot)
+        if (s->successful_boot) {
+            if (m.pending[slot] >= TGPU_CONFIRMED_LIMIT) {
+                printf("TGPU: OS slot %c disabled after %u unacknowledged handoffs\n",
+                       'A' + slot, m.pending[slot]);
+                s->bootable = s->successful_boot = 0;
+                persist(&last, &m);
+                continue;
+            }
             printf("TGPU: NVMe boot_%c previously confirmed\n", 'a' + slot);
-        if (!s->successful_boot) {
+        } else {
             printf("TGPU: NVMe boot_%c attempt %u\n", 'a' + slot,
                    TGPU_MAX_TRIES + 1 - s->tries_remaining);
             if (!--s->tries_remaining)
                 s->bootable = 0; /* This attempt still owns its last try. */
         }
-        if (persist(&last, &m))
-            hang();
+        persist(&last, &m);
         printf("TGPU: S1 misc committed slot=%c remaining=%u success=%u\n",
                'a' + slot, s->tries_remaining, s->successful_boot);
         rc = load_s2(slot, &l);
@@ -422,15 +379,22 @@ static int do_tgpu_boot(struct cmd_tbl *cmd, int flag, int argc, char *const arg
         if (rc) {
             printf("\nTGPU: OS slot %c rejected (%d)\n", 'A' + slot, rc);
             s->bootable = s->successful_boot = 0;
-            if (persist(&last, &m))
-                hang();
+            persist(&last, &m);
             continue;
         }
         m.version = l.image->version;
-        if (persist(&last, &m) || env_set("bootargs", l.args))
-            hang();
+        /* Count only authenticated handoffs. Keep the seven-attempt
+         * budget for a newly installed slot separate from this counter. */
+        if (s->successful_boot)
+            ++m.pending[slot];
+        persist(&last, &m);
+        snprintf(args, sizeof(args), "%s tgpu.seq=%u", l.args, m.sequence);
+        if (env_set("bootargs", args))
+            storage_halt("cannot publish boot arguments");
+        printf("TGPU: handoff slot=%c seq=%u pending=%u\n",
+               'a' + slot, m.sequence, m.pending[slot]);
         printf("TGPU: OS slot %c verified, version %u\n", 'A' + slot, m.version);
-        storage_stop();
+        tgpu_storage_stop();
         snprintf(boot, sizeof(boot), "booti %lx %lx:%x %lx", KERNEL_ADDR,
                  RD_ADDR, l.rd_size, DT_ADDR);
         run_command(boot, 0);

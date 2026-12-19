@@ -6,8 +6,11 @@ qemu="$root/qemu-10.2.50"
 machine=virt,aia=aplic-imsic,large-pcie-window=on
 args=(-m 2G -smp 4 -cpu rv64 -display none -serial stdio -monitor none
       -nodefaults -no-reboot -device riscv-iommu-pci,addr=1
-      -drive "if=none,format=raw,id=system,file=${TGPU_NVME:-$out/nvme.img},cache=writethrough"
-      -device nvme,drive=system,serial=TGPU001,addr=2)
+      -device pcie-root-port,id=storage,addr=9,chassis=7,slot=7,x-width=4,x-speed=16)
+if [[ ${TGPU_TEST_EMPTY_PORT:-0} != 1 ]]; then
+    args+=(-drive "if=none,format=raw,id=system,file=${TGPU_NVME:-$out/nvme.img},cache=writethrough"
+           -device nvme,drive=system,serial=TGPU001,bus=storage,addr=0)
+fi
 for i in {0..5}; do
     preload=
     case "${TGPU_QWEN_CARDS:-0}:$i" in
@@ -26,6 +29,9 @@ if [[ ${1:-} == dtb ]]; then
     args+=(-bios none)
     machine+=",dumpdtb=$out/virt.dtb"
 else
+    if [[ -n ${TGPU_NVME_TRACE:-} ]]; then
+        args+=(-trace "enable=pci_nvme_*,file=$TGPU_NVME_TRACE")
+    fi
     machine+=",tgpu-otp=${TGPU_OTP:-$out/otp.bin}"
     args+=(-bios "${TGPU_BROM:-$out/brom.elf}"
            -drive "if=pflash,unit=0,format=raw,readonly=on,file=${TGPU_FLASH:-$out/flash.bin}")

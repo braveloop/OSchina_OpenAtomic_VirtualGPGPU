@@ -4,13 +4,17 @@
 #define TGPU_SLOT_H
 #define TGPU_META_MAGIC 0x32425454U
 #define TGPU_MAX_TRIES 7
+#define TGPU_CONFIRMED_LIMIT 3
 struct slot_info {
     unsigned char priority, bootable, successful_boot, tries_remaining;
 };
 struct tgpu_meta {
     unsigned int magic, sequence, active, version;
     struct slot_info slot[2];
-    unsigned char reserved[484];
+    /* Outstanding handoffs since the last Linux acknowledgement, per
+     * confirmed slot. Older sectors already have zero here. */
+    unsigned char pending[2];
+    unsigned char reserved[482];
     unsigned int checksum;
 };
 _Static_assert(sizeof(struct tgpu_meta) == 512, "one metadata sector");

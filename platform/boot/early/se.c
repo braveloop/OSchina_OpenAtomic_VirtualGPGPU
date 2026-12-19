@@ -10,14 +10,18 @@ int se_main(unsigned long base, volatile unsigned *ready,
     for (int i = 0; i < 256; i++)
         ram[i] = 0x5a5a5a5aUL ^ i;
     for (int i = 0; i < 256; i++)
-        if (ram[i] != (0x5a5a5a5aUL ^ i))
+        if (ram[i] != (0x5a5a5a5aUL ^ i)) {
+            log("TGPU SE: RAM check failed\r\n");
             return 0;
+        }
     log("TGPU SE: RAM check passed\r\n");
     if (!load(base, 1))
         return 0;
     asm volatile("fence.i" ::: "memory");
-    if (!pm(ready, 0))
+    if (!pm(ready, 0)) {
+        log("TGPU PM: hart gate not closed\r\n");
         return 0;
+    }
     log("TGPU PM: hart gate closed\r\n");
     if (!load(base, 2) || !load(base, 3) || !load(base, 4) || !load(base, 5))
         return 0;

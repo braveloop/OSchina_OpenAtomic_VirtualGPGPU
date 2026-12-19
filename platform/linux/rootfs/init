@@ -9,7 +9,7 @@ all_cards() {
         [ -c "/dev/accel/accel$card" ] || return 1
     done
 }
-if insmod /lib/modules/tgpu.ko && all_cards && /sbin/boot-ok "$1" "$2"; then
+if insmod /lib/modules/tgpu.ko && all_cards && /sbin/boot-ok "$1" "$2" "$4"; then
     echo "TGPU: available accelerators"
     ls -l /dev/accel/
     if [ "$3" = 2 ]; then

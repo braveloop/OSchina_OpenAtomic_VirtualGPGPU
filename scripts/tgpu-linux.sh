@@ -158,7 +158,8 @@ build_image() (
     source platform/env.sh
     fetch_avb
     grep -qx 'CONFIG_BOOT_CONFIG=y' "$kernel/.config" &&
-        grep -qx 'CONFIG_LIBAVB=y' "$out/uboot/.config" ||
+        grep -qx 'CONFIG_LIBAVB=y' "$out/uboot/.config" &&
+        test -s "$out/uboot/board/emulation/qemu-riscv/tgpu_storage.o" ||
         { echo 'Rebuild with make kernel uboot first' >&2; exit 1; }
     make_key fit
     make_key spl

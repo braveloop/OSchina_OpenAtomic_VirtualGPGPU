@@ -14,12 +14,16 @@ for arg in $($bb cat /proc/cmdline); do
         tgpu.slot=*) slot=${arg#*=} ;;
         tgpu.version=*) version=${arg#*=} ;;
         tgpu.life=*) life=${arg#*=} ;;
+        tgpu.seq=*) seq=${arg#*=} ;;
     esac
 done
 case ${slot:-} in
     0) suffix=a ;;
     1) suffix=b ;;
     *) refuse ;;
+esac
+case ${seq:-} in
+    ''|*[!0-9]*) refuse ;;
 esac
 echo 'TGPU: init first_stage'
 i=0
@@ -37,4 +41,4 @@ echo 'TGPU: init policy check'
 read -r board < /root/product/etc/board || refuse
 [ "$board" = tgpu-virt ] && [ -r /root/vendor/lib/modules/tgpu.ko ] || refuse
 for dir in dev sys proc; do $bb mount --move "/$dir" "/root/$dir"; done
-exec /bin/busybox switch_root /root /sbin/init "$slot" "$version" "$life"
+exec /bin/busybox switch_root /root /sbin/init "$slot" "$version" "$life" "$seq"

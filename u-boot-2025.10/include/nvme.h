@@ -67,6 +67,9 @@ int nvme_set_features(struct nvme_dev *dev, unsigned fid, unsigned dword11,
  */
 int nvme_scan_namespace(void);
 
+/* Finish a normal shutdown and wait until the controller is disabled. */
+int nvme_shutdown(struct udevice *udev);
+
 /**
  * nvme_print_info - print detailed NVMe controller and namespace information
  *

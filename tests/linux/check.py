@@ -31,7 +31,8 @@ def fresh_disk(dest):
 def boot(name, expected, command=None, forbidden=(), timeout=60, prompt=READY, **images):
     logfile = LOG / (name + ".log")
     env = {k: v for k, v in os.environ.items()
-           if k not in ("TGPU_FLASH", "TGPU_OTP", "TGPU_NVME", "TGPU_BROM")}
+           if k not in ("TGPU_FLASH", "TGPU_OTP", "TGPU_NVME", "TGPU_BROM",
+                        "TGPU_TEST_EMPTY_PORT")}
     env.update(OUT=str(OUT), **images)
     # NVMe now has persistent A/B metadata. Tests never alter the live disk.
     with tempfile.TemporaryDirectory(prefix="tgpu-boot-") as scratch, logfile.open("wb") as output:
@@ -76,6 +77,15 @@ def require(log, *items):
     for s in items:
         if s not in log:
             raise RuntimeError(f"Missing {s!r}, see {LOG}")
+
+
+def require_order(log, *markers):
+    cursor = 0
+    for marker in markers:
+        index = log.find(marker, cursor)
+        if index < 0:
+            raise RuntimeError(f"Missing or out of order: {marker!r}, see {LOG}")
+        cursor = index + len(marker)
 
 
 def decode(ids):
@@ -162,6 +172,14 @@ def benchmark():
 
 def smoke():
     log = boot("linux", "reboot: Power down", """
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        tgpu.slot=*) slot=${arg#*=} ;;
+        tgpu.version=*) version=${arg#*=} ;;
+        tgpu.seq=*) seq=${arg#*=} ;;
+    esac
+done
+if /sbin/boot-ok "$slot" "$version" "$seq"; then poweroff -f; else echo "STALE-"REFUSED; fi
 echo 1 > /sys/kernel/tracing/events/tgpu/enable
 for i in 0 1 2 3 4 5; do tgpu-vec-add $i & done
 wait
@@ -178,8 +196,14 @@ echo flr > /sys/bus/pci/devices/0000:01:00.0/reset_method && echo 1 > /sys/bus/p
             "TGPU: NVMe boot_", " confirmed", "nvme0n1: p1 p2 p3 p4 p5 p6",
             "Linux on verified NVMe root", "\nFLR-OK\n",
             "accel0 managed RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94")
-    groups = re.findall(r"pci 0000:0[1-6]:00\.0: Adding to iommu group (\d+)", log)
-    if len(set(groups)) != 6 or log.count("tgpu_job: page_fault ") != 3:
+    require_order(log, "TGPU PCIe: RP 00:09.0 link ready", "RID=0700 BAR0=40100000",
+                  "DDT2 active, NVMe RID=0700 only", "07:00.0 ready, NSID=1",
+                  "S1 misc committed", "S2 AVB verified", "handoff slot=a",
+                  "shutdown complete, RDY=0 BME=0 DDTP=OFF", "Starting kernel",
+                  "nvme nvme0: pci function 0000:07:00.0", "nvme0n1: p1 p2",
+                  "OS slot A confirmed", "\nSTALE-REFUSED\n")
+    groups = re.findall(r"pci 0000:0[1-7]:00\.0: Adding to iommu group (\d+)", log)
+    if len(set(groups)) != 7 or log.count("tgpu_job: page_fault ") != 3:
         raise RuntimeError(f"Check IOMMU groups or Managed faults in {LOG}/linux.log")
     for i in range(6):
         require(log, f"accel{i}, 4096 MiB, translated DMA, 4 MSI-X, signed RV32",
@@ -256,8 +280,11 @@ def sign_fixture(tmp, firmware=None, version=None):
 
 
 def security(tmp):
-    def rejected(name, **images):
-        boot(name, AUTH_FAIL, forbidden=("OpenSBI v", "Starting kernel"), **images)
+    def rejected(name, reason=None, **images):
+        log = boot(name, AUTH_FAIL, forbidden=("OpenSBI v", "Starting kernel"), **images)
+        if reason:
+            require_order(log, "checking GBI A", reason, "GBI A rejected, trying B",
+                          reason, "GBI B rejected", AUTH_FAIL)
         print("PASS", name, flush=True)
 
     def corrupt(file, *offsets):
@@ -275,11 +302,24 @@ def security(tmp):
                 f.write(bytes([byte ^ 1]))
         return dest
 
-    for name, offset in (("S1-header", 480), ("S2-body", 4098),
-                         ("S2-pm", 0x11002), ("S2-pbl", 0x21002),
-                         ("S2-runtime", 0x100002), ("S2-uboot", 0x200002),
-                         ("S3-key", 24), ("S3-root", 608)):
-        rejected(name, TGPU_FLASH=corrupt("flash.bin", *(s + offset for s in SLOTS)))
+    log = boot("pcie-empty", "TGPU storage: root port failed", TGPU_TEST_EMPTY_PORT="1",
+               forbidden=("DDT2 active", "TGPU NVMe:", "S1 misc committed", "Starting kernel"))
+    require(log, "RP 00:09.0 slot empty")
+    # Invalidate the primary and backup GPT signatures on a disposable disk.
+    log = boot("nvme-layout", "shutdown complete, RDY=0 BME=0 DDTP=OFF",
+               TGPU_NVME=corrupt("nvme.img", 512, (16 << 30) - 512),
+               forbidden=("S1 misc committed", "Starting kernel"))
+    require_order(log, "07:00.0 ready", "invalid NVMe layout", "shutdown complete")
+    print("PASS empty PCIe port and invalid GPT cleanup", flush=True)
+    for name, offset, reason in (("S1-header", 480, "GBI trust check failed"),
+                                 ("S2-body", 4098, "bad payload digest, SE"),
+                                 ("S2-pm", 0x11002, "bad payload digest, PM"),
+                                 ("S2-pbl", 0x21002, "bad payload digest, SPL"),
+                                 ("S2-runtime", 0x100002, "bad payload digest, FIT head"),
+                                 ("S2-uboot", 0x200002, "bad payload digest, FIT tail"),
+                                 ("S3-key", 24, "GBI trust check failed"),
+                                 ("S3-root", 608, "GBI trust check failed")):
+        rejected(name, reason, TGPU_FLASH=corrupt("flash.bin", *(s + offset for s in SLOTS)))
     firmware = bytearray((OUT / "firmware.itb").read_bytes())
     sig = subprocess.check_output(["fdtget", "-t", "bx", OUT / "firmware.itb",
                                    "/configurations/boot/signature-1", "value"])
@@ -310,8 +350,30 @@ def security(tmp):
     require(log, "boot_a previously confirmed", "slot=a remaining=6 success=1")
     print("PASS signed S2 repair and confirmed slot", flush=True)
     misc = 16367 << 20
-    log = boot("misc-backup", READY, TGPU_NVME=corrupt("nvme.img", misc + 512))
+    with disk.open("rb") as f:
+        f.seek(misc)
+        copies = [f.read(512), f.read(512)]
+    latest = max(copies, key=lambda record: struct.unpack_from("<I", record, 4)[0])
+    if latest[24] or log.count("OS slot A confirmed") != 1:
+        raise RuntimeError("boot-ok did not clear the confirmed A handoff counter")
+    disk = corrupt("nvme.img", misc + 512)
+    log = boot("misc-backup", READY, TGPU_NVME=disk)
     require(log, "OS slot A confirmed")
+    # Break system_a only after a confirmed boot. B must remain usable.
+    with disk.open("r+b") as f:
+        f.seek((208 << 20) + 1024)
+        byte = f.read(1)[0]
+        f.seek(-1, os.SEEK_CUR)
+        f.write(bytes([byte ^ 1]))
+    for attempt in range(1, 4):
+        log = boot(f"S9-confirmed-{attempt}", "root verification failed", TGPU_NVME=disk,
+                   forbidden=("OS slot A confirmed", "NVMe boot_b"))
+        require(log, "slot=a remaining=6 success=1", f"pending={attempt}\n")
+    log = boot("S9-confirmed-fallback", READY, TGPU_NVME=disk,
+               forbidden=("NVMe boot_a previously confirmed",))
+    require_order(log, "slot A disabled after 3 unacknowledged handoffs",
+                  "NVMe boot_b attempt 1", "OS slot B confirmed")
+    print("PASS confirmed slot failure budget and fallback", flush=True)
     boot("misc-invalid", "TGPU: minifastboot", TGPU_NVME=corrupt("nvme.img", misc, misc+512),
          forbidden=("Starting kernel",))
     lp = (207 << 20) + 3 * 4096
@@ -329,7 +391,7 @@ def security(tmp):
     otp[56:60] = ((1 << (version + 1)) - 1).to_bytes(4, "little")
     test_otp = tmp / "test.otp"
     test_otp.write_bytes(otp)
-    rejected("S4-rollback", TGPU_OTP=test_otp)
+    rejected("S4-rollback", "firmware below rollback floor", TGPU_OTP=test_otp)
     log = boot("S4-os", "TGPU: OS Authentication Fail", TGPU_OTP=test_otp,
                TGPU_FLASH=sign_fixture(tmp, version=version+1), forbidden=("Starting kernel",))
     require(log, "OS slot A rejected", "OS slot B rejected")

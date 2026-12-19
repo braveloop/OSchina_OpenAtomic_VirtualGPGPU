@@ -105,7 +105,16 @@ static int load_verified(uintptr_t base, unsigned int index)
     const struct image *im = h->image + index;
     void *dst = (void *)addr[index];
     memcpy(dst, (const void *)(base + im->offset), im->size);
-    return hash_ok(dst, im->size, im->hash);
+    if (!hash_ok(dst, im->size, im->hash)) {
+        static const char *const failed[] = {
+            "SE", "PM", "SPL", "SPL DT", "FIT head", "FIT tail"
+        };
+        uart("TGPU BROM: bad payload digest, ");
+        uart(failed[index]);
+        uart("\r\n");
+        return 0;
+    }
+    return 1;
 }
 
 static int boot_slot(uintptr_t base, volatile unsigned *ready)
@@ -119,17 +128,28 @@ static int boot_slot(uintptr_t base, volatile unsigned *ready)
     for (uint32_t mask = otp->floor_mask; mask; mask >>= 1)
         floor++;
     if (memcmp(h->magic, "TGPUGBI2", 8) || h->format != 2 || h->count != 6 ||
-        h->total != 0x400000 || h->version < floor ||
-        !hash_ok(h->issuer, 97, otp->root) ||
+        h->total != 0x400000) {
+        uart("TGPU BROM: invalid GBI header\r\n");
+        return 0;
+    }
+    if (h->version < floor) {
+        uart("TGPU BROM: firmware below rollback floor\r\n");
+        return 0;
+    }
+    if (!hash_ok(h->issuer, 97, otp->root) ||
         memcmp(h->firmware_key, otp->fw_hash, 48) ||
         !verify(h->public_key, 97, h->issuer, h->cert_r, h->cert_s) ||
-        !verify(h, 512, h->public_key, h->r, h->s))
+        !verify(h, 512, h->public_key, h->r, h->s)) {
+        uart("TGPU BROM: GBI trust check failed\r\n");
         return 0;
+    }
     for (int i = 0; i < 6; i++) {
         const struct image *im = h->image + i;
         if (im->offset != offsets[i] || !im->size ||
-            im->size > offsets[i + 1] - offsets[i])
+            im->size > offsets[i + 1] - offsets[i]) {
+            uart("TGPU BROM: invalid payload bounds\r\n");
             return 0;
+        }
     }
     if (!load_verified(base, 0))
         return 0;
@@ -155,6 +175,7 @@ void authenticate(volatile unsigned *ready)
     if (otp->magic == 0x31504754 && otp->lifecycle == boot_policy[4] &&
         (otp->lifecycle == 1 || (otp->lifecycle == 2 && otp->debug_disable == 1)) &&
         otp->floor_mask && !(otp->floor_mask & (otp->floor_mask + 1))) {
+        uart("TGPU BROM: checking GBI A\r\n");
         if (boot_slot(0x20040000, ready)) {
             uart("TGPU BROM: GBI A verified (P-384/SHA-384)\r\n");
             return;
@@ -164,6 +185,7 @@ void authenticate(volatile unsigned *ready)
             uart("TGPU BROM: GBI B verified (P-384/SHA-384)\r\n");
             return;
         }
+        uart("TGPU BROM: GBI B rejected\r\n");
     }
     uart("TGPU BROM: Authentication Fail\r\n");
     for (;;) __asm__ volatile("wfi");
