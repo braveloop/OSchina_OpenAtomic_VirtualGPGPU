@@ -381,7 +381,7 @@ insmod /lib/modules/tgpu.ko || poweroff -f
     otp[60:64] = (1).to_bytes(4, "little")
     (tmp / "otp.bin").write_bytes(otp)
     subprocess.run(["bash", "platform/boot/bootrom/build.sh", tmp,
-                    OUT / "u-boot-2025.10"], check=True, cwd=ROOT)
+                    ROOT / "u-boot-2025.10"], check=True, cwd=ROOT)
     prod = tmp / "brom.elf"
     log = boot("S8-production", "production guest shell disabled", TGPU_BROM=prod,
                TGPU_OTP=tmp / "otp.bin", forbidden=(READY, "=> "))

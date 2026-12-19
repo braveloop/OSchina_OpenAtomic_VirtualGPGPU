@@ -12,7 +12,7 @@
 
 ### 1. 在宿主机编译和启动
 
-按[第 01 章](manuscripts/part-01-boot/01-first-run.md)安装依赖，在仓库根目录执行下列命令。Linux 和 QEMU 源码已包含在仓库中。首次构建还会下载并校验 U-Boot、BusyBox 和 avbtool。
+按[第 01 章](manuscripts/part-01-boot/01-first-run.md)安装依赖，在仓库根目录执行下列命令。仓库包含 [U-Boot 2025.10](u-boot-2025.10/)、[Linux 6.18](linux-6.18/) 和 [QEMU 10.2.50](qemu-10.2.50/) 的源码。首次构建还会下载并校验 BusyBox 和 avbtool。
 
 ```bash
 JOBS=8 make all
@@ -142,6 +142,7 @@ TRY(tgpuMemcpyAsync(c, buffers[2], 0, sum, sizeof(sum), TGPU_MEMCPY_DEVICE_TO_HO
 
 ```bash
 make kernel uboot image # 从旧版系统 FIT 迁移到分阶段启动，先备份开发盘
+make uboot image        # U-Boot、SPL 或 S1 启动命令
 make kernel image       # Linux 内核、TGPU 驱动或内核配置
 make qemu image         # QEMU 设备模型或 PCIe 拓扑
 make image              # 用户库、测试程序或 RV32 汇编
@@ -150,7 +151,7 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 
 ## 仓库结构
 
-按启动顺序找文件，从 `platform/boot/` 进入固件，再到 `platform/linux/` 查内核配置和两段 init。制盘与签名工具在 `platform/images/` 和 `platform/security/`。按一次任务找文件，先查 `userspace/`，再查 `linux-6.18/drivers/gpu/tgpu/`，最后到 `qemu-10.2.50/hw/gpgpu/` 看设备执行。`build/` 保存构建副本、开发密钥、镜像和日志。
+查启动代码时，先看 `platform/boot/` 下的各阶段固件，再到 [U-Boot 板级目录](u-boot-2025.10/board/emulation/qemu-riscv/) 看 S1 命令如何接入。Linux 配置和两段 init 在 `platform/linux/`。制盘与签名工具在 `platform/images/` 和 `platform/security/`。按一次任务找文件，先查 `userspace/`，再查 `linux-6.18/drivers/gpu/tgpu/`，最后到 `qemu-10.2.50/hw/gpgpu/` 看设备执行。`build/` 保存构建副本、开发密钥、镜像和日志。
 
 终端运行 `make where` 可以查看下方索引。加上 `TOPIC=S2`、`TOPIC=缺页` 或 `TOPIC=tgpu_submit` 可以按阶段、现象或函数名查找位置。`make help` 列出常用目标。
 
@@ -161,7 +162,8 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | 启动 | QEMU virt 设备树、PCIe 拓扑、NVMe 与 OTP | [virt.sh](platform/qemu/virt.sh) · [virt.c](qemu-10.2.50/hw/riscv/virt.c) |
 | 启动 | BROM 复位入口、信任根、GBI 验签 | [_start](platform/boot/bootrom/start.S) · [authenticate](platform/boot/bootrom/auth.c) |
 | 启动 | SE 内存检查与 PM 多核放行 | [se_main](platform/boot/early/se.c) · [pm_main](platform/boot/early/pm.c) |
-| 启动 | SPL 验证 OpenSBI、U-Boot 和控制树 | [firmware.its](platform/boot/spl/firmware.its) |
+| 启动 | U-Boot 默认配置、板级选项、S1 编译入口 | [qemu-riscv64_spl_defconfig](u-boot-2025.10/configs/qemu-riscv64_spl_defconfig) · [Kconfig](u-boot-2025.10/board/emulation/qemu-riscv/Kconfig) · [Makefile](u-boot-2025.10/board/emulation/qemu-riscv/Makefile) |
+| 启动 | SPL 验证 OpenSBI、U-Boot 和控制树 | [spl_load_simple_fit](u-boot-2025.10/common/spl/spl_fit.c) · [firmware.its](platform/boot/spl/firmware.its) |
 | 启动 | S1 选择 A/B、写 misc、验证 S2、串口恢复 | [do_tgpu_boot](platform/boot/s1/tgpu_boot.c) · [tgpu_select](platform/boot/include/slot.h) |
 | 启动 | S2 请求 AVB 校验、拼装内核与 bootconfig | [s2_main](platform/boot/s2/loader.c) · [loader.h](platform/boot/include/loader.h) · [s2.its](platform/boot/s2/s2.its) |
 | 镜像 | NOR 签名、GPT 分区、AVB 和 super | [tgpu-sign.py](platform/security/tgpu-sign.py) · [image.py](platform/images/image.py) |

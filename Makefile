@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
-# Keep the Linux and QEMU trees clean. Run one top-level goal at a time.
+# Keep the Linux, QEMU and U-Boot trees clean. Run one top-level goal at a time.
 .NOTPARALLEL:
 .PHONY: all sources qemu kernel firmware uboot busybox userspace image run test qtest security trace bench
 all sources qemu kernel firmware uboot busybox userspace image run test qtest security trace bench:

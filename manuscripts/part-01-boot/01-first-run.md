@@ -11,7 +11,7 @@
 - **客体**　运行 RV64 Linux、驱动和测试程序。GPU 收到计算命令后，向量加走 RV32 指令解释器。
 - **关键点**　这三处用到的代码不同。改了 RV32 汇编，要更新固件包。改了 QEMU 解释器，要重新编译宿主机上的 QEMU。
 
-在 Ubuntu 宿主机的仓库根目录执行以下命令。首次构建会下载 U-Boot 2025.10、BusyBox 1.37.0 和 AOSP avbtool，构建脚本先核对 SHA-256。Linux 6.18 和 QEMU 10.2.50 的源码已经在仓库里。
+在 Ubuntu 宿主机的仓库根目录执行以下命令。仓库根目录下的 `u-boot-2025.10/`、`linux-6.18/` 和 `qemu-10.2.50/` 分别存放启动程序、内核和模拟器源码。首次构建还会下载 BusyBox 1.37.0 和 AOSP avbtool，使用前校验 SHA-256。
 
 ```bash
 sudo apt install build-essential gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu \
@@ -131,13 +131,15 @@ i = 31    A = 31    B = 69    C = 100
 | --- | --- |
 | Linux / KMD / 内核配置 | `make kernel image` |
 | QEMU 或设备树布局 | `make qemu image` |
-| U-Boot 配置、S1 或 platform/boot/include/ | `make uboot image` |
+| `u-boot-2025.10/`、S1 或 `platform/boot/include/` | `make uboot image` |
 | 用户库、示例、RV32 汇编、BootROM、SE、PM、S2、init | `make image` |
 | 设备与内核共用 ABI | `make qemu kernel image` |
 
+单独运行 `make uboot` 可以检查启动程序能否编译。默认输出目录是 `build/linux-stack/uboot/`，其中有 `spl/u-boot-spl.bin`、`u-boot.bin` 和 `tools/mkimage`。改源码时请编辑仓库根目录下的文件。旧版构建留下的 `build/linux-stack/u-boot-2025.10/` 已不参与编译。
+
 下面是目标和构建函数的对应关系。需要定位函数时可以执行 `make where TOPIC=build_kernel`。
 
-[`tgpu-linux.sh`](../../scripts/tgpu-linux.sh) · 第 256–271 行
+[`tgpu-linux.sh`](../../scripts/tgpu-linux.sh) · 第 251–266 行
 
 ```bash
 case ${1:-all} in

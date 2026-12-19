@@ -55,9 +55,15 @@ int pm_main(volatile unsigned *ready, unsigned release)
 
 ### 1.3 PBL、OpenSBI、U-Boot
 
-这里由 U-Boot SPL 承担 PBL 的加载职责。各 hart 跳到 `0x80000000`，SPL 从 `0x86000000` 的控制树取出公钥，检查 [固件 FIT](../../platform/boot/spl/firmware.its) 的配置签名和载荷。OpenSBI 在 M 模式提供运行时服务，再把执行权交给 S 模式的 U-Boot。
+这里由 U-Boot SPL 承担 PBL 的加载职责。读取 FIT 的入口是 [spl_load_simple_fit](../../u-boot-2025.10/common/spl/spl_fit.c)。各 hart 跳到 `0x80000000`，SPL 从 `0x86000000` 的控制树取出公钥，检查 [固件 FIT](../../platform/boot/spl/firmware.its) 的配置签名和载荷。OpenSBI 在 M 模式提供运行时服务，再把执行权交给 S 模式的 U-Boot。
 
 原板文档里的 TF-A、TEE、UEFI 分工可对照 [TF-A 的启动说明](https://trustedfirmware-a.readthedocs.io/en/latest/design/trusted-board-boot.html)。当前 RV64 板没有虚拟出独立安全核、物理 DDR 训练、Arm TEE 或原厂 UEFI。SE 与 AP 的日志都输出到 QEMU 的 `-serial stdio`，按前缀区分。
+
+### 1.4 U-Boot 怎样进入 S1
+
+`make uboot` 先加载 [qemu-riscv64_spl_defconfig](../../u-boot-2025.10/configs/qemu-riscv64_spl_defconfig)。[构建脚本](../../scripts/tgpu-linux.sh) 再启用 `CONFIG_CMD_TGPU_BOOT`，将默认启动命令设为 `tgpu_boot`。[板级 Makefile](../../u-boot-2025.10/board/emulation/qemu-riscv/Makefile) 只把这个命令编进 U-Boot 主程序。SPL 负责加载固件，不参与 NVMe 选槽。
+
+板级目录里的 `tgpu_boot.c` 链接到 [S1 源文件](../../platform/boot/s1/tgpu_boot.c)，修改选槽逻辑只需要改这一份。要查命令实现，在仓库根目录执行 `make where TOPIC=do_tgpu_boot`。
 
 ## 2. 系统加载器
 

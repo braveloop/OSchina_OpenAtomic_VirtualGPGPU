@@ -15,7 +15,7 @@ esac || { echo "OUT is busy: $out" >&2; exit 1; }
 qemu="$root/qemu-10.2.50"
 linux="$root/linux-6.18"
 kernel="$out/kernel"
-uboot="$out/u-boot-2025.10"
+uboot="$root/u-boot-2025.10"
 busy="$out/busybox-1.37.0"
 config="$linux/scripts/config"
 
@@ -46,7 +46,6 @@ fetch_avb() {
 
 sources() {
     fetch_avb
-    fetch https://codeload.github.com/u-boot/u-boot/tar.gz/refs/tags/v2025.10 u-boot-2025.10.tar.gz 5414ee86562abc5ed524c6dc5e092511ad281441020a88e7027de6e83fd16116
     fetch https://busybox.net/downloads/busybox-1.37.0.tar.bz2 busybox-1.37.0.tar.bz2 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4
 }
 
@@ -131,11 +130,6 @@ build_kernel() (
 build_uboot() (
     source platform/env.sh
     local dest="$out/uboot"
-    local board="$uboot/board/emulation/qemu-riscv"
-    install -m644 platform/boot/s1/tgpu_boot.c platform/boot/include/{slot.h,loader.h} "$board/"
-    if ! grep -q 'tgpu_boot.o' "$board/Makefile"; then
-        printf '\nifndef CONFIG_SPL_BUILD\nobj-y += tgpu_boot.o\nendif\n' >> "$board/Makefile"
-    fi
     make -C "$uboot" O="$dest" qemu-riscv64_spl_defconfig
     "$config" --file "$dest/.config" -d TOOLS_MKEFICAPSULE -d TOOLS_MKFWUMDATA \
         -d UNIT_TEST -e FIT_SIGNATURE -e RSA -e SPL_FIT_SIGNATURE -e SPL_RSA \
@@ -143,8 +137,9 @@ build_uboot() (
         -e USE_BOOTCOMMAND --set-val SYS_MALLOC_LEN 0x8000000 -e ANDROID_BOOT_IMAGE -e LIBAVB -e CMD_BOOTI -e SUPPORT_RAW_INITRD -e CMD_NVME -e NVME_PCI -e PCI -d PCI_PNP -d PCI_INIT_R \
         -e PCI_REGION_MULTI_ENTRY -e SYS_PCI_64BIT -e PCIE_ECAM_GENERIC -d USE_PREBOOT -d AUTOBOOT_KEYED \
         --set-val SPL_OPENSBI_SCRATCH_OPTIONS 0x0 --set-val BOOTDELAY -2 \
-        --set-str BOOTCOMMAND 'tgpu_boot'
+        -e CMD_TGPU_BOOT --set-str BOOTCOMMAND 'tgpu_boot'
     make -C "$uboot" O="$dest" olddefconfig
+    grep -qx 'CONFIG_CMD_TGPU_BOOT=y' "$dest/.config"
     make -C "$uboot" O="$dest" -j"$jobs" spl/u-boot-spl.bin u-boot.bin tools
     grep -qx 'CONFIG_SPL_FIT_SIGNATURE=y' "$dest/.config"
     grep -qx 'CONFIG_FIT_SIGNATURE=y' "$dest/.config"

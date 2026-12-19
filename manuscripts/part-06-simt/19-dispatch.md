@@ -10,7 +10,7 @@
 - **作用**　21 个程序各自编译和链接，`objcopy` 取出代码段。每份代码必须非空、长度按 4 字节对齐，并且不超过 64 KiB。
 - **打包方法**　每个程序补齐到 64 KiB，顺次拼成 `rv32.bin`，最后给整包签名。
 
-[`tgpu-linux.sh`](../../scripts/tgpu-linux.sh) · 第 102–119 行
+[`tgpu-linux.sh`](../../scripts/tgpu-linux.sh) · 第 101–118 行
 
 ```bash
 local names=(argmax broadcast_add divergence embedding_lookup fmadd gemm
