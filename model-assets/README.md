@@ -4,7 +4,7 @@
 
 ## 1. 准备模型
 
-在仓库根目录执行 `python3 scripts/model/prepare-qwen-assets.py --check`。如果出现 `QWEN_ASSETS_PASS`，可以直接运行 `make bench`。文件缺失时按[第 26 章](../manuscripts/part-08-inference/26-weights.md)从本地快照转换或下载固定版本。
+在仓库根目录执行 `python3 scripts/model/prepare-qwen-assets.py --check`。如果出现 `QWEN_ASSETS_PASS`，可以直接运行 `make bench`。文件缺失时按[第 15 章](../manuscripts/15-inference.md)从本地快照转换或下载固定版本。
 
 ## 2. 每份文件由谁使用
 
@@ -15,4 +15,4 @@
 
 ## 3. 校验失败时
 
-先查完整权重，再查出错卡的分片起点和长度，最后核对 QEMU 启动时给该卡指定的文件。分片顺序及复现命令见[第 29 章](../manuscripts/part-08-inference/29-sharding.md)。使用与分发条件见[模型许可](LICENSE.Qwen2-0.5B-Instruct)。
+先查完整权重，再查出错卡的分片起点和长度，最后核对 QEMU 启动时给该卡指定的文件。分片顺序及复现命令见[第 15 章](../manuscripts/15-inference.md)。使用与分发条件见[模型许可](LICENSE.Qwen2-0.5B-Instruct)。

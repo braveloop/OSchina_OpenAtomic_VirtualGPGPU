@@ -1,18 +1,18 @@
 # OSCHINA OpenAtomic VirtualGPGPU 开源项目学习文档
 
-[![Project docs: 30 chapters](https://img.shields.io/badge/Project%20docs-30%20chapters-2ea44f)](manuscripts/start.md) [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE) [![Star on Gitee](https://img.shields.io/badge/Star-Gitee?logo=gitee&style=social)](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU)
+[![Project docs: 15 chapters](https://img.shields.io/badge/Project%20docs-15%20chapters-2ea44f)](manuscripts/start.md) [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE) [![Star on Gitee](https://img.shields.io/badge/Star-Gitee?logo=gitee&style=social)](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU)
 
-**简体中文** · [从这里开始](#从这里开始) · [30 章教程](manuscripts/start.md) · [本地阅读](#本地阅读) · [内容目录](#内容目录) · [系统架构与驱动栈](#系统架构与驱动栈) · [配套计算与实验](#配套计算与实验) · [本地构建](#本地构建) · [仓库结构](#仓库结构)
+**简体中文** · [从这里开始](#从这里开始) · [15 章教程](manuscripts/start.md) · [本地阅读](#本地阅读) · [内容目录](#内容目录) · [系统架构与驱动栈](#系统架构与驱动栈) · [配套计算与实验](#配套计算与实验) · [本地构建](#本地构建) · [仓库结构](#仓库结构)
 
 这个工程从 2026 QEMU Camp GPGPU 实验发展而来。在一台 x86-64 Linux 主机上运行 QEMU 10.2.50，模拟一块 RISC-V 开发板、一块 NVMe 盘和六张 PCIe GPGPU。客体使用 Linux 6.18，每张卡有 4 GiB 显存。没有物理独立显卡也可以运行。
 
-第一次看代码建议跟着两件事走。先跟着[从复位到 Linux 串口](manuscripts/part-01-boot/03-boot.md)看固件选槽、加载镜像和两阶段 init，直到六张卡就绪、系统写回启动成功。再跟着一笔向量加，看应用给出的地址怎样变成设备命令，最后一个线程又怎样把 31 和 63 相加得到 94。
+第一次看代码建议跟着两件事走。先跟着[启动链与固件交接](manuscripts/01-boot.md)看固件选槽、加载镜像和两阶段 init，直到六张卡就绪、系统写回启动成功。再跟着一笔向量加，看应用给出的地址怎样变成设备命令，最后一个线程又怎样把 31 和 63 相加得到 94。
 
 ## 从这里开始
 
 ### 1. 在宿主机编译和启动
 
-按[第 01 章](manuscripts/part-01-boot/01-first-run.md)安装依赖，在仓库根目录执行下列命令。仓库包含 [U-Boot 2025.10](u-boot-2025.10/)、[Linux 6.18](linux-6.18/) 和 [QEMU 10.2.50](qemu-10.2.50/) 的源码。首次构建还会下载并校验 BusyBox 和 avbtool。
+按[首页的构建步骤](manuscripts/start.md)安装依赖，在仓库根目录执行下列命令。仓库包含 [U-Boot 2025.10](u-boot-2025.10/)、[Linux 6.18](linux-6.18/) 和 [QEMU 10.2.50](qemu-10.2.50/) 的源码。首次构建还会下载并校验 BusyBox 和 avbtool。
 
 ```bash
 JOBS=8 make all
@@ -47,29 +47,31 @@ accel5 dma RV32 vec_add: 32/32 lanes, C[0]=6 C[31]=99
 
 ## 内容目录
 
-教程共八个单元。每个主题链接到本单元第一章。
-
-<table align="center">
-  <thead><tr><th align="center">单元</th><th align="center">主题</th><th>核心问题</th></tr></thead>
-  <tbody>
-    <tr><td align="center">01</td><td><a href="manuscripts/part-01-boot/01-first-run.md">RISC-V 启动与 NVMe</a></td><td>上电后谁先执行？U-Boot 怎样从 PCIe 上的 NVMe 找到 Linux？</td></tr>
-    <tr><td align="center">02</td><td><a href="manuscripts/part-02-security/04-trust.md">安全启动与 A/B 回退</a></td><td>从 OTP 到 GPU 固件，每一级验证什么？系统启动失败时怎样换槽？</td></tr>
-    <tr><td align="center">03</td><td><a href="manuscripts/part-03-pcie/07-enumeration.md">PCIe、BAR、MSI-X 与 IOMMU</a></td><td>Linux 怎样发现六张卡，并为每张卡建立 DMA 映射和中断？</td></tr>
-    <tr><td align="center">04</td><td><a href="manuscripts/part-04-gpuvm/12-context.md">GPUVM 与 Managed 内存</a></td><td>两个 Context 为什么能用相同的 GPU 虚拟地址访问不同数据？</td></tr>
-    <tr><td align="center">05</td><td><a href="manuscripts/part-05-runtime/16-ioctl.md">Runtime、Stream 与 Event</a></td><td>计算流怎样只等它需要的三次上传？</td></tr>
-    <tr><td align="center">06</td><td><a href="manuscripts/part-06-simt/19-dispatch.md">RV32 SIMT、Warp 与调度</a></td><td>遇到分支或访存等待时，哪些线程可以继续执行？</td></tr>
-    <tr><td align="center">07</td><td><a href="manuscripts/part-07-trace/23-timeline.md">Timeline Trace 与 Cycle Trace</a></td><td>一次计算慢在提交、设备执行，还是 Warp 等待？</td></tr>
-    <tr><td align="center">08</td><td><a href="manuscripts/part-08-inference/26-weights.md">Qwen2 推理与六卡实验</a></td><td>怎样核对生成结果？单卡和六卡分层的解码速度为什么不同？</td></tr>
-  </tbody>
-</table>
+| 章节 | 设计问题 |
+| --- | --- |
+| [第01章　启动链与固件交接](manuscripts/01-boot.md) | 从复位向量到六卡就绪，哪个阶段在运行？下一阶段依赖什么？ |
+| [第02章　Security · 安全启动、版本约束与故障验证](manuscripts/02-security.md) | 谁授权了下一阶段的公钥？如何从拒绝记录区分镜像损坏、版本不符和运行时校验失败？ |
+| [第03章　U-Boot、A/B 选槽与系统装载](manuscripts/03-u-boot.md) | 启动盘还没有驱动时谁来读盘？一次失败怎样改变下次选择？ |
+| [第04章　Linux 内核启动与两阶段 init](manuscripts/04-linux.md) | 内核怎样接管四个 hart、发现启动盘，并让 PID 1 切到可信根目录？ |
+| [第05章　NVMe 控制器与虚拟盘模拟](manuscripts/05-nvme.md) | 从读取 misc 的 1 KiB 请求看队列、DMA、后端文件和完成通知。 |
+| [第06章　PCIe 拓扑、枚举与 BAR](manuscripts/06-pcie.md) | 主桥和端点如何分别匹配？CPU 写下一个地址，哪张卡会响应？ |
+| [第07章　IOMMU、设备身份与地址隔离](manuscripts/07-iommu.md) | 从固件临时映射到 Linux 翻译域，对照 Arm SMMU 理解设备访存。 |
+| [第08章　PCIe DMA 与主存生命周期](manuscripts/08-dma.md) | 从一次跨页拷贝看固定页、分段、可见性和出错后的资源释放。 |
+| [第09章　GPU 命令环、Fence 与故障恢复](manuscripts/09-ring.md) | 一笔命令什么时候能执行、何时算成功、复位后谁来收尾？ |
+| [第10章　GPUVM 与 Managed 内存](manuscripts/10-gpuvm.md) | 从两个相同的 GPUVA 到一次可恢复缺页，追踪数据在哪一侧有效。 |
+| [第11章　Runtime、Stream 与 Event](manuscripts/11-runtime.md) | 用两条流完成一次向量加，区分入队、依赖满足和硬件完成。 |
+| [第12章　SIMT 执行与 Warp 调度](manuscripts/12-simt.md) | 从一条 RV32 指令看线程分歧、跨线程通信和访存等待。 |
+| [第13章　SIMD、AVX2 与 Host Fast](manuscripts/13-simd.md) | 宿主 CPU 如何一次累加 64 列？批量提交又节省了哪部分时间？ |
+| [第14章　Trace 与性能定位](manuscripts/14-trace.md) | 把一次缺页的客体时间、宿主时间和模型周期对应到同一条命令。 |
+| [第15章　Qwen2 推理与六卡实验](manuscripts/15-inference.md) | 追踪一个 token 在 24 层间的数据流，复算输出、提交次数和吞吐。 |
 
 ## 系统架构与驱动栈
 
 ### 1. 上电后谁先运行
 
-1. **创建机器**　[virt.sh](platform/qemu/virt.sh) 在 PCIe 根总线上接入 IOMMU、NVMe 和六个根端口。每个端口接一张卡。构建设备树时使用相同的拓扑。
+1. **创建机器**　[virt.sh](platform/qemu/virt.sh) 在 PCIe 根总线上接入 IOMMU 和七个根端口。前六个端口各接一张 GPU，`00:09.0` 单独连接 NVMe 启动盘。构建设备树时使用相同的拓扑。
 2. **准备固件**　[BootROM](platform/boot/bootrom/auth.c) 检查 OTP 和 NOR 中的启动包，验证 SE。SE 准备 PM、SPL 和固件 FIT。SPL 验证后，经 OpenSBI 进入 U-Boot。
-3. **选择系统**　[S1](platform/boot/s1/tgpu_boot.c) 从 NVMe 的 `misc` 选择启动槽，记录本次尝试，验证并启动 [S2](platform/boot/s2/loader.c)。后者校验操作系统镜像，准备内核、ramdisk 和设备树。
+3. **选择系统**　[S1](platform/boot/s1/tgpu_boot.c) 先[初始化存储端口](platform/boot/s1/storage.c)，给 `07:00.0` 配置临时 DMA 映射，再从 NVMe 的 `misc` 选择启动槽，验证并启动 [S2](platform/boot/s2/loader.c)。后者校验操作系统镜像，准备内核、ramdisk 和设备树。S1 等 NVMe 停机，撤销总线主控权限和临时映射后才进入 Linux。
 4. **挂载根目录**　[首阶段 init](platform/linux/initramfs/init) 对照启动时传入的摘要，在 `super` 中找到 system、vendor、product，建立带 dm-verity 校验的映射并切换根目录。
 
 ### 2. Linux 怎么找到六张卡
@@ -103,7 +105,7 @@ TRY(tgpuMemcpyAsync(c, buffers[2], 0, sum, sizeof(sum), TGPU_MEMCPY_DEVICE_TO_HO
 
 ## 接口范围
 
-应用包含 [tgpu.h](userspace/include/tgpu.h)。查 ioctl 数据结构看 [tgpu_uapi.h](userspace/include/abi/tgpu_uapi.h)，查设备寄存器和命令看 [gpgpu_abi.h](userspace/include/abi/gpgpu_abi.h)。接口调用顺序和出错处理从[第 16 章](manuscripts/part-05-runtime/16-ioctl.md)开始。
+应用包含 [tgpu.h](userspace/include/tgpu.h)。查 ioctl 数据结构看 [tgpu_uapi.h](userspace/include/abi/tgpu_uapi.h)，查设备寄存器和命令看 [gpgpu_abi.h](userspace/include/abi/gpgpu_abi.h)。接口调用顺序和出错处理从[第 11 章](manuscripts/11-runtime.md)开始。
 
 | 功能 | 常用接口 |
 | --- | --- |
@@ -122,27 +124,27 @@ TRY(tgpuMemcpyAsync(c, buffers[2], 0, sum, sizeof(sum), TGPU_MEMCPY_DEVICE_TO_HO
 | --- | --- | --- |
 | `make qtest` | 单独测试 QEMU 设备、IOMMU、SIMT 与 Trace 异常处理 | [设备用例](qemu-10.2.50/tests/qtest/gpgpu-test.c) |
 | `make test` | 启动 Linux，检查六卡计算、VM_BIND、Managed 缺页与空闲单卡 FLR 后复用 | [集成测试](tests/linux/check.py) |
-| `make security` | 在临时镜像中修改签名、版本和根文件系统等，检查拒绝与回退行为 | [S1–S10 测试矩阵](manuscripts/part-02-security/06-security-tests.md) |
-| `make trace` | 采集六次普通向量加和一次 Managed 向量加 | [采集与导出](manuscripts/part-07-trace/25-perfetto.md) |
-| `make bench` | 用相同输入运行 Qwen2 单卡和六卡分层推理，逐项核对输出 token | [模型资产](manuscripts/part-08-inference/26-weights.md) |
+| `make security` | 在临时镜像中修改签名、版本和根文件系统等，检查拒绝与回退行为 | [S1–S10 测试矩阵](manuscripts/02-security.md) |
+| `make trace` | 采集六次普通向量加和一次 Managed 向量加 | [采集与导出](manuscripts/14-trace.md) |
+| `make bench` | 用相同输入运行 Qwen2 单卡和六卡分层推理，逐项核对输出 token | [模型资产](manuscripts/15-inference.md) |
 
 ### 1. 用 Trace 找一笔慢任务
 
-从 `build/linux-stack/trace/capture-*/` 中取同一轮的 `guest.ftrace` 和 `perfetto.json`。先在 Timeline 上找到入队、门铃、执行和完成。若时间消耗在 RV32 计算中，再用 Cycle Trace 查看哪条指令在等寄存器。模型周期如何换算，以及怎样避免把两条环的序号混在一起，见[第 23～25 章](manuscripts/part-07-trace/23-timeline.md)。
+从 `build/linux-stack/trace/capture-*/` 中取同一轮的 `guest.ftrace` 和 `perfetto.json`。先在 Timeline 上找到入队、门铃、执行和完成。若时间消耗在 RV32 计算中，再用 Cycle Trace 查看哪条指令在等寄存器。模型周期如何换算，以及怎样避免把两条环的序号混在一起，见[第 14 章](manuscripts/14-trace.md)。
 
 ### 2. 比较单卡和六卡推理
 
 按[模型准备说明](model-assets/README.md)完成文件校验，再运行 `make bench`。Qwen2-0.5B-Instruct FP32 使用 [Host Fast](qemu-10.2.50/hw/gpgpu/gpgpu_fast.c) 的宿主 C 算子。支持 AVX2 时，矩阵向量乘法可走向量化路径。单卡把 219 个算子分成四组。六卡各存连续四层，同一个输入逐卡传递隐藏向量。
 
-在 i9-14900KF 上，标准测例两次默认分块的单卡解码记录为 15.47 和 14.07 token/s，六卡为 14.29 token/s。该数值只统计首个输出之后的 31 步。比较性能时先核对输入、生成长度、提交方式及宿主机。详见[计时与历史记录](manuscripts/part-08-inference/30-results.md)。
+在 i9-14900KF 上，标准测例两次默认分块的单卡解码记录为 15.47 和 14.07 token/s，六卡为 14.29 token/s。该数值只统计首个输出之后的 31 步。比较性能时先核对输入、生成长度、提交方式及宿主机。详见[计时与历史记录](manuscripts/15-inference.md)。
 
 ## 本地构建
 
-首次使用 `make all`。增量开发时按改动范围选择下面一条命令。**重建镜像会重建 NVMe 盘和 A/B 记录**。要保留当前环境，可用 `OUT` 指定独立构建目录，见[构建说明](manuscripts/part-01-boot/01-first-run.md)。
+首次使用 `make all`。增量开发时按改动范围选择下面一条命令。**重建镜像会重建 NVMe 盘和 A/B 记录**。要保留当前环境，可用 `OUT` 指定独立构建目录，见[构建说明](manuscripts/start.md)。
 
 ```bash
 make kernel uboot image # 从旧版系统 FIT 迁移到分阶段启动，先备份开发盘
-make uboot image        # U-Boot、SPL 或 S1 启动命令
+make uboot image        # U-Boot、SPL、S1，或将旧的直连 NVMe 镜像迁移至独立端口（先备份开发盘）
 make kernel image       # Linux 内核、TGPU 驱动或内核配置
 make qemu image         # QEMU 设备模型或 PCIe 拓扑
 make image              # 用户库、测试程序或 RV32 汇编
@@ -164,6 +166,7 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | 启动 | SE 内存检查与 PM 多核放行 | [se_main](platform/boot/early/se.c) · [pm_main](platform/boot/early/pm.c) |
 | 启动 | U-Boot 默认配置、板级选项、S1 编译入口 | [qemu-riscv64_spl_defconfig](u-boot-2025.10/configs/qemu-riscv64_spl_defconfig) · [Kconfig](u-boot-2025.10/board/emulation/qemu-riscv/Kconfig) · [Makefile](u-boot-2025.10/board/emulation/qemu-riscv/Makefile) |
 | 启动 | SPL 验证 OpenSBI、U-Boot 和控制树 | [spl_load_simple_fit](u-boot-2025.10/common/spl/spl_fit.c) · [firmware.its](platform/boot/spl/firmware.its) |
+| 启动 | 启动盘 PCIe 复位、BAR、IOMMU、NVMe 交接 | [tgpu_storage_start](platform/boot/s1/storage.c) · [tgpu_storage_stop](platform/boot/s1/storage.c) |
 | 启动 | S1 选择 A/B、写 misc、验证 S2、串口恢复 | [do_tgpu_boot](platform/boot/s1/tgpu_boot.c) · [tgpu_select](platform/boot/include/slot.h) |
 | 启动 | S2 请求 AVB 校验、拼装内核与 bootconfig | [s2_main](platform/boot/s2/loader.c) · [loader.h](platform/boot/include/loader.h) · [s2.its](platform/boot/s2/s2.its) |
 | 镜像 | NOR 签名、GPT 分区、AVB 和 super | [tgpu-sign.py](platform/security/tgpu-sign.py) · [image.py](platform/images/image.py) |
@@ -182,14 +185,14 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | Trace | 设备记录、Linux 事件与 Perfetto 导出 | [gpgpu_trace.c](qemu-10.2.50/hw/gpgpu/gpgpu_trace.c) · [tgpu_trace.h](linux-6.18/drivers/gpu/tgpu/tgpu_trace.h) · [merge-linux-trace.py](scripts/trace/merge-linux-trace.py) |
 | 测试 | 启动安全、六卡向量加与内存测试 | [check.py](tests/linux/check.py) · [vec_add.c](tests/linux/vec_add.c) · [memory.c](tests/linux/memory.c) |
 | Qwen | 权重准备、分片和端到端推理 | [prepare-qwen-assets.py](scripts/model/prepare-qwen-assets.py) · [prepare-qwen-shards.sh](scripts/model/prepare-qwen-shards.sh) · [qwen.c](tests/linux/qwen.c) |
-| 教程 | 30 章正文、网站构建与源码核对 | [start.md](manuscripts/start.md) · [build_site.py](website/build_site.py) · [check_sources.py](website/check_sources.py) |
+| 教程 | 15 章正文、网站构建与源码核对 | [start.md](manuscripts/start.md) · [build_site.py](website/build_site.py) · [check_sources.py](website/check_sources.py) |
 <!-- /source-index -->
 
 ## 参与贡献
 
-教程正文只在 `manuscripts/` 维护。改动代码后同步相应摘录，运行 `python3 website/check_sources.py` 核对行号和链接。章节顺序由 [start.md](manuscripts/start.md) 统一管理。
+教程正文只在 `manuscripts/` 维护。修改实现时同步检查设计说明和实验数据，运行 `python3 website/check_sources.py` 核对章节和链接。章节顺序由 [start.md](manuscripts/start.md) 统一管理。
 
-反馈问题请在 [Gitee](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/issues) 附上版本、复现命令、预期结果和第一处异常日志。希望补充测试时，可以从[尚未覆盖的场景](manuscripts/part-08-inference/30-results.md)选一项。
+反馈问题请在 [Gitee](https://gitee.com/bravexyz/OSchina_OpenAtomic_VirtualGPGPU/issues) 附上版本、复现命令、预期结果和第一处异常日志。希望补充测试时，可以从[尚未覆盖的场景](manuscripts/15-inference.md)选一项。
 
 ## 许可
 
