@@ -8,115 +8,16 @@
 - **启动准备**　复位向量 → BROM → SE FW → PM → U-Boot SPL → OpenSBI → U-Boot 主程序。
 - **系统加载**　ABSelect（S1）→ 槽内加载器（S2）→ 返回 S1 → 关闭启动盘 → `booti` → Linux。
 - **Init**　首阶段挂载 → 板型与文件检查 → 切换根目录 → 第二阶段加载驱动 → 确认系统槽。
+- **常见问题与实战排查**　对齐 SE 和 AP 日志 → 找到最后一次交接 → 核对盘上记录 → 区分固件换包和系统换槽。
 
-**启动时先看哪路串口？**
-
-执行 `make run` 即可在同一终端看到两路输出。先看 SE 的 `GBI A verified` 或 `GBI B verified`，再看 AP 的 `U-Boot SPL`。第一行表明固件包通过验证，第二行表明 SPL 已开始执行。只有第一行时，还不能断定交接完成。
-
-| 串口 | 谁在输出 | 去哪里看 | 能否输入 |
-| --- | --- | --- | --- |
-| SE · UART1 | BROM → SE FW → PM 检查 → BROM 报告整包结果 | `se.log` 和启动终端 | 只输出，不接收键盘输入 |
-| AP · UART0 | PBL（U-Boot SPL）→ OpenSBI → U-Boot → S1/S2 → Linux → 两阶段 init | `ap.log` 和启动终端 | 开发态恢复协议或 Linux shell 接收输入 |
-
-[虚拟板](../qemu-10.2.50/hw/riscv/virt.c)为这两路各建一个 16550 串口。
-固件写不同的 MMIO 地址，宿主分别记到两个文件。即使两边打印完全相同的文字，来源也由端口决定。
-
-- **SE 口**　`tgpu-se-uart=on` 在八个 virtio-mmio 窗口之后启用 `0x10009000`，接中断源 12。
-  [BROM](../platform/boot/bootrom/auth.c) 轮询发送保持寄存器空闲位，向偏移 0 逐字节写入。超过轮询预算就放弃本次打印，验签仍按原来的条件执行。
-  SE 调用 BROM 传入的输出函数。`TGPU PM` 由 SE 根据 PM 的返回值打印，PM 自身只管理放行标志。
-- **AP 口**　`0x10000000` 接中断源 10。SPL 开始使用这一路，设备树的 `/chosen/stdout-path` 与 `serial0` 仍指向它，Linux 使用 `ttyS0`。
-  SE 的 UART 只供早期固件使用，不列入 AP 设备树。两路串口分开了日志，板上没有因此增加安全核或硬件访问隔离。
-- **宿主接线**　[virt.sh](../platform/qemu/virt.sh) 先接 AP 的 `stdio`，再接 SE 的 `null` 后端。顺序决定 `serial_hd(0)` 和 `serial_hd(1)`。
-  两边的 `logfile` 都记录设备发送的字节。串口编号决定硬件接线，屏幕上仍是 SE 先输出。
-
-**怎样从启动日志进入命令行？**
-
-下面是远程服务器用开发镜像启动一次的终端节选。第一行给出计时起点的 UTC 时间，左侧的秒数从 BROM 第一行算起。看到 `[AP] Linux 已就绪` 后，单独按一次 Enter。等 `~ #` 出现，输入 `tgpu-vec-add 0`。
-
-```text
-[控制台] 串口计时起点 2026-12-19 15:20:13.424521 UTC
-[0.000000s] [SE] [DEBUG] [BROM] M-mode verifier entry, reading OTP policy
-[0.000408s] [SE] [INFO] [BROM] TGPU BROM: checking GBI A
-[0.150862s] [SE] [INFO] [SE] TGPU SE: RAM check passed
-[0.151231s] [SE] [INFO] [PM] TGPU PM: hart gate closed
-[0.185289s] [SE] [INFO] [BROM] TGPU BROM: GBI A verified (P-384/SHA-384)
-[0.195458s] [SE → AP] 切换到 AP 串口 UART0
-[0.195519s] [AP] [INFO] [SPL] U-Boot SPL 2025.10 (Dec 19 2026 - 23:12:18 +0800)
-[0.214451s] [AP] [DEBUG] [SPL] loaded opensbi dst=0x80100000 bytes=273048
-[0.245493s] [AP] [INFO] [OpenSBI] OpenSBI v1.7
-[0.300722s] [AP] [INFO] [U-BOOT] U-Boot 2025.10 (Dec 19 2026 - 23:12:18 +0800)
-[0.647860s] [AP] [DEBUG] [NVME] admin SQ/CQ online qid=0 depth=2 cq_phase=1
-[1.199390s] [AP] [DEBUG] [AVB] avb_slot_verify slot=a rc=0 elapsed_ms=472
-[1.391169s] [AP] [INFO] [U-BOOT] Starting kernel ...
-...
-[2.810221s] [AP] [WARN] [LINUX] pci-host-generic 30000000.pci: Memory resource size exceeds max for 32 bits
-[3.068665s] [AP] [INFO] [INIT] Run /init as init process
-[3.594948s] [AP] [DEBUG] [GPU] tgpu 0000:01:00.0: compute ring base=0x0 entries=64 control=0x3
-[4.225243s] [AP] [INFO] [INIT] TGPU: OS slot A confirmed
-[4.257425s] [AP] [INFO] [INIT] Run tgpu-vec-add [card ordinal] to submit a SIMT kernel.
-[AP] Linux 已就绪，启动耗时 4.257 秒。按 Enter 进入命令行。正常关机请执行 poweroff -f
-~ # tgpu-vec-add 0
-accel0 dma RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
-~ # poweroff -f
-<0>reboot: Power down
-```
-
-1. **看 SE 日志。** [控制台程序](../platform/qemu/console.py) 从本轮 `se.log` 读取每行的时间戳和正文。第一条记录的时间为零点。固件启动期间提前按下的键会被丢弃。
-2. **切换到 AP。** 收到 AP 的第一个字节后，控制台先读完 SE 的末尾，再提示 `[SE → AP]`。AP 输出逐行取 `ap.log` 中的时间戳，继续用 SE 的零点。若 BROM 验证两包都失败，AP 没有输出，屏幕也不会出现切换提示。
-3. **确认 Linux 就绪。** [第二阶段 init](../platform/linux/rootfs/init) 加载驱动、检查六个设备节点并确认系统槽，然后列出加速卡。开发镜像在这之后打印 `Run tgpu-vec-add`。本轮系统槽在 4.225 秒确认，开发终端在 4.257 秒收到就绪标记。量产镜像用 `production guest shell disabled` 作为计时终点，并保持命令行关闭。
-4. **激活开发终端。** 按一次回车，宿主显示 BusyBox Shell 实际发来的提示符并转发按键。等回车的时间不计入启动耗时，后续命令和输出也不加时间前缀。回车只激活键盘，不参与权限校验。通过管道输入的命令无需额外回车。自动测试用 `virt.sh batch` 直接操作 AP。
-5. **退出。** 正常执行 `poweroff -f`。在 Shell 中按 Ctrl+C 可以中断前台程序。客体无法接受命令时，Ctrl+] 可以强制结束这次虚拟机，未写回的客体数据可能丢失。
-
-**这次启动到底打印了多少行？**
-
-执行 `make boot-status`。上面这轮从 BROM 首条记录到开发终端就绪，SE 有 31 行，AP 有 1,479 行，共 1,510 条非空记录。控制台的切换提示、等待回车的时间和后续 Shell 输入都不计入。下表用同一份记录回放，行数会随镜像、探测结果和回退次数变化。
-
-| 想看什么 | 如何查看 | 本轮行数 |
-| --- | --- | ---: |
-| 常规启动、警告和错误 | `make boot-log LOG_LEVEL=INFO`，也可写 `RELEASE` | 502 |
-| 每个初始化函数的返回值与耗时，省略调用入口 | `make boot-log LOG_LEVEL=NORMAL` | 1,166 |
-| 同时看入口和返回，追最后一个没有返回的函数 | `make boot-log`，默认 `DEBUG` | 1,498 |
-| 再展开 SE 回读、IOMMU 表切换和验签细节 | `make boot-log LOG_LEVEL=TRACE` | 1,510 |
-
-表中只统计就绪标记之前及标记本身。`make boot-log` 还会回放关机等后续串口记录。只查警告和错误可以执行 `make boot-log LOG_LEVEL=WARN`，只查错误用 `ERROR`。`make run`、`make boot-live` 和 `make boot-status` 接受相同的 `LOG_LEVEL`。`make boot-status` 的阶段判断始终读取原始记录。
-
-**怎么用这些日志判断卡在哪一步？**
-
-1. **SE 已校验，AP 没有输出。** 对照 `hart gate closed`、各段镜像的目的地址和校验结果、`hart release accepted`，最后再看 SPL 横幅。这里记录的是虚拟板上对 RAM 的读写检查和 hart 放行，无法据此判断实体板的 DDR 训练或电源时序。
-2. **SPL 能运行，找不到启动盘。** 先核对 PCIe 根端口的总线号、桥窗口和 NVMe 的 BAR，再看 IOMMU 的 RID 和 DDTP 读回值。`admin SQ/CQ online` 说明管理队列已初始化，还要看到控制器就绪、IO 队列和 `Identify namespace`。若后面已出现 `avb_slot_verify`，说明 S1 已经能读到待校验镜像。
-3. **Linux 启动慢。** 开发模式的 [S2](../platform/boot/s2/loader.c) 加入 `initcall_debug`。本轮有 332 组调用和返回，共 664 条。看 `returned ... after ... usecs` 找耗时较长的初始化函数。只看到入口时先核实串口记录完整，再查该函数在等哪个资源。第二阶段 init 在进入 Shell 前调低控制台输出级别。
-4. **看到 PCI 资源警告。** 本轮出现了 `Memory resource size exceeds max for 32 bits`。继续按 BDF 查每张卡的 BAR2、IOMMU 组、MSI-X 和双环配置。本轮六卡均注册成功，卡 0 的向量加结果正确。`compute ring base=0x0` 是[驱动配置](../linux-6.18/drivers/gpu/tgpu/tgpu_hw.c)的显存起始偏移，拷贝环另从 `0x1000` 开始。
-
-**日志级别从哪里来？** 开发固件显式写入模块和级别。Linux 通过 `console_msg_format=syslog` 保留消息优先级，宿主把它转换为屏幕上的级别。没有标签的旧固件文本由[日志程序](../platform/qemu/bootlog.py)按阶段和关键词归类，排错时还应核对原文。`RELEASE` 只是显示方式。量产镜像在源头关闭新增的开发输出，切到 `TRACE` 也读不到未产生的记录。
-
-**为什么量产设备能看到日志，却不能敲命令？**
-
-能读日志、能向串口写入、系统启动了 Shell，是三个不同条件。
-[TI J784S4 的 QNX 参考配置](https://software-dl.ti.com/jacinto7/esd/processor-sdk-qnx-j784s4/10_01_00_04/exports/docs/build_steps_j784s4.html) 把 SBL 和 BootAPP 的日志放在 MCU UART1，把 U-Boot 和 QNX 放在 Main UART0。
-[ChromeOS 的调试接口说明](https://chromium.googlesource.com/chromiumos/platform/ec/+/cr50_stab/docs/case_closed_debugging_gsc.md) 还区分了串口通路和系统权限。即使调试芯片可读写 AP 串口，量产设备也可以关闭 AP 控制台。
-
-本项目分别处理这几种情况。
-
-- **开发镜像正常启动**　回车激活的交互方式参考 [OpenWrt askfirst](https://github.com/openwrt/procd/blob/master/utils/askfirst.c)。OpenWrt 在系统内等待回车，本项目由宿主控制显示和按键转发。
-- **开发态两槽不可用**　看到 `TGPU: minifastboot` 时，可以输入 `getvar:slot-count` 查看返回的 `OKAY2`。此时 S1 正在处理恢复协议，不能执行 Linux 命令。
-- **模拟生产镜像**　客体 init 打印 `production guest shell disabled` 后进入等待，按回车也没有 Shell。U-Boot 继续使用 `BOOTDELAY=-2`，启动阶段不会被按键打断。
-
-| 设计职责 | 这块开发板的实现 | 怎样确认已经交接 |
-| --- | --- | --- |
-| 固定的第一段验证程序 | 宿主指定 BROM 和只读 OTP | 收到 `SE verified` |
-| 准备运行内存，控制其他核启动 | SE 检查 RAM，PM 控制共享标志 | SPL 开始输出版本 |
-| 早期加载器 PBL | U-Boot SPL 选择已签名 FIT 配置 | OpenSBI 开始报告平台信息 |
-| 保留高特权运行时 | M 模式的 OpenSBI | 下一阶段入口和 S 模式正确 |
-| 提供启动设备与加载服务 | U-Boot 主程序、内建 S1 命令 | 识别启动盘和命名空间 |
-| 加载操作系统 | NVMe A/B 两份 S2，使用 S1 服务 | 内核打印启动 hart 和版本 |
-| 准备用户空间 | Linux 内存盘和磁盘中的两段 init | 串口确认本次系统槽 |
-
-平台没有独立安全核、TEE、UEFI 或 Android 应用框架。
-下文按本板实际执行的固件、加载器和用户进程说明每一步交接。
+执行 `make run` 后先看 SE 串口的 BROM、SE 和 PM 输出，看到 `[SE → AP]` 再从 AP 串口跟踪 SPL 到 Linux。两路日志用的是同一个计时起点，完整记录和进入命令行的步骤见第 4 节。
+本板在 RV64 上分阶段执行这些程序，没有独立安全核、TEE、UEFI 或 Android 应用框架。
 
 ## 1 启动准备
 
-### 1.1 BROM（BootROM）
+先看两个相距很远的地址。复位时 hart 从板级入口取指，日后 Linux 又会在 RAM 中从自己的入口开始执行。中间每次跳转都要回答两件事，下一段程序的字节已经放到哪里，谁有权让它开始取指。把这两条线并在一起，才能看清 SE 日志结束后为什么还有 SPL 和 OpenSBI。
+
+### 1.1 BROM 如何找到第一份固件
 
 - **位置**　[QEMU virt 板级代码](../qemu-10.2.50/hw/riscv/virt.c) 在 `0x1000` 放复位跳板。
   启动脚本用 `-bios brom.elf` 指定本项目的验证程序，[链接脚本](../platform/boot/bootrom/rom.ld) 把入口放在 `0x87000000`。
@@ -127,7 +28,7 @@ accel0 dma RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
   这里信任的是宿主机指定的 BROM 和 OTP，宿主机本身属于信任范围。
   真机的片内 ROM、熔丝和物理防写不在模型内。
 
-#### 1.1.1 上电前的板级布局
+上电以前，QEMU 要先把这两份输入放进虚拟板的物理地址空间。
 
 - **执行环境**　QEMU 创建 4 个 RV64 硬件线程（hart）、2 GiB RAM、两路串口、中断控制器和 PCIe 主桥。
   此时主桥下已经挂了设备，但客体固件还没为启动盘配置队列。
@@ -148,7 +49,7 @@ accel0 dma RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
    本板把它编进 NOR 里的 U-Boot。
 4. 系统镜像则放在 NVMe。更新一套内核和根文件系统时，可以保留另一套系统和独立的早期启动入口。
 
-#### 1.1.2 先区分文件偏移、物理地址和执行地址
+**先区分文件偏移、物理地址和执行地址**
 
 以主包里的 SE 为例。它从 `flash.bin` 的 `0x41000` 开始。
 加上 NOR 的映射基址，CPU 读取源数据的地址是 `0x20041000`。
@@ -156,7 +57,9 @@ accel0 dma RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
 第一个数用于制盘，第二个用于读介质，第三个用于执行。
 排查“镜像存在却跳不到入口”时，要逐项对上。
 
-#### 1.1.3 bootloader1、bootloader2 和 bootloader3
+这三个数在回退时怎样变化？如果主包校验失败，BROM 改读副包，包内 SE 的相对位置仍是 `0x1000`。副包在文件中从 `0x440000` 开始，因此 SE 的文件偏移变成 `0x441000`，读取地址随之变为 `0x20441000`。两份固件使用相同的装载布局，最终仍在 `0x86200000` 执行。只在入口处打断点能确认控制权已经转交，判断选中了哪份固件还得看 BROM 的选择记录。
+
+**bootloader1、bootloader2 和 bootloader3**
 
 - **位置**　签名工具生成 32 MiB 的 `flash.bin`。
   `QEMU` 把它映射到客体物理地址 `0x20000000`。
@@ -184,7 +87,7 @@ SPL 收到的仍是一份完整的 FIT，可以照常验签。
 另一份包从 `0x20440000` 开始，其 SE 的源地址为 `0x20441000`，校验成功后仍去 `0x86200000` 执行。
 切换副本改变了代码来源，后级入口的约定保持不变。
 
-#### 1.1.4 上电后哪个核先工作？
+**上电后哪个核先工作？**
 
 各 hart 进入 [`_start`](../platform/boot/bootrom/start.S) 后关闭中断，只有 hart 0 建栈并调用 [`authenticate`](../platform/boot/bootrom/auth.c)。
 其余三个 hart 反复读取同一个 `ready`。
@@ -216,7 +119,7 @@ QEMU 先生成一小段机器复位代码，供所有 hart 从 `0x1000` 开始�
 - 所以等待发生在最早的入口。放行后所有 hart 都从同一份已完成装载的 SPL 起步。
 - 这个标志只控制早期启动。稍后 Linux 将哪个 hart 加入调度，另有自己的启动协议。
 
-### 1.2 SE FW（安全启动准备）
+### 1.2 SE 检查内存，PM 控制其他 hart 的放行
 
 - **位置**　NOR 包内偏移 `0x1000`，运行地址 `0x86200000`，入口 [`se_main`](../platform/boot/early/se.c)。
 - **作用**　先检查一小块 RAM，再通过 BROM 传入的 `load` 回调装载后续程序。
@@ -237,7 +140,7 @@ QEMU 先生成一小段机器复位代码，供所有 hart 从 `0x1000` 开始�
 如果只看到 `RAM check passed`，接着出现 `bad payload digest, PM`，最早未通过的是 PM 的内容检查。
 这个现场不能说明 PM 已经执行，更不能据此推断发生了电源故障。
 
-### 1.3 PM（其他 hart 的放行条件）
+SE 确认 PM 的内容后，才会第一次调用它。此时其余 hart 还不能离开等待点。
 
 - **位置**　NOR 包内偏移 `0x11000`，运行地址 `0x86300000`，入口 `pm_main`。
 - **作用**　在启动核完成检查前，让其余三个 hart 等在复位代码中。
@@ -252,20 +155,13 @@ hart 0 则在 SE 返回后走到同一段汇编。
 **排查**　若串口只有 `hart gate closed`，先查后续四个清单项和是否重试了 B 包。
 此时连 SPL 都还没接到控制权，查 Linux 驱动不会得到原因。
 
-**主核与等待核各自要保证什么？**
-
-| 时刻 | hart 0 做什么 | 其他 hart 能做什么 |
-| --- | --- | --- |
-| 复位 | 建立栈，开始校验 | 在共享字上等待 |
-| PM 第一次被调用 | 确认标志还为 0 | 继续等 |
-| SPL、树和 FIT 装载完 | 先排序前面的写入，再写 1 | 看到 1 后才继续 |
-| 进入 SPL | 从 ROM 返回到共同入口 | 排序读取，同步本核的取指视图 |
+主 hart 在复位后建立栈并开始验证，其他 hart 等待共享标志。PM 首次检查时标志必须仍为零。等 SPL、控制树和 FIT 就位，主 hart 才把前面的写入排好序，发布数值 1。其余 hart 观察到 1 后仍要处理两种可见性，既要读到最新数据，也要能从新装入的程序取指。
 
 `fence rw,rw` 处理的是数据访问顺序。
 `fence.i` 解决另一个问题，CPU 刚写入 RAM 的内容马上会被当作指令执行，每个即将取指的核都要同步自己的取指视图。
 这两项操作都不负责检查数字签名。
 
-### 1.4 PBL（U-Boot SPL）
+### 1.3 PBL（U-Boot SPL）
 
 - **位置**　源码在 U-Boot 的 SPL 目录，输出为 `uboot/spl/u-boot-spl.bin`。
   它存放在 NOR 包内偏移 `0x21000`，运行于 `0x80000000`。
@@ -300,7 +196,7 @@ SPL 使用的设备树告诉它怎样访问平台以及信任哪把验证密钥�
 FIT 通过检查以后，SPL 还要准备一份描述下一阶段的信息，告诉 OpenSBI 在启动后进入哪个地址、使用哪一特权级。
 交给 OpenSBI 的控制树和 U-Boot 主程序属于同一套已验证的配置。
 
-### 1.5 OpenSBI（机器模式运行时）
+### 1.4 OpenSBI 留在机器态，U-Boot 接管启动设备
 
 - **位置**　构建脚本从 `qemu-10.2.50/pc-bios/` 取出 `opensbi-riscv64-generic-fw_dynamic.bin`，打进固件 FIT。
 - **作用**　OpenSBI 在机器模式（M 模式）提供运行时服务。
@@ -335,7 +231,7 @@ Linux 串口中可以核对两个保留区。
 这两段对应仍由 M 模式使用的区域。
 内核把它们作为不可普通分配的区域，避免把仍在工作的固件内存交给应用。
 
-### 1.6 U-Boot 主程序（平台启动环境）
+OpenSBI 保留自己的运行区域后，把启动 hart 交给 **U-Boot 主程序**。
 
 - **位置**　固件 FIT 中的 U-Boot，初始地址 `0x81200000`，在 S 模式执行。
 - **职责**　准备串口、设备模型和动态内存，建立能执行板级启动命令的环境。
@@ -361,7 +257,7 @@ S1 有读盘、验签、写回和受限恢复能力。只要 NOR 固件还能运
 S2 与当前系统一起更新，负责理解本版启动镜像的布局。
 这样更新镜像格式时仍有一段可独立运行的代码决定该尝试哪一份。
 
-#### 2.1.1 取得启动盘
+为取得本次选槽的依据，S1 先把启动盘接通。
 
 1. 对 `00:09.0` 的存储根端口完成复位和链路状态检查，建立下游总线号。
 2. 识别 `07:00.0` 的控制器，给系统 IOMMU 和控制器分配寄存器窗口。
@@ -376,19 +272,13 @@ S2 与当前系统一起更新，负责理解本版启动镜像的布局。
 前者连 `misc` 都无法读取，后者已经具备通过盘上的记录判断系统状态的条件。
 从控制器到宿主文件的实际读盘过程见[NVMe](05-nvme.md)。
 
-#### 2.1.2 读取并更新 misc
+**读取并更新 misc**
 
 每个扇区都保存了 A 和 B 两套状态。
 先检查记录格式、活动槽和 CRC，再从有效记录中选较新的一个。
 不能把扇区 0 当作槽 A、扇区 1 当作槽 B。
 
-| 属性 | A 初值 | B 初值 | 对选择的影响 |
-| --- | --- | --- | --- |
-| `priority` | 15 | 14 | 两槽都合格时先看优先级，同分参考上次活动槽 |
-| `bootable` | 1 | 1 | 为 0 时不参加本轮选择 |
-| `successful_boot` | 0 | 0 | Linux 是否已经确认过这一槽 |
-| `tries_remaining` | 7 | 7 | 未确认槽还可以尝试几次 |
-| `pending` | 0 | 0 | 已确认槽还有几次交接没有收到确认 |
+出厂时两个槽都能启动，`bootable=1`。A 的 `priority` 为 15，B 为 14，同分时参考上一次活动槽。两槽都尚未得到 Linux 确认，`successful_boot=0`，各有 7 次尝试。已经确认过的槽另用 `pending` 记录没有收到确认的交接次数，初值为 0。
 
 **新盘第一次选 A**
 
@@ -409,21 +299,14 @@ S2 与当前系统一起更新，负责理解本版启动镜像的布局。
 - 若两槽均不合格，开发生命周期可进入串口恢复。
   模拟生产策略关闭存储并停机。
 
-### 2.2 槽内加载器（S2）
+### 2.2 槽内加载器（S2）如何确认启动镜像
 
-#### 2.2.1 LoadImageAndAuth　先确认启动所需的内容
+S1 交给 S2 的是一个已经选定的槽，以及读盘、验签等服务。S2 接下来要交付一组内存中的对象。先确定这一组对象来自哪套经过认证的分区，再计算各自的装载位置。否则即使每份镜像单独可读，Linux 仍可能拿到另一槽的内存盘或设备树。
 
 以 A 槽为例，先加载 p1 的 `s2_a`。
 S1 根据控制树中的密钥验证 S2 FIT，核对槽号、版本和证书摘要，再把程序代码放在 `0x88800000`。
-S2 带着本槽使用的 AVB 公钥，请求 S1 的 libavb 服务读取如下内容。
 
-| 镜像 | A / B 分区 | 本阶段要得到什么 |
-| --- | --- | --- |
-| boot | p3 / p4 | 内核 Image 和基本命令行 |
-| init_boot | p5 / p6 | 通用内存盘，含 BusyBox 与首阶段脚本 |
-| vendor_boot | p7 / p8 | 板级内存盘、基础 bootconfig 和板级命令行 |
-| dtbo | p9 / p10 | 完整的 Linux DTB |
-| vbmeta | p11 / p12 | 认证上面各项及后续文件系统的验证依据 |
+S2 带着本槽的 AVB 公钥调用 S1 的 libavb 服务。以 A 为例，先从 p11 取主 `vbmeta`，用它认识 p3 的 `boot`、p5 的 `init_boot`、p7 的 `vendor_boot` 和 p9 的 `dtbo`。B 使用紧随其后的各个偶数分区。`boot` 内的内核与通用、板级两份内存盘最终要一起启动，因此验证也要确认它们属于同一套系统。
 
 1. 主 vbmeta 的公钥须与已授权 S2 提供的一致。
 2. `boot` 使用链式子表，主表指定验证子表的公钥。
@@ -436,7 +319,7 @@ S2 带着本槽使用的 AVB 公钥，请求 S1 的 libavb 服务读取如下内
 即使每次都在加载器里扫描整盘，也无法保护 Linux 稍后重新读取的每一块数据。
 哪一级有权批准下一份公钥，见[Security](02-security.md)。
 
-#### 2.2.2 BootLinux　把镜像摆进内存
+### 2.3 BootLinux　把镜像摆进内存
 
 1. **Kernel**　从已验证的 boot 缓冲里去掉头部，将原始 Image 复制到 `0x80400000`。
 2. **Ramdisk**　从 `0x89000000` 起拼接通用包和板级包。
@@ -471,14 +354,9 @@ S2 带着本槽使用的 AVB 公钥，请求 S1 的 libavb 服务读取如下内
 内核最终入口可以复用早期暂存区。
 相同的地址出现在两个阶段，要结合内容最后一次被读取的时刻判断是否冲突。
 
-#### 2.2.3 Kernel　接管机器与设备
+### 2.4 Kernel　接管机器与设备
 
-| 交接内容 | 提供方 | 消费方 | 丢失时的表现 |
-| --- | --- | --- | --- |
-| 启动 hart 编号和最终 DTB 地址 | U-Boot，以 `a0`、`a1` 传入 | 内核早期入口 | 内核找不到正确的板级描述 |
-| 内存盘边界 | DTB 中的 `/chosen` | 内核解包程序 | 找不到预期的 `/init` |
-| 槽号、版本、生命周期、本次序号 | 命令行 | 两阶段 init 和确认程序 | 无法将启动成功写回正确记录 |
-| vbmeta 组合摘要、槽后缀 | 内存盘末尾的 bootconfig | 首阶段完整性检查 | 无法确认磁盘元数据与启动时一致 |
+U-Boot 通过 `a0` 传启动 hart 编号，`a1` 传最终 DTB 的物理地址。内核从 `/chosen` 取得内存盘边界，才能找到 `/init`。槽号、版本、生命周期和本次交接序号随命令行到达确认程序。首阶段还会从内存盘末尾的 bootconfig 取得槽后缀与 vbmeta 组合摘要，核对刚从盘里读出的元数据。
 
 本板运行 Linux 6.18.0，目标架构 RV64，启用 SMP。
 启动 hart 建立页表、解析设备树和保留内存，随后启动其他 hart。
@@ -563,23 +441,105 @@ TGPU: OS slot A confirmed
 ```
 
 如果串口在 `handoff` 后中断，不能从 `seq=3` 推断用户空间已经启动。
+此时应保留本轮使用的盘副本。若最新有效记录仍是序号 3，先前的尝试已消耗一次，A 的成功位仍为 0。若已经看到序号 4 且成功位置位，确认写回就早于串口中断或末行丢失。直接再启动一次会产生新记录，容易把两次启动的结果混到一起。
+
 要分清开机失败发生在哪一段，先从最后一条可信输出向后查，再决定看[内核启动](04-linux.md)还是[安全校验](02-security.md)。
 
 ## 4 常见问题与实战排查
 
-### 4.1 怎样知道卡在哪一步
+遇到黑屏或系统没有出现预期提示时，先保留这次的串口目录和磁盘状态。仅凭末尾的 A 或 B 无法确定改选的是固件包还是操作系统。按先后顺序找最后一个已完成的交接，再决定下一次要保留原盘观察重试，还是从新盘做对照。
+
+### 4.1 从 SE 的最后一行找到 AP 的第一行
+
+执行 `make run` 即可在同一终端看到两路输出。先看 SE 的 `GBI A verified` 或 `GBI B verified`，再看 AP 的 `U-Boot SPL`。第一行表明固件包通过验证，第二行表明 SPL 已开始执行。只有第一行时，还不能断定交接完成。
+
+SE 对应 UART1，BROM、SE 与 PM 的输出保存在 `se.log`。这一路只发日志。AP 对应 UART0，从 SPL 开始一直记录到 Linux 用户空间，原始输出保存在 `ap.log`。进入恢复协议或开发态命令行后，键盘输入也从 AP 进入客体。
+
+[虚拟板](../qemu-10.2.50/hw/riscv/virt.c)为这两路各建一个 16550 串口。
+固件写不同的 MMIO 地址，宿主分别记到两个文件。即使两边打印完全相同的文字，来源也由端口决定。
+
+- **SE 口**　`tgpu-se-uart=on` 在八个 virtio-mmio 窗口之后启用 `0x10009000`，接中断源 12。
+  [BROM](../platform/boot/bootrom/auth.c) 轮询发送保持寄存器空闲位，向偏移 0 逐字节写入。超过轮询预算就放弃本次打印，验签仍按原来的条件执行。
+  SE 调用 BROM 传入的输出函数。`TGPU PM` 由 SE 根据 PM 的返回值打印，PM 自身只管理放行标志。
+- **AP 口**　`0x10000000` 接中断源 10。SPL 开始使用这一路，设备树的 `/chosen/stdout-path` 与 `serial0` 仍指向它，Linux 使用 `ttyS0`。
+  SE 的 UART 只供早期固件使用，不列入 AP 设备树。两路串口分开了日志，板上没有因此增加安全核或硬件访问隔离。
+- **宿主接线**　[virt.sh](../platform/qemu/virt.sh) 先接 AP 的 `stdio`，再接 SE 的 `null` 后端。顺序决定 `serial_hd(0)` 和 `serial_hd(1)`。
+  两边的 `logfile` 都记录设备发送的字节。串口编号决定硬件接线，屏幕上仍是 SE 先输出。
+
+### 4.2 从启动计时到命令行
+
+下面是远程服务器用开发镜像启动一次的终端节选。第一行给出计时起点的 UTC 时间，左侧的秒数从 BROM 第一行算起。看到 `[AP] Linux 已就绪` 后，单独按一次 Enter。等 `~ #` 出现，输入 `tgpu-vec-add 0`。
+
+```text
+[控制台] 串口计时起点 2026-12-19 15:20:13.424521 UTC
+[0.000000s] [SE] [DEBUG] [BROM] M-mode verifier entry, reading OTP policy
+[0.000408s] [SE] [INFO] [BROM] TGPU BROM: checking GBI A
+[0.150862s] [SE] [INFO] [SE] TGPU SE: RAM check passed
+[0.151231s] [SE] [INFO] [PM] TGPU PM: hart gate closed
+[0.185289s] [SE] [INFO] [BROM] TGPU BROM: GBI A verified (P-384/SHA-384)
+[0.195458s] [SE → AP] 切换到 AP 串口 UART0
+[0.195519s] [AP] [INFO] [SPL] U-Boot SPL 2025.10 (Dec 19 2026 - 23:12:18 +0800)
+[0.214451s] [AP] [DEBUG] [SPL] loaded opensbi dst=0x80100000 bytes=273048
+[0.245493s] [AP] [INFO] [OpenSBI] OpenSBI v1.7
+[0.300722s] [AP] [INFO] [U-BOOT] U-Boot 2025.10 (Dec 19 2026 - 23:12:18 +0800)
+[0.647860s] [AP] [DEBUG] [NVME] admin SQ/CQ online qid=0 depth=2 cq_phase=1
+[1.199390s] [AP] [DEBUG] [AVB] avb_slot_verify slot=a rc=0 elapsed_ms=472
+[1.391169s] [AP] [INFO] [U-BOOT] Starting kernel ...
+...
+[2.810221s] [AP] [WARN] [LINUX] pci-host-generic 30000000.pci: Memory resource size exceeds max for 32 bits
+[3.068665s] [AP] [INFO] [INIT] Run /init as init process
+[3.594948s] [AP] [DEBUG] [GPU] tgpu 0000:01:00.0: compute ring base=0x0 entries=64 control=0x3
+[4.225243s] [AP] [INFO] [INIT] TGPU: OS slot A confirmed
+[4.257425s] [AP] [INFO] [INIT] Run tgpu-vec-add [card ordinal] to submit a SIMT kernel.
+[AP] Linux 已就绪，启动耗时 4.257 秒。按 Enter 进入命令行。正常关机请执行 poweroff -f
+~ # tgpu-vec-add 0
+accel0 dma RV32 vec_add: 32/32 lanes, C[0]=1 C[31]=94
+~ # poweroff -f
+<0>reboot: Power down
+```
+
+1. **看 SE 日志。** [控制台程序](../platform/qemu/console.py) 从本轮 `se.log` 读取每行的时间戳和正文。第一条记录的时间为零点。固件启动期间提前按下的键会被丢弃。
+2. **切换到 AP。** 收到 AP 的第一个字节后，控制台先读完 SE 的末尾，再提示 `[SE → AP]`。AP 输出逐行取 `ap.log` 中的时间戳，继续用 SE 的零点。若 BROM 验证两包都失败，AP 没有输出，屏幕也不会出现切换提示。
+3. **确认 Linux 就绪。** [第二阶段 init](../platform/linux/rootfs/init) 加载驱动、检查六个设备节点并确认系统槽，然后列出加速卡。开发镜像在这之后打印 `Run tgpu-vec-add`。本轮系统槽在 4.225 秒确认，开发终端在 4.257 秒收到就绪标记。量产镜像用 `production guest shell disabled` 作为计时终点，并保持命令行关闭。
+4. **激活开发终端。** 按一次回车，宿主显示 BusyBox Shell 实际发来的提示符并转发按键。等回车的时间不计入启动耗时，后续命令和输出也不加时间前缀。回车只激活键盘，不参与权限校验。通过管道输入的命令无需额外回车。自动测试用 `virt.sh batch` 直接操作 AP。
+   开发盘现在还会显示 Qwen 命令提示。六卡驱动就绪只代表设备可用。输入 `qwen tgpu=1` 或 `qwen tgpu=6` 后才会创建推理上下文。详见[客体交互问答](15-inference.md)。
+5. **退出。** 正常执行 `poweroff -f`。在 Shell 中按 Ctrl+C 可以中断前台程序。客体无法接受命令时，Ctrl+] 可以强制结束这次虚拟机，未写回的客体数据可能丢失。
+
+**这次启动到底打印了多少行？**
+
+执行 `make boot-status`。上面这轮从 BROM 首条记录到开发终端就绪，SE 有 31 行，AP 有 1,479 行，共 1,510 条非空记录。控制台的切换提示、等待回车的时间和后续 Shell 输入都不计入。下表用同一份记录回放，行数会随镜像、探测结果和回退次数变化。
+
+按这轮历史记录统计到就绪标记，`make boot-log LOG_LEVEL=INFO` 可见 502 行。`NORMAL` 保留初始化函数的返回值和耗时，共 1,166 行。默认 `DEBUG` 同时显示调用入口和返回，共 1,498 行，适合找最后一个没有返回的函数。`TRACE` 再展开 SE 回读、目录切换和验签细节，共 1,510 行。增加启动提示或更换构建配置后，行数会跟着变化。
+
+回放还包括就绪以后的串口记录。只查警告和错误可以执行 `make boot-log LOG_LEVEL=WARN`，只查错误用 `ERROR`。`make run`、`make boot-live` 和 `make boot-status` 接受相同的 `LOG_LEVEL`，阶段判断始终读取原始记录。
+
+**怎么用这些日志判断卡在哪一步？**
+
+1. **SE 已校验，AP 没有输出。** 对照 `hart gate closed`、各段镜像的目的地址和校验结果、`hart release accepted`，最后再看 SPL 横幅。这里记录的是虚拟板上对 RAM 的读写检查和 hart 放行，无法据此判断实体板的 DDR 训练或电源时序。
+2. **SPL 能运行，找不到启动盘。** 先核对 PCIe 根端口的总线号、桥窗口和 NVMe 的 BAR，再看 IOMMU 的 RID 和 DDTP 读回值。`admin SQ/CQ online` 说明管理队列已初始化，还要看到控制器就绪、IO 队列和 `Identify namespace`。若后面已出现 `avb_slot_verify`，说明 S1 已经能读到待校验镜像。
+3. **Linux 启动慢。** 开发模式的 [S2](../platform/boot/s2/loader.c) 加入 `initcall_debug`。本轮有 332 组调用和返回，共 664 条。看 `returned ... after ... usecs` 找耗时较长的初始化函数。只看到入口时先核实串口记录完整，再查该函数在等哪个资源。第二阶段 init 在进入 Shell 前调低控制台输出级别。
+4. **看到 PCI 资源警告。** 本轮出现了 `Memory resource size exceeds max for 32 bits`。继续按 BDF 查每张卡的 BAR2、IOMMU 组、MSI-X 和双环配置。本轮六卡均注册成功，卡 0 的向量加结果正确。`compute ring base=0x0` 是[驱动配置](../linux-6.18/drivers/gpu/tgpu/tgpu_hw.c)的显存起始偏移，拷贝环另从 `0x1000` 开始。
+
+**日志级别从哪里来？** 开发固件显式写入模块和级别。Linux 通过 `console_msg_format=syslog` 保留消息优先级，宿主把它转换为屏幕上的级别。没有标签的旧固件文本由[日志程序](../platform/qemu/bootlog.py)按阶段和关键词归类，排错时还应核对原文。`RELEASE` 只是显示方式。量产镜像在源头关闭新增的开发输出，切到 `TRACE` 也读不到未产生的记录。
+
+**为什么量产设备能看到日志，却不能敲命令？**
+
+能读日志、能向串口写入、系统启动了 Shell，是三个不同条件。
+[TI J784S4 的 QNX 参考配置](https://software-dl.ti.com/jacinto7/esd/processor-sdk-qnx-j784s4/10_01_00_04/exports/docs/build_steps_j784s4.html) 把 SBL 和 BootAPP 的日志放在 MCU UART1，把 U-Boot 和 QNX 放在 Main UART0。
+[ChromeOS 的调试接口说明](https://chromium.googlesource.com/chromiumos/platform/ec/+/cr50_stab/docs/case_closed_debugging_gsc.md) 还区分了串口通路和系统权限。即使调试芯片可读写 AP 串口，量产设备也可以关闭 AP 控制台。
+
+本项目分别处理这几种情况。
+
+- **开发镜像正常启动**　回车激活的交互方式参考 [OpenWrt askfirst](https://github.com/openwrt/procd/blob/master/utils/askfirst.c)。OpenWrt 在系统内等待回车，本项目由宿主控制显示和按键转发。
+- **开发态两槽不可用**　看到 `TGPU: minifastboot` 时，可以输入 `getvar:slot-count` 查看返回的 `OKAY2`。此时 S1 正在处理恢复协议，不能执行 Linux 命令。
+- **模拟生产镜像**　客体 init 打印 `production guest shell disabled` 后进入等待，按回车也没有 Shell。U-Boot 继续使用 `BOOTDELAY=-2`，启动阶段不会被按键打断。
+
+可以把串口切换当作第一次交接。SE 的最后一行说明已批准哪些字节，AP 的第一行说明 CPU 真正进入了哪段程序。同样，把 S1 交出控制权的记录与 S2 第一条输出配对，再把内核执行 `/init` 的记录与首阶段挂载结果配对，就能逐段缩小排查范围。
+
+### 4.3 怎样知道卡在哪一步
 
 `make run` 已经顺序显示 SE 和 AP。要单独看某一路，或确认两阶段相隔多久，可以另开一个宿主终端。
-[日志工具](../platform/qemu/bootlog.py) 按 UTC 日期、时间和随机后缀建立独立目录。`latest` 指向最近发起的这次启动。要保留同一次的对照，先用 `readlink -f` 固定目录。
-
-```bash
-out=${OUT:-build/linux-stack}
-run=$(readlink -f "$out/boot-logs/latest")
-make boot-status                     # 当前阶段、回退记录和下一项检查
-make boot-time                       # 最近一次启动的关键阶段
-make boot-log                        # 两路日志按时间合并
-make boot-time BOOT_DIR="$run" UART=ap
-```
+[日志工具](../platform/qemu/bootlog.py) 按 UTC 日期、时间和随机后缀建立独立目录。`latest` 指向最近发起的这次启动。对照启动时间和两路串口时，先固定同一次启动的目录。连续两次开机会更新 `latest`，把上一次的 SE 与下一次的 AP 拼在一起就会算错交接时间。
 
 **旁路观察。** `make boot-live` 只读日志，输入命令仍用 `make run` 所在的终端。没有启动记录时，查看器会等第一组文件出现。已有记录时，它从最近一轮的开头显示，下一次启动后自动切换目录并重新计时。宿主添加的切换和回车提示不会写进原始串口文件。
 
@@ -598,12 +558,6 @@ make boot-time BOOT_DIR="$run" UART=ap
 同一用例重跑会生成新目录。`$out/test-logs/linux.log` 仍提供去掉时间戳的兼容文本，先列 SE 再列 AP，供原有检查脚本使用。
 `TGPU_TEST_LOG` 可以改测试输出根目录。若要比较两个端口的交接时刻，请直接查看该次的原始记录。
 
-```bash
-out=${OUT:-build/linux-stack}
-make boot-status BOOT_DIR="$out/test-logs/linux/latest"
-grep -E 'TGPU|U-Boot|OpenSBI|Next Address|Moving Image|Starting kernel|nvme0n1:|Run /init|tgpu 0000:|Run tgpu' "$out/test-logs/linux.log"
-```
-
 | 最后一条有用的输出 | 这时可以确定什么 | 下一步查哪里 |
 | --- | --- | --- |
 | 连 `TGPU BROM` 都没看到 | 还不能确认 `authenticate` 运行到串口打印处 | 先查宿主错误和 `se.log`，再看 `-bios`、OTP 文件长度、第二个 `-serial` 后端 |
@@ -621,7 +575,7 @@ grep -E 'TGPU|U-Boot|OpenSBI|Next Address|Moving Image|Starting kernel|nvme0n1:|
 | `Linux on verified NVMe root` | 已经切根 | 查 `insmod`、每卡 `probe`、六个节点及 `boot-ok` |
 | `OS slot A confirmed` | 操作系统已写回确认 | 对照 `tgpu.life` 判断是否应出现 shell |
 
-### 4.2 三次故障，为什么看见的都是 A 和 B
+### 4.4 三次故障，为什么看见的都是 A 和 B
 
 以下为 [`make security` 的测试记录](02-security.md) 摘录。
 每段都保留了能区别故障阶段的行，不同测试的磁盘互相独立。

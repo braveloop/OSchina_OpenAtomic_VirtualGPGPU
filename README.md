@@ -41,7 +41,18 @@ make boot-live UART=se  # 仅看 SE 口，UART=ap 仅看 AP 口
 
 `LOG_LEVEL` 只过滤宿主显示。开发镜像记录的寄存器、队列和验签细节可以在启动后回放。量产模式关闭新增的开发调试输出和 Shell，`TRACE` 也无法开启它们。旧镜像升级到本版日志需要 `JOBS=8 make kernel uboot image`，尚未支持双串口时先执行 `make qemu`。**重建镜像会重新制盘**，有数据要保留时请另设 `OUT` 运行 `make all`。
 
-### 2. 在客体里检查设备和结果
+### 2. 在 Linux 命令行里和 Qwen 对话
+
+宿主机按[模型准备说明](model-assets/README.md)备好权重后，执行 `make run`。六张卡随 Linux 初始化，系统就绪后按 Enter，在 `~ #` 下选一条命令。
+
+- 输入 `qwen tgpu=1`，卡 0 计算全部 24 层。
+- 输入 `qwen tgpu=6`，每张卡依次计算连续的 4 层。
+
+出现 `You >` 就能直接输入中文或英文，自由提问和追问。`/clear` 清空对话上下文，`/exit` 返回 Linux。换卡时先退出再输入另一条命令，无需重启。每次运行 `qwen` 都开启新对话。问答会出现在宿主的 AP 串口日志中。
+
+`make bench` 单独保留固定输入和逐 token 验收。普通对话走[客体命令行](userspace/qwen/chat.c)和[分词器](userspace/qwen/tokenizer.c)。两条路径共用[推理引擎](userspace/qwen/inference.c)。详见[第 15 章](manuscripts/15-inference.md)。
+
+### 3. 在客体里检查设备和结果
 
 在客体的 `~ #` 提示符下输入下列命令。前两次用同一张卡比较两种内存访问方式，最后一次换卡。最后一行关闭虚拟机。
 
@@ -69,23 +80,13 @@ accel5 dma RV32 vec_add: 32/32 lanes, C[0]=6 C[31]=99
 
 ## 内容目录
 
-| 章节 | 设计问题 |
-| --- | --- |
-| [第01章　启动链与固件交接](manuscripts/01-boot.md) | 从复位向量到六卡就绪，哪个阶段在运行？下一阶段依赖什么？ |
-| [第02章　Security · 安全启动、版本约束与故障验证](manuscripts/02-security.md) | 谁授权了下一阶段的公钥？如何从拒绝记录区分镜像损坏、版本不符和运行时校验失败？ |
-| [第03章　U-Boot、A/B 选槽与系统装载](manuscripts/03-u-boot.md) | 启动盘还没有驱动时谁来读盘？一次失败怎样改变下次选择？ |
-| [第04章　Linux 内核启动与两阶段 init](manuscripts/04-linux.md) | 内核怎样接管四个 hart、发现启动盘，并让 PID 1 切到可信根目录？ |
-| [第05章　NVMe 控制器与虚拟盘模拟](manuscripts/05-nvme.md) | 从读取 misc 的 1 KiB 请求看队列、DMA、后端文件和完成通知。 |
-| [第06章　PCIe 拓扑、枚举与 BAR](manuscripts/06-pcie.md) | 主桥和端点如何分别匹配？CPU 写下一个地址，哪张卡会响应？ |
-| [第07章　IOMMU、设备身份与地址隔离](manuscripts/07-iommu.md) | 从固件临时映射到 Linux 翻译域，对照 Arm SMMU 理解设备访存。 |
-| [第08章　PCIe DMA 与主存生命周期](manuscripts/08-dma.md) | 从一次跨页拷贝看固定页、分段、可见性和出错后的资源释放。 |
-| [第09章　GPU 命令环、Fence 与故障恢复](manuscripts/09-ring.md) | 一笔命令什么时候能执行、何时算成功、复位后谁来收尾？ |
-| [第10章　GPUVM 与 Managed 内存](manuscripts/10-gpuvm.md) | 从两个相同的 GPUVA 到一次可恢复缺页，追踪数据在哪一侧有效。 |
-| [第11章　Runtime、Stream 与 Event](manuscripts/11-runtime.md) | 用两条流完成一次向量加，区分入队、依赖满足和硬件完成。 |
-| [第12章　SIMT 执行与 Warp 调度](manuscripts/12-simt.md) | 从一条 RV32 指令看线程分歧、跨线程通信和访存等待。 |
-| [第13章　SIMD、AVX2 与 Host Fast](manuscripts/13-simd.md) | 宿主 CPU 如何一次累加 64 列？批量提交又节省了哪部分时间？ |
-| [第14章　Trace 与性能定位](manuscripts/14-trace.md) | 把一次缺页的客体时间、宿主时间和模型周期对应到同一条命令。 |
-| [第15章　Qwen2 推理与六卡实验](manuscripts/15-inference.md) | 追踪一个 token 在 24 层间的数据流，复算输出、提交次数和吞吐。 |
+**从开机到进入 Shell。** [启动链](manuscripts/01-boot.md)先给出每一次控制权交接的位置。[Security](manuscripts/02-security.md)解释下一阶段的镜像凭什么能执行。[U-Boot](manuscripts/03-u-boot.md)沿一份开发盘追踪选槽与回退。[Linux](manuscripts/04-linux.md)接着讲内核如何接管设备、挂载可信根目录，最后确认这次启动。
+
+**从读盘到上传数组。** [NVMe](manuscripts/05-nvme.md)跟踪读取 `misc` 的 1 KiB 请求。[PCIe](manuscripts/06-pcie.md)解释 CPU 写门铃时哪个端点会响应。[IOMMU](manuscripts/07-iommu.md)换到设备一侧，计算控制器能写入哪一页主存。换成 GPU 上传数组，[DMA](manuscripts/08-dma.md)再说明用户页何时可以归还。
+
+**从命令提交到拿回结果。** 在[命令环](manuscripts/09-ring.md)里找到这笔 Copy 的序号，接着用 [GPUVM](manuscripts/10-gpuvm.md) 追踪两个 Context 里相同的地址。回到应用，[Runtime](manuscripts/11-runtime.md)解释为什么流间要记录事件。[SIMT](manuscripts/12-simt.md)和 [SIMD](manuscripts/13-simd.md)分别说明向量加和矩阵投影走了哪条执行路径。
+
+**从时间线到一次对话。** [Trace](manuscripts/14-trace.md)把提交、缺页、重试和完成关联起来。[Qwen2 推理](manuscripts/15-inference.md)从自由问答进入 24 层模型，算清楚六卡多出来的提交次数，以及首字等待和连续解码该怎样分别计时。
 
 ## 系统架构与驱动栈
 
@@ -129,14 +130,11 @@ TRY(tgpuMemcpyAsync(c, buffers[2], 0, sum, sizeof(sum), TGPU_MEMCPY_DEVICE_TO_HO
 
 应用包含 [tgpu.h](userspace/include/tgpu.h)。查 ioctl 数据结构看 [tgpu_uapi.h](userspace/include/abi/tgpu_uapi.h)，查设备寄存器和命令看 [gpgpu_abi.h](userspace/include/abi/gpgpu_abi.h)。接口调用顺序和出错处理从[第 11 章](manuscripts/11-runtime.md)开始。
 
-| 功能 | 常用接口 |
-| --- | --- |
-| 选卡与 Context | `tgpuContextCreateOnDevice`、`tgpuContextSetCurrent`、`tgpuContextDestroy` |
-| 显存与映射 | `tgpuMalloc`、`tgpuManagedAlloc`、`tgpuVmBind`、`tgpuFree` |
-| 拷贝与计算 | `tgpuMemcpyAsync`、`tgpuCopyDeviceAsync`、`tgpuLaunchKernel` |
-| 流与事件 | `tgpuStreamCreate`、`tgpuEventRecord`、`tgpuStreamWaitEvent`、`tgpuEventQuery` |
-| 查询与同步 | `tgpuStreamQuery`、`tgpuStreamSynchronize`、`tgpuDeviceSynchronize` |
-| 模型与性能统计 | `tgpuMapModel`、`tgpuLaunchFastBatchAsync`、`tgpuGetPerf` |
+以向量加为例，`tgpuContextCreateOnDevice` 选定一张卡。应用用 `tgpuMalloc` 或 `tgpuManagedAlloc` 准备数组，需要调整权限时再用 `tgpuVmBind`。两条流由 `tgpuStreamCreate` 建立。上传流用 `tgpuMemcpyAsync` 接收数据，`tgpuEventRecord` 记下要等到哪一步。计算流通过 `tgpuStreamWaitEvent` 等到输入可读后执行 `tgpuLaunchKernel`。
+
+要让 CPU 看见结果，还要等下载完成。`tgpuEventQuery` 检查记录时的进度，`tgpuStreamQuery` 查看当前流。只需等一条流时用 `tgpuStreamSynchronize`，等待范围需要覆盖当前上下文时再用 `tgpuDeviceSynchronize`。确认最后一次访问结束后才能 `tgpuFree`，最后调用 `tgpuContextDestroy`。同卡显存对象之间的拷贝另有 `tgpuCopyDeviceAsync`。
+
+Qwen 用 `tgpuMapModel` 映射预载权重，`tgpuLaunchFastBatchAsync` 提交一批算子。对照计算前后的 `tgpuGetPerf` 计数，就能检查同一次生成到底执行了多少项计算、写过几次门铃。
 
 ## 核心代码重写清单
 
@@ -155,14 +153,12 @@ make core TOPIC=platform   # 包括 platform/qemu 和 platform/linux
 make core TOPIC=09-simt    # 只看 SIMT 调度和向量加
 ```
 
-| 源码范围 | 本次重写 | 与原有工程的关系 |
-| --- | ---: | --- |
-| [platform](platform/) | 1663 行 | 虚拟机拓扑、BootROM、SE/PM、NVMe 授权、S1/S2、两段 init 和启动确认 |
-| [Linux TGPU](linux-6.18/drivers/gpu/tgpu/) | 1348 行 | 项目接入的 DRM Accel 驱动。PCI、NVMe 和 DMA 通用接口沿用 Linux，另有 [RISC-V IOMMU 适配](linux-6.18/drivers/iommu/riscv/iommu.c) |
-| [QEMU GPGPU](qemu-10.2.50/hw/gpgpu/) | 2700 行 | 在训练营 PCI 设备、RV32 和 Host Fast 基础上扩展双环与调度。新增 GPUVM 和 Trace，本次保留 Trace 实现 |
-| [用户库](userspace/libtgpu/tgpu.c) 与 [向量加](firmware/rv32/vec_add.S) | 524 行 | 用两个 Stream 验证上传、事件依赖、计算和回读 |
+- [platform](platform/)（1686 行）　虚拟机拓扑、BootROM、SE/PM、NVMe 授权、S1/S2、两段 init 和启动确认。
+- [Linux TGPU](linux-6.18/drivers/gpu/tgpu/)（1348 行）　项目接入的 DRM Accel 驱动。PCI、NVMe 和 DMA 通用接口沿用 Linux，另有 [RISC-V IOMMU 适配](linux-6.18/drivers/iommu/riscv/iommu.c)。
+- [QEMU GPGPU](qemu-10.2.50/hw/gpgpu/)（2700 行）　在训练营 PCI 设备、RV32 和 Host Fast 基础上扩展双环与调度。新增 GPUVM 和 Trace，本次保留 Trace 实现。
+- [用户库](userspace/libtgpu/tgpu.c) 与 [向量加](firmware/rv32/vec_add.S)（524 行）　用两个 Stream 验证上传、事件依赖、计算和回读。
 
-6235 行是选定版本的练习量，含空行、注释和已有实现。需要查项目改动时，可用 `git diff --stat 0ad47dc6a:camp-rvosgpgpu/hw/gpgpu HEAD:qemu-10.2.50/hw/gpgpu` 对照最初导入的设备。Linux 源码和 TGPU 驱动在同一次提交中引入，核对内核改动需另对照 [Linux v6.18](https://github.com/torvalds/linux/tree/v6.18)。
+6258 行是选定版本的练习量，含空行、注释和已有实现。需要查项目改动时，可用 `git diff --stat 0ad47dc6a:camp-rvosgpgpu/hw/gpgpu HEAD:qemu-10.2.50/hw/gpgpu` 对照最初导入的设备。Linux 源码和 TGPU 驱动在同一次提交中引入，核对内核改动需另对照 [Linux v6.18](https://github.com/torvalds/linux/tree/v6.18)。
 
 <details>
 <summary>展开 10 步重写清单、QEMU 函数区间和分阶段验收方法</summary>
@@ -175,9 +171,9 @@ make core TOPIC=09-simt    # 只看 SIMT 调度和向量加
 
 | 步骤 | 目标与检查点 | 源码与行数 |
 | --- | --- | --- |
-| 01-boot | 虚拟板与固件 · 398 行。主 hart 先验证镜像，内存检查和装载成功后才放行其他 hart | [virt.sh](platform/qemu/virt.sh) 55、[start.S](platform/boot/bootrom/start.S) 25、[auth.c](platform/boot/bootrom/auth.c) 266、[se.c](platform/boot/early/se.c) 39、[pm.c](platform/boot/early/pm.c) 13 |
+| 01-boot | 虚拟板与固件 · 420 行。主 hart 先验证镜像，内存检查和装载成功后才放行其他 hart | [virt.sh](platform/qemu/virt.sh) 77、[start.S](platform/boot/bootrom/start.S) 25、[auth.c](platform/boot/bootrom/auth.c) 266、[se.c](platform/boot/early/se.c) 39、[pm.c](platform/boot/early/pm.c) 13 |
 | 02-loader | NVMe 与 A/B · 905 行。S1 让启动盘获得 DMA 权限，写回选槽记录，验证并调用 S2。交给 Linux 前确认 NVMe 停机和 DMA 授权已撤销 | [storage.c](platform/boot/s1/storage.c) 293、[slot.h](platform/boot/include/slot.h) 61、[tgpu_boot.c](platform/boot/s1/tgpu_boot.c) 428、[loader.c](platform/boot/s2/loader.c) 123 |
-| 03-init | Linux 接管 · 360 行。只挂载选中槽的受保护分区。六张卡就绪后核对槽号、版本和序号，再写成功回执 | [initramfs/init](platform/linux/initramfs/init) 51、[initramfs/verity.c](platform/linux/initramfs/verity.c) 228、[rootfs/init](platform/linux/rootfs/init) 38、[rootfs/boot-ok.c](platform/linux/rootfs/boot-ok.c) 43 |
+| 03-init | Linux 接管 · 361 行。只挂载选中槽的受保护分区。六张卡就绪后核对槽号、版本和序号，再写成功回执 | [initramfs/init](platform/linux/initramfs/init) 51、[initramfs/verity.c](platform/linux/initramfs/verity.c) 228、[rootfs/init](platform/linux/rootfs/init) 39、[rootfs/boot-ok.c](platform/linux/rootfs/boot-ok.c) 43 |
 | 04-device | PCIe 设备 · 1192 行。注册 BAR，驱动两条 Ring，分别发布成功和故障状态。复位后旧任务不能提交结果 | [gpgpu.c](qemu-10.2.50/hw/gpgpu/gpgpu.c) 选四段 |
 | 05-driver | Linux 驱动接入 · 584 行。PCI 匹配 `1234:1337`，校验 RV32 固件，配置双环、四个 MSI-X 向量与 Accel 节点 | [tgpu.h](linux-6.18/drivers/gpu/tgpu/tgpu.h) 118、[tgpu_drv.c](linux-6.18/drivers/gpu/tgpu/tgpu_drv.c) 355、[tgpu_hw.c](linux-6.18/drivers/gpu/tgpu/tgpu_hw.c) 26、[tgpu_fw.c](linux-6.18/drivers/gpu/tgpu/tgpu_fw.c) 51、[tgpu_irq.c](linux-6.18/drivers/gpu/tgpu/tgpu_irq.c) 34 |
 | 06-memory | 主存与显存 · 333 行。两次打开产生不同 Context。申请 65537 字节占两页，其他 Context 不能释放本次分配 | [tgpu_ctx.c](linux-6.18/drivers/gpu/tgpu/tgpu_ctx.c) 56、[tgpu_mem.c](linux-6.18/drivers/gpu/tgpu/tgpu_mem.c) 163、[tgpu_gpuvm.c](linux-6.18/drivers/gpu/tgpu/tgpu_gpuvm.c) 114 |
@@ -196,25 +192,21 @@ make core TOPIC=09-simt    # 只看 SIMT 调度和向量加
 
 先写设备创建和复位，再写 BAR 回调，最后写两条环的消费逻辑。把已有的 `gpgpu_ctrl_read`、`gpgpu_ctrl_write` 当成寄存器分发表使用，能省下数百行重复的地址分支。
 
-| 原始范围 | 从哪个函数写到哪个函数 | 行数 | 需要处理的问题 |
-| --- | --- | ---: | --- |
-| [1758–1965](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1758-L1965) | `gpgpu_realize` → `gpgpu_reset` | 208 | 六个实例如何各自拥有显存、中断和执行状态？复位怎样阻止旧 Worker 继续写入？ |
-| [1187–1236](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1187-L1236) | `gpgpu_ring_write` | 50 | 驱动在什么时候可以改环基址和容量？ |
-| [1542–1652](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1542-L1652) | `gpgpu_vram_read` → `gpgpu_kernel_complete` | 111 | BAR2 读写如何落到显存？BAR4 如何选择要唤醒的引擎？ |
-| [52–874](qemu-10.2.50/hw/gpgpu/gpgpu.c#L52-L874) | `gpgpu_update_irq` → `gpgpu_dma_start` | 823 | 取命令、校验、分派、等待、报告缺页、成功或失败时，各自更新哪些状态？ |
+1. `gpgpu_realize` → `gpgpu_reset`（208 行，见 [1758–1965](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1758-L1965)）。六个实例如何各自拥有显存、中断和执行状态？复位怎样阻止旧 Worker 继续写入？
+2. `gpgpu_ring_write`（50 行，见 [1187–1236](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1187-L1236)）。驱动在什么时候可以改环基址和容量？
+3. `gpgpu_vram_read` → `gpgpu_kernel_complete`（111 行，见 [1542–1652](qemu-10.2.50/hw/gpgpu/gpgpu.c#L1542-L1652)）。BAR2 读写如何落到显存？BAR4 如何选择要唤醒的引擎？
+4. `gpgpu_update_irq` → `gpgpu_dma_start`（823 行，见 [52–874](qemu-10.2.50/hw/gpgpu/gpgpu.c#L52-L874)）。取命令、校验、分派、等待、报告缺页、成功或失败时，各自更新哪些状态？
 
 对照 [tgpu_issue](linux-6.18/drivers/gpu/tgpu/tgpu_queue.c#L55) 阅读第 4 段。驱动先写命令，再更新 TAIL，最后敲门铃。设备有可能已取到命令，但还在等一次缺页恢复。此时把完成序号提前写回，CPU 就可能在运算结束前读走结果。
 
 #### 2.2 一条 RV32 访存如何完成或重试
 
-| 原始范围 | 从哪个函数写到哪个函数 | 行数 | 验证重点 |
-| --- | --- | ---: | --- |
-| [536–1059](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L536-L1059) | `gpgpu_core_init_warp` → `gpgpu_dispatch_validate` | 524 | 每个 lane 有私有 PC。分支后只让本次掩码选中的 lane 发射，相关寄存器就绪后才能读取 |
-| [1134–1244](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1134-L1244) | `worker_init_slot` → `worker_complete_loads` | 111 | 装入 Warp，等待模型周期到达，再把加载结果写回目标寄存器 |
-| [1315–1376](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1315-L1376) | `scheduler_queue_fault` | 62 | 记录同一缺页影响的 Warp，保留重试所需状态 |
-| [1404–1548](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1404-L1548) | `worker_run_scheduler` | 145 | 从轮转位置选择就绪 Warp，区分等待加载、等待缺页和真正结束 |
-| [1730–1786](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1730-L1786) | `gpgpu_core_start_kernel` | 57 | 发布任务、唤醒 Worker，允许命令处理器稍后再查结果 |
-| [1832–1930](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1832-L1930) | `gpgpu_core_poll_kernel` → `gpgpu_core_resolve_fault` | 99 | 区分执行中、待恢复和结束，恢复对应缺页组 |
+1. `gpgpu_core_init_warp` → `gpgpu_dispatch_validate`（524 行，见 [536–1059](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L536-L1059)）。每个 lane 有私有 PC。分支后只让本次掩码选中的 lane 发射，相关寄存器就绪后才能读取。
+2. `worker_init_slot` → `worker_complete_loads`（111 行，见 [1134–1244](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1134-L1244)）。装入 Warp，等待模型周期到达，再把加载结果写回目标寄存器。
+3. `scheduler_queue_fault`（62 行，见 [1315–1376](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1315-L1376)）。记录同一缺页影响的 Warp，保留重试所需状态。
+4. `worker_run_scheduler`（145 行，见 [1404–1548](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1404-L1548)）。从轮转位置选择就绪 Warp，区分等待加载、等待缺页和真正结束。
+5. `gpgpu_core_start_kernel`（57 行，见 [1730–1786](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1730-L1786)）。发布任务、唤醒 Worker，允许命令处理器稍后再查结果。
+6. `gpgpu_core_poll_kernel` → `gpgpu_core_resolve_fault`（99 行，见 [1832–1930](qemu-10.2.50/hw/gpgpu/gpgpu_core.c#L1832-L1930)）。区分执行中、待恢复和结束，恢复对应缺页组。
 
 ### 3 哪些内容保留现成实现
 
@@ -236,22 +228,21 @@ make core TOPIC=09-simt    # 只看 SIMT 调度和向量加
 
 ## 配套计算与实验
 
-在宿主仓库根目录按需执行。除 `make bench` 外，以下实验均可在没有模型权重的环境下完成。
+在宿主仓库根目录按需执行。`make bench` 和 `make test-chat` 需要模型权重。
 
-| 命令 | 实验内容 | 对照材料 |
-| --- | --- | --- |
-| `make test-all` | 运行八组测试，输出 JSON 与 JUnit 报告 | [各组用途与环境](manuscripts/start.md) · [执行器](tests/suites/run.py) |
-| `make qtest` | 单独测试 QEMU 设备、IOMMU、SIMT 与 Trace 异常处理 | [设备用例](qemu-10.2.50/tests/qtest/gpgpu-test.c) |
-| `make test` | 启动 Linux，检查六卡计算、VM_BIND、Managed 缺页与空闲单卡 FLR 后复用 | [集成测试](tests/linux/check.py) |
-| `make security` | 在临时镜像中修改签名、版本和根文件系统等，检查拒绝与回退行为 | [S1–S10 测试矩阵](manuscripts/02-security.md) |
-| `make trace` | 采集六次普通向量加和一次 Managed 向量加 | [采集与导出](manuscripts/14-trace.md) |
-| `make bench` | 用相同输入运行 Qwen2 单卡和六卡分层推理，逐项核对输出 token | [模型资产](manuscripts/15-inference.md) |
+- `make test-all`　运行八组测试，输出 JSON 与 JUnit 报告。参见[各组用途与环境](manuscripts/start.md) · [执行器](tests/suites/run.py)。
+- `make qtest`　单独测试 QEMU 设备、IOMMU、SIMT 与 Trace 异常处理。参见[设备用例](qemu-10.2.50/tests/qtest/gpgpu-test.c)。
+- `make test`　启动 Linux，检查六卡计算、VM_BIND、Managed 缺页与空闲单卡 FLR 后复用。参见[集成测试](tests/linux/check.py)。
+- `make security`　在临时镜像中修改签名、版本和根文件系统等，检查拒绝与回退行为。参见[S1–S10 测试矩阵](manuscripts/02-security.md)。
+- `make trace`　采集六次普通向量加和一次 Managed 向量加。参见[采集与导出](manuscripts/14-trace.md)。
+- `make bench`　用相同输入运行 Qwen2 单卡和六卡分层推理，逐项核对输出 token。参见[模型资产](manuscripts/15-inference.md)。
+- `make test-chat`　在临时盘上实测分词、双语问答、追问、清空上下文和同次启动切卡。参见[串口回归](tests/linux/test_qwen_chat.py)。
 
-### 1. 用 Trace 找一笔慢任务
+**用 Trace 找一笔慢任务**
 
 从 `build/linux-stack/trace/capture-*/` 中取同一轮的 `guest.ftrace` 和 `perfetto.json`。先在 Timeline 上找到入队、门铃、执行和完成。若时间消耗在 RV32 计算中，再用 Cycle Trace 查看哪条指令在等寄存器。模型周期如何换算，以及怎样避免把两条环的序号混在一起，见[第 14 章](manuscripts/14-trace.md)。
 
-### 2. 比较单卡和六卡推理
+**比较单卡和六卡推理**
 
 按[模型准备说明](model-assets/README.md)完成文件校验，再运行 `make bench`。Qwen2-0.5B-Instruct FP32 使用 [Host Fast](qemu-10.2.50/hw/gpgpu/gpgpu_fast.c) 的宿主 C 算子。支持 AVX2 时，矩阵向量乘法可走向量化路径。单卡把 219 个算子分成四组。六卡各存连续四层，同一个输入逐卡传递隐藏向量。
 
@@ -309,7 +300,8 @@ make qemu kernel image  # 设备与驱动共用的命令格式
 | 测试 | Linux KUnit 与 kselftest | [tgpu_kunit.c](linux-6.18/drivers/gpu/tgpu/tgpu_kunit.c) · [tgpu_ioctl.c](linux-6.18/tools/testing/selftests/drivers/tgpu/tgpu_ioctl.c) |
 | 测试 | QEMU 设备与 IOMMU 的 qtest | [gpgpu-test.c](qemu-10.2.50/tests/qtest/gpgpu-test.c) · [iommu-riscv-test.c](qemu-10.2.50/tests/qtest/iommu-riscv-test.c) |
 | 测试 | 启动安全、六卡向量加与内存测试 | [check.py](tests/linux/check.py) · [vec_add.c](tests/linux/vec_add.c) · [memory.c](tests/linux/memory.c) |
-| Qwen | 权重准备、分片和端到端推理 | [prepare-qwen-assets.py](scripts/model/prepare-qwen-assets.py) · [prepare-qwen-shards.sh](scripts/model/prepare-qwen-shards.sh) · [qwen.c](tests/linux/qwen.c) |
+| Qwen | Linux 交互入口、分词与多卡计算 | [chat.c](userspace/qwen/chat.c) · [tokenizer.c](userspace/qwen/tokenizer.c) · [inference.c](userspace/qwen/inference.c) |
+| Qwen | 权重准备、分片和固定测例 | [prepare-qwen-assets.py](scripts/model/prepare-qwen-assets.py) · [prepare-qwen-shards.sh](scripts/model/prepare-qwen-shards.sh) · [qwen.c](tests/linux/qwen.c) |
 | 教程 | 15 章正文、网站构建与源码核对 | [start.md](manuscripts/start.md) · [build_site.py](website/build_site.py) · [check_sources.py](website/check_sources.py) |
 <!-- /source-index -->
 
