@@ -29,6 +29,7 @@ if insmod /lib/modules/tgpu.ko log_boot="$probe" && all_cards && /sbin/boot-ok "
             echo 0 > /sys/module/kernel/parameters/initcall_debug
         fi
     fi
+    echo "Qwen chat (with model weights): qwen tgpu=1 or qwen tgpu=6  (/exit to return)"
     echo "Run tgpu-vec-add [card ordinal] to submit a SIMT kernel."
 else
     echo "TGPU: accelerator setup or boot confirmation failed"

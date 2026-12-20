@@ -17,11 +17,33 @@ if [[ ${TGPU_TEST_EMPTY_PORT:-0} != 1 ]]; then
     args+=(-drive "if=none,format=raw,id=system,file=${TGPU_NVME:-$out/nvme.img},cache=writethrough"
            -device nvme,drive=system,serial=TGPU001,bus=storage,addr=0)
 fi
+layout=${TGPU_QWEN_CARDS:-auto}
+assets="$root/model-assets"
+if [[ ${1:-} == dtb || (${1:-} == batch && $layout == auto) ]]; then
+    layout=0
+elif [[ $layout == auto ]]; then
+    layout=0
+    if [[ -s "$assets/qwen2-0.5b-fp32.bin" && -s "$assets/sincos.bin" ]]; then
+        layout=both
+        for i in {1..5}; do
+            if [[ ! -s "$assets/qwen2-0.5b-fp32.card$i.bin" ]]; then
+                bash "$root/scripts/model/prepare-qwen-shards.sh"
+                break
+            fi
+        done
+    else
+        echo 'Qwen weights unavailable. See model-assets/README.md to enable chat.' >&2
+    fi
+fi
+case "$layout" in
+    0|1|6|both) ;;
+    *) echo 'TGPU_QWEN_CARDS must be auto, 0, 1, 6 or both' >&2; exit 2 ;;
+esac
 for i in {0..5}; do
     preload=
-    case "${TGPU_QWEN_CARDS:-0}:$i" in
-        1:0) weights=qwen2-0.5b-fp32.bin ;;
-        6:*) weights=qwen2-0.5b-fp32.card$i.bin ;;
+    case "$layout:$i" in
+        1:0|both:0) weights=qwen2-0.5b-fp32.bin ;;
+        6:*|both:*) weights=qwen2-0.5b-fp32.card$i.bin ;;
         *) weights= ;;
     esac
     if [[ -n $weights && ${1:-} != dtb ]]; then

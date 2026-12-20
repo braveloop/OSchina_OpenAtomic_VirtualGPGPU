@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
 # Keep the Linux, QEMU and U-Boot trees clean. Run one top-level goal at a time.
 .NOTPARALLEL:
-.PHONY: all sources qemu kernel firmware uboot busybox userspace image run test qtest security trace bench
-all sources qemu kernel firmware uboot busybox userspace image run test qtest security trace bench:
+.PHONY: all sources qemu kernel firmware uboot busybox userspace image run test qtest security trace bench test-chat
+all sources qemu kernel firmware uboot busybox userspace image run test qtest security trace bench test-chat:
 	@bash scripts/tgpu-linux.sh $@
 
 SUITES := qemu uboot kunit kselftest ltp igt runtime security
@@ -38,5 +38,6 @@ help:
 	@echo 'make kernel uboot image            更新内核、启动代码和镜像（重建开发盘）'
 	@echo 'make test / security / trace       功能测试、启动故障测试、轨迹采集'
 	@echo 'make qtest / bench                 设备测试、Qwen 推理基准'
+	@echo 'make test-chat                     检查 Qwen 分词、单卡和六卡多轮对话、退出及关机'
 	@echo 'make test-all                      运行八组测试，生成 JSON 和 JUnit 报告'
 	@echo 'make test-<组名>                   $(SUITES)'

@@ -9,7 +9,7 @@ mkdir -p "$out/dist"
 # A boot must never see mixed generations of the FIT, GBI, and GPT.
 exec 9<"$out"
 case ${1:-all} in
-    run|test|security|trace) flock -sn 9 ;;
+    run|test|test-chat|security|trace) flock -sn 9 ;;
     *) flock -xn 9 ;;
 esac || { echo "OUT is busy: $out" >&2; exit 1; }
 qemu="$root/qemu-10.2.50"
@@ -178,6 +178,7 @@ build_image() (
     install -m644 "$out/tgpu.ko" "$vendor/lib/modules/"
     install -m644 "$out/fw"/rv32.{bin,p7s} "$vendor/lib/firmware/tgpu/"
     install "$out/tgpu-vec-add" "$out/tgpu-memory-test" "$fs/bin/"
+    install -m755 "$out/qwen" "$fs/bin/qwen"
     if [[ ${1:-} == validation ]]; then
         install -m755 "$out"/guest-bin/* "$fs/bin/"
         # LTP reads /proc/config.gz through zcat when checking prerequisites.
@@ -232,6 +233,9 @@ build_userspace() (
     "${CROSS_COMPILE}ar" rcs "$out/libtgpu.a" "$out/tgpu.o"
     "${CROSS_COMPILE}gcc" "${flags[@]}" -static -s tests/linux/vec_add.c "$out/libtgpu.a" -o "$out/tgpu-vec-add"
     "${CROSS_COMPILE}gcc" "${flags[@]}" -static -s tests/linux/memory.c "$out/libtgpu.a" -o "$out/tgpu-memory-test"
+    python3 userspace/qwen/build_vocab.py > "$out/qwen_vocab.inc"
+    "${CROSS_COMPILE}gcc" "${flags[@]}" -I"$out" -static -s userspace/qwen/{chat,inference,tokenizer}.c \
+        "$out/libtgpu.a" -o "$out/qwen"
 )
 
 # Reuse compiled components but sign a separate rootfs and scratch NVMe.
@@ -247,7 +251,8 @@ benchmark() (
     source platform/env.sh
     build_userspace
     "${CROSS_COMPILE}gcc" -std=gnu11 -O2 -Wall -Wextra -pthread -Iuserspace/include \
-        -static -s tests/linux/qwen.c "$out/libtgpu.a" -o "$out/tgpu-qwen"
+        -Iuserspace/qwen -static -s tests/linux/qwen.c userspace/qwen/inference.c \
+        "$out/libtgpu.a" -o "$out/tgpu-qwen"
     echo "Signing benchmark image (log: $out/image.log)"
     build_image bench > "$out/image.log" 2>&1
     unset TGPU_TRACE TGPU_CYCLE_TRACE TGPU_QWEN_CARDS
@@ -267,6 +272,7 @@ case ${1:-all} in
     userspace) build_userspace ;;
     image) firmware; build_userspace; build_image ;;
     test|security|trace) source platform/env.sh; OUT="$out" exec python3 tests/linux/check.py "$1" ;;
+    test-chat) OUT="$out" exec python3 -B tests/linux/test_qwen_chat.py ;;
     run) OUT="$out" exec bash platform/qemu/virt.sh ;;
     all) sources; build_qemu; build_kernel; build_uboot; build_busybox; build_userspace; build_image ;;
     *) echo "Unknown target: $1" >&2; exit 2 ;;
